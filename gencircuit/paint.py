@@ -166,6 +166,23 @@ def draw_pad(painter, at, pad, pixel, chosen=False, show_number=True, x_directio
              TEXT if pad.drill else '#331b23', True, 'center', x_direction)
 
 
+def symbol_labels(part, at, symbol):
+    left, top, right, bottom = symbol.body
+    half_y = max(abs(top), abs(bottom)) if part['rotation'] % 180 == 0 else max(abs(left), abs(right))
+    yield (at[0], at[1] - half_y - (16 if symbol.drawing == 'led' else 9)), part['ref'], 12, True, 'center'
+    if symbol.drawing == 'testpoint':
+        yield (at[0] + 10, at[1] + 13), part['value'], 10.5, False, None
+    else:
+        yield (at[0], at[1] + half_y + 17), part['value'], 10.5, False, 'center'
+
+
+def symbol_label_bounds(part, symbol):
+    for (at_x, at_y), value, size, bold, alignment in symbol_labels(part, part['at'], symbol):
+        width = text_width(value, size, bold)
+        left = at_x - width / 2 if alignment == 'center' else at_x
+        yield QRectF(left, at_y - size, width, size * 1.28)
+
+
 def draw_symbol(painter, part, at, pixel, selected=False, ghost=False, symbol=None):
     symbol = BUILTIN.symbols[part['symbol']] if symbol is None else symbol
     kind = symbol.drawing
@@ -213,13 +230,9 @@ def draw_symbol(painter, part, at, pixel, selected=False, ghost=False, symbol=No
             text(painter, (inside[0] + (5 if pin_x < 0 else -5), pin_y + 3), pin.name, 9, SHEET_TEXT,
                  alignment=None if pin_x < 0 else 'right')
     painter.restore()
-    half_y = max(abs(top), abs(bottom)) if rotation % 180 == 0 else max(abs(left), abs(right))
     if pixel < 2.8:
-        text(painter, (at[0], at[1] - half_y - (16 if kind == 'led' else 9)), part['ref'], 12, SHEET_TEXT, True, 'center')
-        if kind == 'testpoint':
-            text(painter, (at[0] + 10, at[1] + 13), part['value'], 10.5, SHEET_TEXT)
-        else:
-            text(painter, (at[0], at[1] + half_y + 17), part['value'], 10.5, SHEET_TEXT, alignment='center')
+        for position, value, size, bold, alignment in symbol_labels(part, at, symbol):
+            text(painter, position, value, size, SHEET_TEXT, bold, alignment)
 
 
 def annotation_limits(item):
@@ -744,7 +757,7 @@ def draw_pcb(painter, scene, pixel, outlines):
              max(scene['route_width'], pixel * 1.75), dashed=True)
 
 
-def draw_paste(painter, preview, pixel):
+def draw_paste(painter, preview, pixel, x_direction):
     fragment, offset, catalog, pages, keys = preview
     painter.save()
     painter.translate(*offset)
@@ -754,7 +767,9 @@ def draw_paste(painter, preview, pixel):
     else:
         for kind, items in fragment['objects'].items():
             for item in items:
-                if 'shape' in item:
+                if kind == 'placement':
+                    draw_placement_ghost(painter, item, catalog, pixel, x_direction)
+                elif 'shape' in item:
                     painter.strokePath(profile_path(item['shape']), pen(ACCENT, pixel * 1.6, dashed=True))
                 elif kind == 'silktext':
                     painter.fillPath(silk.text_path(item), QColor(ACCENT))
@@ -763,6 +778,61 @@ def draw_paste(painter, preview, pixel):
                 else:
                     circle(painter, item['at'], item['diameter'] / 2, None, ACCENT, pixel)
     painter.restore()
+
+
+def draw_placement_ghost(painter, item, catalog, pixel, x_direction):
+    outline = board.footprint_bounds(item, catalog)
+    shade = QColor(ACCENT)
+    shade.setAlpha(40)
+    area = area_rect(outline)
+    painter.fillRect(area, shade)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(pen(ACCENT, pixel * 1.4, dashed=True))
+    painter.drawRect(area)
+    footprint = catalog.footprints[item['footprint']]
+    for at, pad in board.placed_pads(item, footprint):
+        shape = board.pad_shape(at, pad)
+        if shape.rectangle:
+            box(painter, shape.limits, '#5189cb', ACCENT, pixel * 0.8)
+        else:
+            painter.setPen(pen(ACCENT, pixel * 0.75))
+            painter.setBrush(QColor('#5189cb'))
+            limits = area_rect(shape.limits)
+            painter.drawRoundedRect(limits, shape.radius, shape.radius, Qt.SizeMode.AbsoluteSize)
+        if pad.drill:
+            circle(painter, at, pad.drill / 2, '#1a3354')
+    if area.width() > pixel * 21:
+        text(painter, (area.center().x(), area.top() - 4 * pixel), item['ref'], pixel * 12,
+             '#a9d5ff', True, 'center', x_direction)
+
+
+def draw_array_overlay(painter, overlay, pixel, color):
+    pivot, guide, center, radius = overlay
+    if center is not None:
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(pen(color, pixel, dashed=True))
+        painter.drawEllipse(QPointF(*center), radius, radius)
+        circle(painter, center, pixel * 3.4, None, color, pixel)
+    if guide is not None:
+        elbow = guide[0], pivot[1]
+        path(painter, [pivot, elbow, guide], color, pixel, dashed=True)
+        circle(painter, guide, pixel * 4, None, color, pixel)
+    circle(painter, pivot, pixel * 4, None, color, pixel * 1.3)
+
+
+def draw_region_overlay(painter, overlay, pixel):
+    limits, rejected = overlay
+    color = '#ff9da9' if rejected else '#80b9ff'
+    shade = QColor(color)
+    shade.setAlpha(27)
+    painter.setBrush(shade)
+    painter.setPen(pen(color, pixel, dashed=True))
+    painter.drawRect(area_rect(limits))
+    left, top, right, bottom = limits
+    radius = min(pixel * 6, (right - left) / 3, (bottom - top) / 3)
+    for at_x, sign_x in ((left, 1), (right, -1)):
+        for at_y, sign_y in ((top, 1), (bottom, -1)):
+            path(painter, [(at_x + sign_x * radius, at_y), (at_x, at_y), (at_x, at_y + sign_y * radius)], color, pixel * 2)
 
 
 def measurement_badge(painter, at, label, scene, main=False):
@@ -856,8 +926,12 @@ def draw(painter, scene):
         draw_schematic(painter, scene['sheet'], pixel, scene['junctions'], scene, scene['catalog'], scene['pages'])
     else:
         draw_pcb(painter, scene, pixel, outlines)
+    if (region_overlay := scene.get('region_overlay')) is not None:
+        draw_region_overlay(painter, region_overlay, pixel)
     if (preview := scene.get('paste_preview')) is not None:
-        draw_paste(painter, preview, pixel)
+        draw_paste(painter, preview, pixel, scene['x_direction'])
+    if (array_overlay := scene.get('array_overlay')) is not None:
+        draw_array_overlay(painter, array_overlay, pixel, SELECT_BLUE if mode == 'schematic' else ACCENT)
     if (moving := scene.get('moving')) is not None:
         areas, offset = moving
         painter.save()

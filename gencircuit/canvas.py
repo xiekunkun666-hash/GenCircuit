@@ -5,7 +5,7 @@ from PySide6.QtGui import QColor, QPainter
 from PySide6.QtQuick import QQuickPaintedItem
 from shapely.geometry import Point
 
-from . import board, bus, fragments, measurement, paint, profile, project, schematic, schematic_graphics, selection_area, silk
+from . import arrange, arraying, board, bus, fragments, measurement, paint, profile, project, region_layout, schematic, schematic_graphics, selection_area, silk
 from .editor import GRAPHIC_TOOLS, SHAPE_TOOLS, Workbench
 from .geometry import distance, point_segment_distance, project_point, snap, transform
 from .library import BUILTIN
@@ -55,6 +55,10 @@ class DesignCanvas(QQuickPaintedItem):
     measurementChanged = Signal()
     measurementOptionsChanged = Signal()
     measurementAnchorsChanged = Signal()
+    arrayPickChanged = Signal()
+    arrayPointPicked = Signal(str, float, float)
+    arraySourceInvalidated = Signal()
+    regionChanged = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -84,6 +88,13 @@ class DesignCanvas(QQuickPaintedItem):
         self._measure_anchors = []
         self._measure_geometry = None
         self._measure_index = None
+        self._array_base = None
+        self._array_preview = None
+        self._array_geometry = None
+        self._array_pick = ''
+        self._region_base = self._region_bounds = self._region_preview = None
+        self._region_spacing = ''
+        self._region_info = {}
         self._ruler = {}
         self._direction = 1
         self.snapshot = None
@@ -106,7 +117,7 @@ class DesignCanvas(QQuickPaintedItem):
         if value is not None:
             value.documentChanged.connect(self.document_changed)
             value.settingsChanged.connect(self.settings_changed)
-            value.selectionChanged.connect(self.redraw)
+            value.selectionChanged.connect(self.selection_changed)
             value.fitRequested.connect(self.fit)
             value.centerRequested.connect(self.center)
             value.resetViewport.connect(self.reset)
@@ -116,6 +127,13 @@ class DesignCanvas(QQuickPaintedItem):
     def document_changed(self):
         valid = {('pcb', ''), *(('schematic', sheet['id']) for sheet in self._editor.sheets)}
         self._viewports = {key: frame for key, frame in self._viewports.items() if key in valid}
+        self._check_array_source()
+        self._check_region_source()
+        self.redraw()
+
+    def selection_changed(self):
+        self._check_array_source()
+        self._check_region_source()
         self.redraw()
 
     def settings_changed(self):
@@ -145,6 +163,8 @@ class DesignCanvas(QQuickPaintedItem):
         self._draft = []
         self._route_net, self._route_layer = None, None
         self._bus_start = self._entry_draft = None
+        self._clear_array()
+        self._clear_region()
 
     def reset(self):
         self._clear()
@@ -226,6 +246,198 @@ class DesignCanvas(QQuickPaintedItem):
 
     def _snapped(self, at):
         return snap(at, self._editor.grids[self._editor.view])
+
+    def _clear_array(self):
+        self._array_base = self._array_preview = self._array_geometry = None
+        if self._array_pick:
+            self._array_pick = ''
+            self.arrayPickChanged.emit()
+
+    def _check_array_source(self):
+        if self._array_base is not None:
+            document, keys, _ = self._array_base
+            if document is not self._editor.doc or keys != self._editor.selection:
+                self._clear_array()
+                self.arraySourceInvalidated.emit()
+
+    @Property(str, notify=arrayPickChanged)
+    def arrayPick(self):
+        return self._array_pick
+
+    @Slot(str)
+    def pickArrayPoint(self, purpose):
+        if self._editor.tool == 'array' and purpose in ('', 'pitch', 'center') and self._array_base is not None:
+            self._array_pick = purpose
+            self.arrayPickChanged.emit()
+            self.redraw()
+
+    @Slot(result='QVariantMap')
+    def arrayDefaults(self):
+        editor = self._editor
+        if editor.tool != 'array' or not editor.canArray:
+            return {'error': '请先选择可以复制的对象'}
+        sheet = editor.sheet_id if editor.view == 'schematic' else None
+        try:
+            selected, _, pivot = fragments.array_source(editor.doc, editor.view, editor.selection, sheet, editor.catalog)
+        except project.ProjectError as error:
+            return {'error': str(error)}
+        self._array_base = editor.doc, editor.selection, tuple(pivot)
+        grid = editor.grids[editor.view]
+        bounds = QRectF()
+        for key, area in self._areas():
+            if key in selected:
+                bounds = bounds.united(area.boundingRect())
+                if key[0] == 'part':
+                    part = selected[key]
+                    for label in paint.symbol_label_bounds(part, editor.catalog.symbols[part['symbol']]):
+                        bounds = bounds.united(label)
+        pitch = [round(max(3, math.ceil(span / grid) + 2) * grid, 6) for span in (bounds.width(), bounds.height())]
+        return {'anchor': list(pivot), 'pitch': pitch, 'linked': any(kind == 'placement' for kind, _ in selected),
+                'turn': all(kind != 'block' for kind, _ in selected), 'count': len(selected)}
+
+    @Slot('QVariantMap', result='QVariantMap')
+    def previewArray(self, options):
+        editor = self._editor
+        self._array_preview = self._array_geometry = None
+        self._check_array_source()
+        if editor.tool != 'array' or self._array_base is None:
+            self.redraw()
+            return {'error': '选择或工程已变化，请重新打开阵列'}
+        pattern_data = dict(options)
+        for key in ('rows', 'columns', 'count', 'rotation'):
+            value = pattern_data.get(key)
+            if type(value) is float and value.is_integer():
+                pattern_data[key] = int(value)
+        operation = editor.selection_operation('array', objects=editor.selection, pattern=pattern_data)
+        try:
+            pattern = arraying.plan(pattern_data, self._array_base[2])
+            updated = project.apply(editor.doc, [operation])
+        except project.ProjectError as error:
+            self.redraw()
+            return {'error': str(error)}
+        sheet = editor.sheet_id if editor.view == 'schematic' else None
+        self._array_preview = operation, fragments.added_preview(editor.doc, updated, editor.view, sheet, editor.catalog)
+        self._array_geometry = pattern
+        self.redraw()
+        return {'groups': len(pattern.copies), 'objects': len(self._array_preview[1][4]), 'radius': round(pattern.radius, 6)}
+
+    @Slot(result=bool)
+    def applyArray(self):
+        self._check_array_source()
+        if self._editor.tool == 'array' and self._array_preview is not None:
+            operation, preview = self._array_preview
+            return self._editor.select_added(operation, f'已阵列生成 {len(preview[4])} 个对象')
+        return False
+
+    @Slot()
+    def fitArray(self):
+        if self._array_preview is None or self._array_base is None:
+            return
+        fragment, _, catalog, pages, _ = self._array_preview[1]
+        if fragment['view'] == 'schematic':
+            bounds = paint.schematic_bounds(fragment['root'], catalog, pages)
+            extent = QRectF(bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1])
+        else:
+            extent = QRectF()
+            for kind, objects in fragment['objects'].items():
+                for item in objects:
+                    left, top, right, bottom = arrange.bounds('pcb', kind, item, catalog, pages)
+                    extent = extent.united(QRectF(left, top, right - left, bottom - top))
+        for key, area in self._areas():
+            if key in self._array_base[1]:
+                extent = extent.united(area.boundingRect())
+        if not extent.isEmpty():
+            self._fit_bounds(extent.getCoords(), 90, 70 if self._editor.view == 'pcb' else 4)
+            self.redraw()
+
+    def _array_overlay(self, cursor):
+        if self._array_base is None:
+            return None
+        pivot = self._array_base[2]
+        guide = self._snapped(cursor) if self._array_pick and self._cursor is not None else None
+        pattern = self._array_geometry
+        return pivot, guide, pattern.center if pattern else None, pattern.radius if pattern else 0
+
+    def _region_refs(self):
+        return tuple(identity for kind, identity in self._editor.selection if kind == 'placement')
+
+    def _set_region_info(self, **fields):
+        if fields != self._region_info:
+            self._region_info = fields
+            self.regionChanged.emit()
+
+    def _clear_region(self):
+        self._region_base = self._region_bounds = self._region_preview = None
+        self._set_region_info()
+
+    def _check_region_source(self):
+        if self._region_base is not None:
+            document, refs = self._region_base
+            if document is not self._editor.doc or refs != self._region_refs():
+                if self._press and self._press[0] == 'region':
+                    self._reset_press()
+                self._clear_region()
+                self._set_region_info(error='选择或工程已变化，请重新打开区域分布')
+
+    @Property('QVariantMap', notify=regionChanged)
+    def regionInfo(self):
+        return self._region_info
+
+    @Slot(result=str)
+    def beginRegion(self):
+        self._clear_region()
+        refs = self._region_refs()
+        if self._editor.tool != 'region' or not 2 <= len(refs) <= region_layout.MAX_PARTS:
+            self._set_region_info(error=f'请选择 2–{region_layout.MAX_PARTS} 个 PCB 元件')
+            self.redraw()
+            return ''
+        self._region_base = self._editor.doc, refs
+        self._region_spacing = f"{region_layout.default_spacing(self._editor.doc['pcb']):g}"
+        self._set_region_info(count=len(refs))
+        self.redraw()
+        return self._region_spacing
+
+    @Slot(str)
+    def previewRegion(self, spacing):
+        self._check_region_source()
+        if self._editor.tool != 'region' or self._region_base is None:
+            return
+        self._region_spacing = spacing
+        self._region_preview = None
+        _, refs = self._region_base
+        info = {'count': len(refs)}
+        if self._region_bounds is not None:
+            editor = self._editor
+            left, top, right, bottom = self._region_bounds
+            info['size'] = [round(right - left, 6), round(bottom - top, 6)]
+            try:
+                gap = float(spacing)
+            except ValueError:
+                info['error'] = '请输入有效的元件间距 (mm)'
+            else:
+                operation = {'op': 'pcb.place_region', 'refs': list(refs), 'bounds': self._region_bounds,
+                             'spacing': gap, 'grid': editor.grids['pcb']}
+                try:
+                    moves = region_layout.plan(editor.doc['pcb'], operation, editor.catalog)
+                except project.ProjectError as error:
+                    info['error'] = str(error)
+                else:
+                    self._region_preview = operation, moves
+                    info['ready'] = True
+        self._set_region_info(**info)
+        self.redraw()
+
+    @Slot(result=bool)
+    def applyRegion(self):
+        self._check_region_source()
+        if (self._editor.tool != 'region' or self._region_preview is None
+                or (self._press and self._press[0] == 'region')):
+            return False
+        operation, moves = self._region_preview
+        if self._editor.commit([operation], f'已在区域内摆放 {len(moves)} 个元件'):
+            self._editor.setTool('select')
+            return True
+        return False
 
     @Property('QVariantMap', notify=measurementOptionsChanged)
     def measurementOptions(self):
@@ -541,6 +753,15 @@ class DesignCanvas(QQuickPaintedItem):
         editor.select(('connector', mark['id']))
         return True
 
+    @Slot(str, float, float, result=bool)
+    def alignToAt(self, mode, x, y):
+        target = self._pick(self.world((x, y)))
+        if not target or target[0] not in arrange.KINDS[self._editor.view]:
+            self._editor._announce('请点击一个可用于对齐的参考对象', True)
+            return False
+        self._editor.alignSelection(mode, list(target))
+        return True
+
     @Slot(float, float, result=str)
     def schematicContext(self, x, y):
         editor = self._editor
@@ -789,6 +1010,8 @@ class DesignCanvas(QQuickPaintedItem):
     @Slot()
     def finish(self):
         kind = self._editor.tool
+        if kind in ('array', 'region'):
+            return
         if kind == 'select' and self._editor.selection_mode in POLYGON_SELECTION:
             self._finish_select_path(self._editor.selection_mode)
             return
@@ -826,7 +1049,11 @@ class DesignCanvas(QQuickPaintedItem):
 
     @Slot()
     def cancel(self):
-        if self._editor.tool == 'graphic-bezier' and len(self._draft) >= 4:
+        if self._editor.tool == 'array' and self._array_pick:
+            self.pickArrayPoint('')
+        elif self._editor.tool == 'region':
+            self._editor.setTool('select')
+        elif self._editor.tool == 'graphic-bezier' and len(self._draft) >= 4:
             self.finish()
         elif self._draft or self._press:
             self._clear()
@@ -999,6 +1226,14 @@ class DesignCanvas(QQuickPaintedItem):
                 self.cancel()
         elif button == 4 or (button == 1 and editor.tool == 'pan'):
             self._press = ('pan', self._cursor, self.viewport())
+        elif button == 1 and editor.tool == 'array':
+            if self._array_pick:
+                self._press = ('array-point', self._cursor)
+        elif button == 1 and editor.tool == 'region':
+            if self._region_base is not None:
+                self._region_bounds = self._region_preview = None
+                self._press = ('region', self._cursor, self._snapped(self.world(self._cursor)))
+                self._set_region_info(count=len(self._region_base[1]))
         elif button == 1 and editor.tool == 'select':
             at = self.world(self._cursor)
             mode = editor.selection_mode
@@ -1171,6 +1406,13 @@ class DesignCanvas(QQuickPaintedItem):
                 editor.select(None)
         elif pressed and pressed[0] == 'click':
             self._click(self.world((x, y)))
+        elif pressed and pressed[0] == 'array-point' and self._array_pick:
+            purpose = self._array_pick
+            self.pickArrayPoint('')
+            self.arrayPointPicked.emit(purpose, *self._snapped(self.world((x, y))))
+        elif pressed and pressed[0] == 'region' and self._region_base is not None and distance(pressed[1], (x, y)) > 4:
+            self._region_bounds = limits_between(pressed[2], self._snapped(self.world((x, y))))
+            self.previewRegion(self._region_spacing)
         self.redraw()
 
     @Slot()
@@ -1249,14 +1491,26 @@ class DesignCanvas(QQuickPaintedItem):
             target_key, changed = self._shape_drag
             graphic_drag[target_key[1]] = changed
         marquee, moving, paste_preview, select_path = None, None, None, None
+        region_overlay = None
         if tool == 'paste' and editor.paste_data and self._cursor is not None:
             fragment, catalog, pages, keys = editor.paste_data
             paste_preview = fragment, self._paste_offset(cursor), catalog, pages, keys
+        elif tool == 'array' and self._array_preview is not None:
+            paste_preview = self._array_preview[1]
+        elif tool == 'region':
+            if self._region_bounds is not None:
+                region_overlay = self._region_bounds, bool(self._region_info.get('error'))
+            if self._region_preview is not None:
+                _, moves = self._region_preview
+                moved = [{**editor.item('placement', ref), 'at': at} for ref, at in moves.items()]
+                paste_preview = {'view': 'pcb', 'objects': {'placement': moved}}, (0, 0), editor.catalog, {}, ()
         if self._press and self._cursor is not None:
             action, start, *_ = self._press
             if action == 'marquee' and distance(start, self._cursor) > 5:
                 mode_name = self._press[3]
                 marquee = limits_between(self.world(start), cursor), self._cursor[0] < start[0] or mode_name == 'outside'
+            elif action == 'region' and distance(start, self._cursor) > 4:
+                region_overlay = limits_between(self._press[2], snapped), False
             elif action == 'group-move' and self._offset_drag and any(self._offset_drag):
                 moving = self._press[4], self._offset_drag
             elif action == 'drag-copy' and self._copy_drag and self._offset_drag and any(self._offset_drag):
@@ -1336,6 +1590,8 @@ class DesignCanvas(QQuickPaintedItem):
         self.snapshot = {'doc': editor.doc, 'sheet': editor.get_sheet(), 'mode': mode, 'selection': editor.selected, 'width': self.width(), 'height': self.height(),
                          'selections': frozenset(editor.selection), 'marquee': marquee, 'select_path': select_path, 'moving': moving,
                          'paste_preview': paste_preview, 'graphic_ghost': graphic_ghost, 'graphic_guide': graphic_guide, 'graphic_drag': graphic_drag,
+                         'array_overlay': self._array_overlay(cursor) if tool == 'array' else None,
+                         'region_overlay': region_overlay,
                          'catalog': editor.catalog, 'pages': editor.pages,
                          'scale': scale, 'x_direction': self._direction, 'origin': origin, 'grid': editor.grids[mode], 'show_grid': editor.grid_visible,
                          'layers': dict(editor.shown_layers), 'copper': editor.copper, 'active_layer': editor.active_layer,

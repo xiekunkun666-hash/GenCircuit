@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs as SystemDialogs
 import QtQuick.Layouts
 import GenCircuit 1.0
 
@@ -12,6 +13,7 @@ Dialog {
     property string sourceKey: ""
     property int selectedIndex: -1
     property string message: ""
+    property bool messageError: false
     readonly property var assigned: draft[view]
     readonly property var choices: backend.toolbarOptions(view)
     readonly property var choicesByKey: {
@@ -68,9 +70,44 @@ Dialog {
         order.splice(index, 0, moved)
         write(order, index)
     }
-    function apply() {
-        if (backend.saveToolbarOrders(draft)) close()
-        else message = backend.statusText
+    function showMessage(text, error) {
+        message = text
+        messageError = error
+    }
+    function apply(closeAfter) {
+        if (backend.saveToolbarOrders(draft)) {
+            if (closeAfter) close()
+            else showMessage("已应用到两个编辑器", false)
+        } else showMessage(backend.statusText, true)
+    }
+
+    SystemDialogs.FileDialog {
+        id: importDialog
+        objectName: "toolbarImportDialog"
+        title: "导入工具栏配置"
+        nameFilters: ["GenCircuit 工具栏配置 (*.json)"]
+        onAccepted: {
+            const result = preferences.backend.importToolbarOrders(selectedFile)
+            if (result.error) preferences.showMessage(result.error, true)
+            else {
+                preferences.draft = result.orders
+                preferences.choose(preferences.view)
+                assignedList.positionViewAtBeginning()
+                preferences.showMessage("已载入配置，点应用或确定生效", false)
+            }
+        }
+    }
+    SystemDialogs.FileDialog {
+        id: exportDialog
+        objectName: "toolbarExportDialog"
+        title: "保存工具栏配置"
+        fileMode: SystemDialogs.FileDialog.SaveFile
+        defaultSuffix: "json"
+        nameFilters: ["GenCircuit 工具栏配置 (*.json)"]
+        onAccepted: {
+            const error = preferences.backend.exportToolbarOrders(selectedFile, preferences.draft)
+            preferences.showMessage(error || "已保存两套工具栏配置", !!error)
+        }
     }
 
     background: Rectangle { radius: 12; color: tones.panel; border.color: tones.stroke }
@@ -195,13 +232,20 @@ Dialog {
         }
         RowLayout {
             Layout.fillWidth: true
+            ActionButton { objectName: "toolbarImport"; text: "导入配置"; glyph: "open"; outlined: true; onClicked: importDialog.open() }
+            ActionButton { objectName: "toolbarExport"; text: "导出配置"; glyph: "export"; outlined: true; onClicked: exportDialog.open() }
+            Label {
+                objectName: "toolbarPrefsMessage"
+                text: preferences.message; color: preferences.messageError ? tones.error : tones.blue
+                wrapMode: Text.WrapAnywhere; Layout.fillWidth: true; font.pixelSize: 11
+            }
             ActionButton {
                 objectName: "toolbarRestore"; text: "恢复默认"; glyph: "undo"
                 onClicked: preferences.write(preferences.backend.defaultToolbarOrder(preferences.view), -1)
             }
-            Label { text: preferences.message; color: tones.error; elide: Text.ElideRight; Layout.fillWidth: true; font.pixelSize: 11 }
+            ActionButton { objectName: "toolbarApplyStay"; text: "应用"; outlined: true; onClicked: preferences.apply(false) }
+            ActionButton { objectName: "toolbarApply"; text: "确定"; glyph: "check"; solid: true; onClicked: preferences.apply(true) }
             ActionButton { objectName: "toolbarCancel"; text: "取消"; outlined: true; onClicked: preferences.reject() }
-            ActionButton { objectName: "toolbarApply"; text: "应用布局"; glyph: "check"; solid: true; onClicked: preferences.apply() }
         }
     }
 }

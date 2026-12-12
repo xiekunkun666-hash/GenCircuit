@@ -63,6 +63,9 @@ Canvas {
         case "redo":
             trace([[13,5],[17,9],[13,13]], false)
             ctx.beginPath(); ctx.moveTo(17,9); ctx.lineTo(8,9); ctx.quadraticCurveTo(4,9,4,13); ctx.lineTo(4,16); ctx.stroke(); break
+        case "array":
+            rectangle(3.5,3.5,4.2,4.2); rectangle(12.3,3.5,4.2,4.2)
+            rectangle(3.5,12.3,4.2,4.2); rectangle(12.3,12.3,4.2,4.2); break
         case "select": trace([[5,3],[16,10],[11,11],[9,16],[5,3]], false); break
         case "pan":
             trace([[10,2],[10,18]], false); trace([[2,10],[18,10]], false)
@@ -143,12 +146,19 @@ Canvas {
             trace([[16,12],[16,14],[4,14],[7,17]], false); trace([[4,14],[7,11]], false); break
         case "check":
             trace([[10,2.5],[16.5,5],[16,12],[10,17.5],[4,12],[3.5,5]], true); trace([[7,10],[9,12],[13,7.5]], false); break
+        case "tick": trace([[4.5,10],[8,13.5],[15.5,6]], false); break
         case "export":
             trace([[4,10],[4,16],[16,16],[16,10]], false); trace([[10,3],[10,12]], false); trace([[7,9],[10,12],[13,9]], false); break
         case "tree":
             rectangle(3,3,5,4); rectangle(12,8,5,4); rectangle(12,14,5,4)
             trace([[5.5,7],[5.5,16],[12,16]], false); trace([[5.5,10],[12,10]], false); break
         case "search": ring(8.5,8.5,4.5); trace([[12,12],[17,17]], false); break
+        case "find":
+            trace([[2,4],[17,4]], false); trace([[2,8],[10,8]], false); trace([[2,12],[7,12]], false); trace([[2,16],[7,16]], false)
+            ring(12.5,12.5,3.4); trace([[15,15],[18,18]], false); break
+        case "similar":
+            trace([[7,15],[3,15],[3,3],[13,3]], false); trace([[7,11],[7,6],[16,6]], false)
+            ring(12.5,12.5,3.4); trace([[15,15],[18,18]], false); break
         case "zoomIn": ring(8.5,8.5,5.5); trace([[12.5,12.5],[18,18]], false); trace([[5.5,8.5],[11.5,8.5]], false); trace([[8.5,5.5],[8.5,11.5]], false); break
         case "zoomOut": ring(8.5,8.5,5.5); trace([[12.5,12.5],[18,18]], false); trace([[5.5,8.5],[11.5,8.5]], false); break
         case "filter": trace([[3,4],[17,4],[12,10],[12,16],[8,17],[8,10]], true); break
@@ -157,6 +167,14 @@ Canvas {
         case "measure":
             trace([[4,16],[16,4]], false); trace([[3,12],[8,17]], false); trace([[12,3],[17,8]], false)
             trace([[6,14],[4,14],[4,16],[6,16]], false); trace([[14,6],[16,6],[16,4],[14,4]], false); break
+        case "align":
+            trace([[3,3],[3,17]], false); rectangle(6,4,11,4); rectangle(6,12,7,4); break
+        case "distribute":
+            trace([[2,4],[2,16]], false); trace([[18,4],[18,16]], false)
+            rectangle(5,6,3,8); rectangle(12,6,3,8); break
+        case "region":
+            ctx.setLineDash([2,2]); rectangle(2.5,3.5,15,13); ctx.setLineDash([])
+            rectangle(5.5,6.5,4,6); rectangle(12,6.5,2.8,3.8); break
         case "rules":
             trace([[3,5],[17,5]], false); trace([[3,10],[17,10]], false); trace([[3,15],[17,15]], false)
             ring(7,5,1.5); ring(13,10,1.5); ring(8,15,1.5); break
@@ -200,6 +218,10 @@ Canvas {
             ctx.beginPath(); ctx.moveTo(2,10); ctx.quadraticCurveTo(10,1,18,10); ctx.quadraticCurveTo(10,19,2,10); ctx.stroke(); ring(10,10,2.1); break
         case "hidden": trace([[3,10],[7,13],[13,13],[17,10]], false); trace([[5,16],[15,4]], false); break
         case "close": trace([[5,5],[15,15]], false); trace([[15,5],[5,15]], false); break
+        case "trash":
+            trace([[3.5,5.5],[16.5,5.5]], false); trace([[7.5,5.5],[8,3],[12,3],[12.5,5.5]], false)
+            trace([[5.5,6],[6.5,17],[13.5,17],[14.5,6]], false)
+            trace([[8.5,8],[8.8,14.5]], false); trace([[11.5,8],[11.2,14.5]], false); break
         case "plus": trace([[4,10],[16,10]], false); trace([[10,4],[10,16]], false); break
         case "minus": trace([[4,10],[16,10]], false); break
         case "arrow": trace([[7,5],[12,10],[7,15]], false); break

@@ -227,6 +227,8 @@ def analyze(diagram, membership=None, catalog=BUILTIN):
                 entries['wire'][identity] = name_by_root.get(groups.root((sheet_id, path[0])))
             for kind, mark, point in marks:
                 entries[kind][mark['id']] = name_by_root.get(groups.root((sheet_id, point)))
+            entries['pin'] = {'.'.join(key): name_by_root.get(groups.root((sheet_id, point)))
+                              for key, point in pins.items() if len(key) == 2}
             entries['block_pin'] = {f'{key[1]}.{key[2]}': name_by_root.get(groups.root((sheet_id, point)))
                                     for key, point in pins.items() if len(key) == 3}
     return sorted(nets, key=lambda net: net['name']), issues, junctions

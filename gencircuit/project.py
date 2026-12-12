@@ -1,6 +1,6 @@
 from copy import deepcopy
 
-from . import board, bus, library, pours, profile, schematic, schematic_graphics
+from . import board, bus, library, pours, profile, region_layout, schematic, schematic_graphics
 from .geometry import distance, point_segment_distance
 from .validation import ProjectError, angle, array, identifier, lookup, mapping, number, point, title, unique
 
@@ -550,6 +550,11 @@ def sync(diagram, layout, catalog=library.BUILTIN):
         placements.append({**place, 'footprint': part['footprint']})
     old_names = {tuple(sorted(map(tuple, net['pins']))): net['name'] for net in layout['nets']}
     renames = {old_names[key]: net['name'] for net in nets if (key := tuple(map(tuple, net['pins']))) in old_names}
+    reassign_net_references(layout, renames, nets)
+    layout['placements'], layout['nets'] = placements, nets
+
+
+def reassign_net_references(layout, renames, nets):
     for conductor in (*layout['tracks'], *layout['vias'], *layout['pours']):
         conductor['net'] = renames.get(conductor['net'], conductor['net'])
     owners = {net: group['id'] for group in layout['net_classes'] for net in group['nets']}
@@ -559,7 +564,6 @@ def sync(diagram, layout, catalog=library.BUILTIN):
             claimed.setdefault(old, group)
     for group in layout['net_classes']:
         group['nets'] = [net['name'] for net in nets if claimed.get(net['name']) == group['id']]
-    layout['placements'], layout['nets'] = placements, nets
 
 
 def change_copper_region(layout, kind, action, data):
@@ -629,8 +633,13 @@ OPERATIONS = {
     **{op: (required, (*optional, 'sheet')) for op, (required, optional) in SHEET_OPERATIONS.items()},
     'selection.paste': (('fragment', 'offset'), ('sheet',)),
     'selection.duplicate': (('objects', 'offset'), ('view', 'source', 'sheet')),
+    'selection.array': (('objects', 'pattern'), ('view', 'sheet')),
     'selection.move': (('objects', 'offset'), ('view', 'sheet')),
+    'selection.align': (('objects', 'mode'), ('view', 'sheet', 'reference', 'grid')),
+    'selection.distribute': (('objects', 'mode'), ('view', 'sheet', 'spacing')),
+    'selection.properties': (('objects', 'fields'), ('view', 'sheet')),
     'selection.remove': (('objects',), ('view', 'sheet')),
+    'search.replace': (('query', 'replacement'), ('target',)),
     'pcb.sync': ((), ()), 'pcb.outline': (('outline',), ()), 'pcb.rules': (('rules',), ()),
     'pcb.stackup': ((), ('count', 'thickness', 'stackup')),
     'cutout.add': (('shape',), ('id',)), 'cutout.update': (('id', 'shape'), ()), 'cutout.remove': (('id',), ()),
@@ -641,6 +650,7 @@ OPERATIONS = {
     'netclass.add': (('name',), ('id', *NET_CLASS_FIELDS[1:])),
     'netclass.update': (('id',), NET_CLASS_FIELDS), 'netclass.remove': (('id',), ()),
     'pcb.place': (('ref',), ('at', 'rotation', 'side')), 'pcb.remove': (('ref',), ()),
+    'pcb.place_region': (('refs', 'bounds'), ('spacing', 'grid')),
     'pcb.flip': (('kind', 'id'), ()),
     **{f'{kind}.{action}': (required, optional)
        for kind, (_, _, fields, defaults) in SILK_FIELDS.items()
@@ -867,7 +877,7 @@ def flip(layout, kind, identity):
 
 
 def apply(project, operations):
-    from . import fragments
+    from . import fragments, search
 
     result = deepcopy(project)
     diagram, layout = result['schematic'], result['pcb']
@@ -909,6 +919,10 @@ def apply(project, operations):
                 diagram.update(data)
             elif kind in SHEET_OPERATIONS:
                 change_sheet(diagram, kind, data, catalog)
+            elif kind == 'search.replace':
+                search.replace(result, data, catalog)
+            elif kind == 'selection.properties':
+                search.batch_edit(result, data, catalog)
             elif kind.startswith('selection.'):
                 catalog = fragments.change(result, kind, data, catalog)
             elif kind == 'pcb.sync':
@@ -942,6 +956,11 @@ def apply(project, operations):
                 if 'at' in data:
                     data['at'] = point(data['at'], '封装坐标')
                 find(layout['placements'], 'ref', data['ref']).update(data)
+            elif kind == 'pcb.place_region':
+                moves = region_layout.plan(layout, data, catalog)
+                for place in layout['placements']:
+                    if place['ref'] in moves:
+                        place['at'] = moves[place['ref']]
             elif kind == 'pcb.flip':
                 flip(layout, data['kind'], data['id'])
             elif kind.split('.')[0] in SILK_FIELDS:

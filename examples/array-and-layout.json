@@ -1,0 +1,19 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op": "project.rename", "name": "阵列与区域分布示例"},
+    {"op": "part.add", "ref": "R1", "symbol": "resistor", "value": "10k", "at": [-170, -60]},
+    {"op": "part.add", "ref": "D1", "symbol": "led", "value": "LED", "at": [10, -60]},
+    {"op": "selection.array", "objects": [["part", "R1"], ["part", "D1"]], "pattern": {
+      "type": "rect", "rows": 2, "columns": 2, "pitch_x": 410, "pitch_y": 100, "order": "rows"
+    }},
+    {"op": "pcb.outline", "outline": [0, 0, 45, 28]},
+    {"op": "pcb.sync"},
+    {"op": "pcb.place", "ref": "D1", "side": "bottom"},
+    {"op": "pcb.place", "ref": "D3", "rotation": 90, "side": "bottom"},
+    {"op": "cutout.add", "shape": {"type": "circle", "center": [9, 5], "radius": 2}},
+    {"op": "keepout.add", "name": "留作接插件", "blocks": ["placement"], "shape": {"type": "rect", "bounds": [15, 1, 23, 6]}},
+    {"op": "pcb.place_region", "refs": ["R1", "R2", "R3", "R4", "D1", "D2", "D3", "D4"],
+      "bounds": [0, 0, 42, 22], "spacing": 1.25, "grid": 0.25}
+  ]
+}

@@ -15,6 +15,9 @@ ApplicationWindow {
     readonly property bool previewMode: !homeMode && previewKind !== ""
     readonly property bool boardMode: !homeMode && !libraryMode && !previewMode && backend.mode === "pcb"
     readonly property bool designMode: !homeMode && !libraryMode && !previewMode
+    readonly property bool measureMode: boardMode && backend.activeTool === "measure"
+    readonly property bool arrayMode: designMode && backend.activeTool === "array"
+    readonly property bool regionMode: boardMode && backend.activeTool === "region"
     readonly property Theme colors: theme
     property bool startSelected: false
     property string previewKind: ""
@@ -32,6 +35,9 @@ ApplicationWindow {
     property string observedMode: ""
     property string observedTool: ""
     property string observedSelection: ""
+    property string pendingAlignment: ""
+    property bool edgeReference: false
+    property bool centerReference: false
     property var deferredAction: null
     property bool allowClose: false
     property string exportKind: "gerber"
@@ -108,6 +114,7 @@ ApplicationWindow {
         libraryEntry.begin(kind, "")
     }
     function openLibrary(kind, identity) {
+        stopCanvasTool()
         startSelected = false
         previewKind = ""
         if (kind === "device") {
@@ -131,6 +138,7 @@ ApplicationWindow {
         else surface.forceActiveFocus()
     }
     function openPreview(kind) {
+        stopCanvasTool()
         startSelected = false
         libraryEditor.hide()
         surface.leave()
@@ -152,20 +160,54 @@ ApplicationWindow {
         sheetNameDialog.begin("")
     }
     function pickTool(tool) {
+        if (tool === "array" && !arrayAction.enabled) return
+        if (tool === "region" && (!boardMode || !backend.canPlaceInRegion)) return
+        pendingAlignment = ""
         backend.setTool(tool)
         if (tool === "select") backend.setSelectionMode("rect")
         if (tool === "part") showBottom("library", false)
         else if (bottomPage === "library") showBottom("", false)
         if (!["select", "pan", "wire"].includes(tool)) showRight("properties")
+        if (tool === "array") arrayInspector.begin()
+        if (tool === "region") regionInspector.begin()
         surface.forceActiveFocus()
     }
+    function stopCanvasTool() {
+        if (["measure", "array", "region"].includes(backend.activeTool)) backend.setTool("select")
+    }
+    function finishCanvasTool() {
+        if (arrayMode) arrayInspector.apply()
+        else if (regionMode) regionInspector.apply()
+        else surface.finish()
+    }
     function chooseSelection(mode) {
+        pendingAlignment = ""
         backend.setSelectionMode(mode)
         surface.forceActiveFocus()
     }
     function showRight(page) {
         rightPage = page
         rightOpen = true
+    }
+    function setAlignmentReference(center, enabled) {
+        if (center) centerReference = enabled
+        else edgeReference = enabled
+    }
+    function arrangeSelection(alignment, mode) {
+        pendingAlignment = ""
+        if (!designMode) return
+        if (!alignment && mode === "array") { arrayAction.trigger(); return }
+        if (!alignment && mode === "region") { pickTool("region"); return }
+        const commands = alignment ? backend.alignCommands : backend.distributeCommands
+        const command = commands.find(entry => entry.mode === mode)
+        if (!command || backend.layoutCount < command.minimum) return
+        surface.forceActiveFocus()
+        if (alignment) {
+            if (command.method !== "grid" && (command.method === "center" ? centerReference : edgeReference))
+                pendingAlignment = mode
+            else backend.alignSelection(mode, [])
+        } else if (command.method.endsWith("-step")) layoutSpacingDialog.begin(mode)
+        else backend.distributeSelection(mode, "")
     }
     function showBottom(page, toggle) {
         bottomPage = toggle && page === bottomPage ? "" : page
@@ -176,6 +218,12 @@ ApplicationWindow {
         leftOpen = true
         Qt.callLater(function() { if (root.homeMode) homeProjects.search(); else if (root.libraryMode) libraryNavigator.showSearch(); else navigator.showSearch() })
     }
+    function findDesign(replace, fromResults) {
+        if (!designMode) { locate(); return }
+        if (boardMode || (fromResults && backend.findResult.type === "similar"))
+            similarDialog.begin(fromResults ? similarDialog.sampleMode : false, fromResults)
+        else findDialog.begin(replace)
+    }
     function guarded(action) {
         if (backend.dirty) {
             deferredAction = action
@@ -185,6 +233,8 @@ ApplicationWindow {
     function resetProjectView() {
         startSelected = false
         navigator.reset()
+        findDialog.reset()
+        similarDialog.viewKey = ""
         showBottom("", false)
         rightPage = boardMode ? "layers" : "properties"
         focusCanvas()
@@ -206,6 +256,7 @@ ApplicationWindow {
         guarded(function() { if (backend.openRecentProject(path)) resetProjectView() })
     }
     function showStartPage() {
+        stopCanvasTool()
         startSelected = true
         focusCanvas()
     }
@@ -247,6 +298,7 @@ ApplicationWindow {
             guarded(function() { allowClose = true; root.close() })
         }
     }
+    onDesignModeChanged: if (!designMode) pendingAlignment = ""
     Component.onCompleted: {
         observedMode = backend.mode
         observedTool = backend.activeTool
@@ -263,14 +315,18 @@ ApplicationWindow {
         function onSettingsChanged() {
             if (root.observedMode !== root.backend.mode) {
                 root.observedMode = root.backend.mode
+                root.pendingAlignment = ""
                 root.rightPage = root.backend.mode === "pcb" ? "layers" : "properties"
+                if (root.bottomPage === "search") root.showBottom("", false)
             }
             if (root.observedTool !== root.backend.activeTool) {
                 root.observedTool = root.backend.activeTool
+                root.pendingAlignment = ""
                 if (!["select", "pan", "wire"].includes(root.observedTool)) root.showRight("properties")
             }
         }
         function onSelectionChanged() {
+            root.pendingAlignment = ""
             const selected = root.backend.selectionTitle
             if (selected !== root.observedSelection) {
                 root.observedSelection = selected
@@ -292,8 +348,19 @@ ApplicationWindow {
     Action { id: copyAction; text: "复制"; enabled: root.designMode && backend.canCopy; onTriggered: { backend.copySelection(); surface.forceActiveFocus() } }
     Action { id: cutAction; text: "剪切"; enabled: root.designMode && backend.canCut; onTriggered: { backend.cutSelection(); surface.forceActiveFocus() } }
     Action { id: pasteAction; text: "粘贴"; enabled: root.designMode && backend.canPaste; onTriggered: { surface.paste(); surface.forceActiveFocus() } }
+    Action { id: arrayAction; text: "阵列对象…"; enabled: root.designMode && backend.canArray; onTriggered: root.pickTool("array") }
     Action { id: selectAllAction; text: "全部"; enabled: root.designMode; onTriggered: { surface.selectAll(); surface.forceActiveFocus() } }
-    Action { id: findAction; text: "查找对象"; shortcut: StandardKey.Find; onTriggered: root.locate() }
+    Action {
+        id: findAction
+        text: root.designMode ? (root.boardMode ? "查找…" : "查找替换…") : "查找对象"
+        enabled: !root.previewMode
+        shortcut: StandardKey.Find; onTriggered: root.findDesign(false, false)
+    }
+    Action {
+        id: similarAction
+        text: "查找相似对象…"; enabled: root.designMode
+        shortcut: "Ctrl+Shift+F"; onTriggered: similarDialog.begin(true, false)
+    }
     Action { id: fitAction; text: "适应全部"; onTriggered: if (root.previewMode) boardPreview.fit(); else if (root.libraryMode) librarySurface.fit(); else backend.fit() }
     Action { id: preview2dAction; text: "2D 预览"; onTriggered: root.openPreview("2d") }
     Action { id: preview3dAction; text: "3D 预览"; onTriggered: root.openPreview("3d") }
@@ -310,6 +377,7 @@ ApplicationWindow {
     Action { id: bomAction; text: "导出 BOM CSV…"; onTriggered: root.openExport("bom") }
     Action { id: cplAction; text: "坐标文件…"; enabled: root.boardMode; onTriggered: root.openExport("cpl") }
     Action { id: rebuildPoursAction; text: "重建全部铺铜"; enabled: root.boardMode; onTriggered: backend.rebuildPours() }
+    Action { id: measureAction; text: "测量距离"; enabled: root.boardMode; shortcut: "Alt+M"; onTriggered: root.pickTool("measure") }
 
     Shortcut { sequence: "F"; enabled: surface.activeFocus || librarySurface.activeFocus; onActivated: if (root.boardMode) backend.flipBoardView(); else fitAction.trigger() }
     Shortcut { sequence: "Home"; enabled: surface.activeFocus && root.boardMode; onActivated: fitAction.trigger() }
@@ -322,8 +390,8 @@ ApplicationWindow {
     Shortcut { sequences: [StandardKey.Cut]; enabled: surface.activeFocus && cutAction.enabled; onActivated: cutAction.trigger() }
     Shortcut { sequences: [StandardKey.Paste]; enabled: surface.activeFocus && pasteAction.enabled; onActivated: pasteAction.trigger() }
     Shortcut { sequences: [StandardKey.SelectAll]; enabled: surface.activeFocus && selectAllAction.enabled; onActivated: selectAllAction.trigger() }
-    Shortcut { sequence: "Escape"; enabled: surface.activeFocus; onActivated: surface.cancel() }
-    Shortcut { sequence: "Return"; enabled: surface.activeFocus; onActivated: surface.finish() }
+    Shortcut { sequence: "Escape"; enabled: surface.activeFocus; onActivated: if (root.pendingAlignment) root.pendingAlignment = ""; else surface.cancel() }
+    Shortcut { sequences: ["Return", "Enter"]; enabled: surface.activeFocus; onActivated: root.finishCanvasTool() }
     Shortcut { sequence: "Backspace"; enabled: surface.activeFocus; onActivated: surface.backPoint() }
     Shortcut { sequence: "W"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("wire") }
     Shortcut { sequence: "Alt+B"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("bus") }
@@ -337,8 +405,18 @@ ApplicationWindow {
     Shortcut { sequence: "T"; enabled: surface.activeFocus; onActivated: root.pickTool(root.boardMode ? "silktext" : "text") }
     Shortcut { sequence: "F2"; enabled: surface.activeFocus && !root.boardMode; onActivated: sheetNameDialog.begin(backend.currentSheet) }
     Shortcut { sequence: "X"; enabled: surface.activeFocus && root.boardMode; onActivated: root.pickTool("route") }
+    Shortcut { sequence: "Shift+P"; enabled: surface.activeFocus && root.boardMode && backend.canPlaceInRegion; onActivated: root.pickTool("region") }
     Shortcut { sequence: "V"; enabled: surface.activeFocus && root.boardMode; onActivated: surface.insertVia() }
     Shortcut { sequence: "E"; enabled: surface.activeFocus && root.boardMode; onActivated: root.pickTool("pour") }
+    Shortcut { sequence: "Ctrl+M"; enabled: surface.activeFocus && root.boardMode; onActivated: measureAction.trigger() }
+    Shortcut { sequence: "Shift+C"; enabled: surface.activeFocus && root.boardMode && (root.measureMode || surface.measurementInfo.count > 0); onActivated: surface.clearMeasurements() }
+    Shortcut { sequence: "Ctrl+Shift+L"; enabled: surface.activeFocus && backend.layoutCount >= 2; onActivated: root.arrangeSelection(true, "left") }
+    Shortcut { sequence: "Ctrl+Shift+R"; enabled: surface.activeFocus && backend.layoutCount >= 2; onActivated: root.arrangeSelection(true, "right") }
+    Shortcut { sequence: "Ctrl+Shift+O"; enabled: surface.activeFocus && backend.layoutCount >= 2; onActivated: root.arrangeSelection(true, "top") }
+    Shortcut { sequence: "Ctrl+Shift+B"; enabled: surface.activeFocus && backend.layoutCount >= 2; onActivated: root.arrangeSelection(true, "bottom") }
+    Shortcut { sequence: "Ctrl+Shift+E"; enabled: surface.activeFocus && backend.layoutCount >= 2; onActivated: root.arrangeSelection(true, "center-x") }
+    Shortcut { sequence: "Ctrl+Shift+H"; enabled: surface.activeFocus && backend.layoutCount >= 2; onActivated: root.arrangeSelection(true, "center-y") }
+    Shortcut { sequence: "Ctrl+Shift+G"; enabled: surface.activeFocus && backend.layoutCount > 0; onActivated: root.arrangeSelection(true, "grid") }
     Shortcut { sequence: "Shift+B"; enabled: surface.activeFocus && root.boardMode; onActivated: rebuildPoursAction.trigger() }
     Shortcut { sequence: "R"; enabled: librarySurface.activeFocus; onActivated: root.libraryEditor.rotate() }
     Shortcut { sequence: "P"; enabled: librarySurface.activeFocus; onActivated: root.pickLibraryTool(root.libraryEditor.kind === "symbol" ? "pin" : "pad") }
@@ -464,10 +542,17 @@ ApplicationWindow {
                     MenuItem { text: "多边形外部"; onTriggered: root.chooseSelection("polygon-outside") }
                     MenuItem { objectName: "selectFenceMenu"; text: "接触到线条的"; onTriggered: root.chooseSelection("fence") }
                 }
-                onObjectAdded: (index, item) => editMenu.insertMenu(editMenu.count, item)
+                onObjectAdded: (index, item) => {
+                    let position = 0
+                    while (position < editMenu.count && editMenu.itemAt(position) !== arrayMenuItem) ++position
+                    editMenu.insertMenu(position, item)
+                }
                 onObjectRemoved: (index, item) => editMenu.removeMenu(item)
             }
-            MenuItem { action: findAction }
+            MenuItem { id: arrayMenuItem; objectName: "arrayObjectsMenu"; action: arrayAction; visible: root.designMode; height: visible ? implicitHeight : 0 }
+            MenuItem { objectName: "editFindMenu"; action: findAction }
+            MenuItem { objectName: "editSimilarMenu"; action: similarAction; visible: root.designMode; height: visible ? implicitHeight : 0 }
+            MenuItem { objectName: "editLocateMenu"; text: "定位对象"; visible: root.designMode; height: visible ? implicitHeight : 0; onTriggered: root.locate() }
         }
         Menu {
             id: viewMenu
@@ -557,7 +642,20 @@ ApplicationWindow {
             ModeItem { text: "网络类管理器 / 设计规则…"; boardOnly: true; onTriggered: root.openRules() }
         }
         Menu {
+            id: layoutMenu
             title: "布局"
+            Instantiator {
+                model: root.designMode ? [true, false] : []
+                delegate: LayoutToolsMenu {
+                    required property bool modelData
+                    backend: root.backend; alignment: modelData
+                    edgeReference: root.edgeReference; centerReference: root.centerReference
+                    onReferenceChanged: (center, enabled) => root.setAlignmentReference(center, enabled)
+                    onRequested: mode => root.arrangeSelection(alignment, mode)
+                }
+                onObjectAdded: (index, item) => layoutMenu.insertMenu(index, item)
+                onObjectRemoved: (index, item) => layoutMenu.removeMenu(item)
+            }
             MenuItem { text: "选择 / 移动"; onTriggered: if (root.libraryMode) root.pickLibraryTool("select"); else root.pickTool("select") }
             MenuItem { text: "旋转 90°"; onTriggered: if (root.libraryMode) root.libraryEditor.rotate(); else backend.rotate() }
             ModeItem { objectName: "flipMenuItem"; text: "翻面"; boardOnly: true; enabled: visible && backend.canFlip; onTriggered: { backend.flipSelected(); surface.forceActiveFocus() } }
@@ -573,6 +671,7 @@ ApplicationWindow {
         }
         Menu {
             title: "工具"
+            ModeItem { objectName: "measureMenuItem"; boardOnly: true; action: measureAction }
             MenuItem { text: "元件库"; onTriggered: root.showBottom("library", true) }
             MenuItem { objectName: "toolsProjectLibrary"; text: "工程库"; onTriggered: root.showBottom("projectLibrary", true) }
             MenuItem { text: "操作日志"; onTriggered: root.showBottom("log", true) }
@@ -624,6 +723,7 @@ ApplicationWindow {
             onOpenRequested: openAction.trigger()
             onSaveRequested: saveAction.trigger()
             onFindRequested: findAction.trigger()
+            onSimilarRequested: similarAction.trigger()
             onFilterRequested: root.showRight("filters")
             onToolRequested: name => root.pickTool(name)
             onSelectionRequested: mode => root.chooseSelection(mode)
@@ -636,6 +736,9 @@ ApplicationWindow {
             onPoursRequested: root.openPours()
             onPreviewRequested: kind => root.openPreview(kind)
             onSettingsRequested: toolbarPreferences.begin(backend.mode)
+            edgeReference: root.edgeReference; centerReference: root.centerReference
+            onLayoutRequested: (alignment, mode) => root.arrangeSelection(alignment, mode)
+            onReferenceChanged: (center, enabled) => root.setAlignmentReference(center, enabled)
         }
         LibraryToolbar {
             objectName: "libraryToolbar"
@@ -807,10 +910,18 @@ ApplicationWindow {
                             anchors.fill: parent
                             acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
                             hoverEnabled: true
-                            cursorShape: backend.activeTool === "pan" || (pressedButtons & Qt.MiddleButton) ? Qt.ClosedHandCursor :
+                            cursorShape: root.pendingAlignment ? Qt.CrossCursor : backend.activeTool === "pan" || (pressedButtons & Qt.MiddleButton) ? Qt.ClosedHandCursor :
                                          backend.activeTool === "select" && ["rect", "toggle"].includes(backend.selectionMode) ? Qt.ArrowCursor : Qt.CrossCursor
                             onPressed: mouse => {
                                 surface.forceActiveFocus()
+                                if (root.pendingAlignment && mouse.button !== Qt.MiddleButton) {
+                                    if (mouse.button === Qt.RightButton || surface.alignToAt(root.pendingAlignment, mouse.x, mouse.y)) root.pendingAlignment = ""
+                                    return
+                                }
+                                if (mouse.button === Qt.RightButton && root.measureMode) {
+                                    measureMenu.popup(surface, mouse.x, mouse.y)
+                                    return
+                                }
                                 const context = mouse.button === Qt.RightButton ? surface.schematicContext(mouse.x, mouse.y) : ""
                                 if (context === "connector") connectorMenu.popup(surface, mouse.x, mouse.y)
                                 else if (context === "bus") busMenu.popup(surface, mouse.x, mouse.y)
@@ -897,9 +1008,36 @@ ApplicationWindow {
                 color: theme.panel
                 PropertyInspector {
                     anchors.fill: parent
-                    visible: !root.previewMode && !root.libraryMode && root.rightPage === "properties"
+                    visible: root.designMode && !root.measureMode && !root.arrayMode && !root.regionMode && root.rightPage === "properties"
                     backend: root.backend
                     onScopeRequested: keepoutLayersDialog.open()
+                    onFocusRequested: surface.forceActiveFocus()
+                }
+                MeasurementInspector {
+                    objectName: "measurementInspector"
+                    anchors.fill: parent
+                    visible: root.measureMode && root.rightPage === "properties"
+                    design: surface
+                    unit: backend.displayUnit
+                    onExitRequested: { root.stopCanvasTool(); surface.forceActiveFocus() }
+                    onFocusRequested: surface.forceActiveFocus()
+                }
+                ArrayInspector {
+                    id: arrayInspector
+                    anchors.fill: parent
+                    visible: root.arrayMode && root.rightPage === "properties"
+                    design: surface
+                    boardMode: root.boardMode
+                    onExitRequested: { root.stopCanvasTool(); surface.forceActiveFocus() }
+                    onCancelRequested: { surface.cancel(); surface.forceActiveFocus() }
+                    onFocusRequested: surface.forceActiveFocus()
+                }
+                RegionInspector {
+                    id: regionInspector
+                    anchors.fill: parent
+                    visible: root.regionMode && root.rightPage === "properties"
+                    design: surface
+                    onExitRequested: { root.stopCanvasTool(); surface.forceActiveFocus() }
                     onFocusRequested: surface.forceActiveFocus()
                 }
                 InspectorLayers {
@@ -952,6 +1090,7 @@ ApplicationWindow {
             visible: !root.previewMode && !root.homeMode
             Layout.fillWidth: true
             backend: root.backend
+            searchEnabled: root.designMode
             page: root.bottomPage
             panelHeight: Math.min(root.bottomSize, root.height * 0.45)
             onHeightRequested: value => root.bottomSize = Math.max(139, Math.min(root.height * 0.45, value))
@@ -966,6 +1105,8 @@ ApplicationWindow {
             onEntryRequested: (kind, identity) => root.openLibrary(kind, identity)
             onCreateEntry: kind => root.newLibrary(kind)
             onFocusRequested: root.focusCanvas()
+            onSearchFitRequested: { surface.fitSelection(); root.focusCanvas() }
+            onSearchEditRequested: replace => root.findDesign(replace, true)
         }
     }
 
@@ -978,7 +1119,7 @@ ApplicationWindow {
             spacing: 8
             Rectangle { width: 5; height: 5; radius: 2.5; color: backend.statusError ? theme.error : theme.accent }
             SmallText { text: backend.statusText; color: backend.statusError ? theme.error : theme.text; Layout.fillWidth: true }
-            SmallText { visible: !root.homeMode; text: root.previewMode ? (root.previewKind === "3d" ? "左键旋转 · 中键平移 · 滚轮缩放" : "拖动平移 · 滚轮缩放 · Shift+F 切换板面") : root.libraryMode ? "单击绘制或选择 · 滚轮缩放 · 中键平移" : backend.hint; Layout.fillWidth: true; Layout.preferredWidth: 275; font.pixelSize: 11 }
+            SmallText { visible: !root.homeMode; text: root.pendingAlignment ? "点击参考对象 · Esc 取消" : root.previewMode ? (root.previewKind === "3d" ? "左键旋转 · 中键平移 · 滚轮缩放" : "拖动平移 · 滚轮缩放 · Shift+F 切换板面") : root.libraryMode ? "单击绘制或选择 · 滚轮缩放 · 中键平移" : backend.hint; Layout.fillWidth: true; Layout.preferredWidth: 275; font.pixelSize: 11 }
             StatusBadge { visible: !root.homeMode && !root.previewMode; label: root.libraryMode ? librarySurface.coordinates : backend.cursorText; monospaced: true }
             SmallText { visible: root.boardMode && backend.boardFlipped; objectName: "flippedViewStatus"; text: "底面视角"; color: theme.accent }
             StatusBadge { visible: root.designMode; label: root.boardMode ? backend.drawingLayer : backend.currentSheet; highlighted: true }
@@ -987,6 +1128,18 @@ ApplicationWindow {
         }
     }
 
+    Menu {
+        id: measureMenu
+        objectName: "measurementContext"
+        onClosed: surface.forceActiveFocus()
+        MenuItem {
+            objectName: "measurementClearMenu"
+            text: "清除测量结果"
+            enabled: surface.measurementInfo.stage > 0 || surface.measurementInfo.count > 0
+            onTriggered: surface.clearMeasurements()
+        }
+        MenuItem { text: "退出测量"; onTriggered: root.stopMeasurement() }
+    }
     Menu {
         id: connectorMenu
         objectName: "connectorContext"
@@ -1008,12 +1161,15 @@ ApplicationWindow {
             onObjectAdded: (index, item) => connectorMenu.insertItem(index + 1, item)
             onObjectRemoved: (index, item) => connectorMenu.removeItem(item)
         }
+        MenuSeparator {}
+        MenuItem { action: similarAction }
     }
     Menu {
         id: busMenu
         objectName: "busContext"
         onClosed: surface.forceActiveFocus()
         MenuItem { objectName: "busFanoutMenu"; text: "扇出总线分支…"; onTriggered: fanoutDialog.open() }
+        MenuItem { action: similarAction }
         MenuItem { action: copyAction }
         MenuItem { text: "删除总线"; onTriggered: backend.remove() }
     }
@@ -1022,10 +1178,14 @@ ApplicationWindow {
         objectName: "blockContext"
         onClosed: surface.forceActiveFocus()
         MenuItem { objectName: "blockExpandMenu"; text: "展开子图页"; onTriggered: backend.crossProbe() }
+        MenuItem { action: similarAction }
         MenuItem { action: copyAction }
         MenuItem { text: "删除模块符号"; onTriggered: backend.remove() }
     }
     ToolbarPreferences { id: toolbarPreferences; anchors.centerIn: parent; backend: root.backend; onClosed: root.focusCanvas() }
+    LayoutSpacingDialog { id: layoutSpacingDialog; anchors.centerIn: parent; backend: root.backend; onClosed: root.focusCanvas() }
+    FindDialog { id: findDialog; anchors.centerIn: parent; backend: root.backend; onResultsRequested: root.showBottom("search", false); onClosed: root.focusCanvas() }
+    SimilarDialog { id: similarDialog; anchors.centerIn: parent; backend: root.backend; onResultsRequested: root.showBottom("search", false); onClosed: root.focusCanvas() }
     Menu {
         id: objectEditMenu
         objectName: "objectEditMenu"
@@ -1033,6 +1193,7 @@ ApplicationWindow {
         MenuItem { action: copyAction }
         MenuItem { action: pasteAction }
         MenuItem { action: cutAction }
+        MenuItem { objectName: "objectSimilarMenu"; action: similarAction; enabled: backend.selectionCount > 0 }
         MenuItem { text: "删除选中对象"; enabled: backend.canRemove; onTriggered: backend.remove() }
     }
     BusFanoutDialog {
@@ -1224,7 +1385,7 @@ ApplicationWindow {
         standardButtons: Dialog.Close
         onClosed: root.focusCanvas()
         contentItem: SmallText {
-            text: "Ctrl+A  全选    Ctrl+C／X／V  复制／剪切／粘贴\nShift+点击  加选    Ctrl+拖动  复制\nCtrl+F  查找对象    F8  设计检查\nF  适应全部（原理图）／翻转板子（PCB）\nHome  PCB 适应全部    Shift+F  2D 预览切换板面\nW  导线    Alt+B  总线    Tab  放置端口参数\nL  网络标签    Shift+L  跨页标识\nAlt+L  折线    Alt+A  圆弧    Alt+Z  贝塞尔\nAlt+R  矩形    N  非连接    T  文本    F2  重命名\nX  PCB 布线    V  过孔 / 换层    E  铺铜\nR  旋转    Delete  删除    Enter  结束绘制\nEsc  取消    中键  平移    滚轮  缩放"
+            text: "Ctrl+A  全选    Ctrl+C／X／V  复制／剪切／粘贴\nShift+点击  加选    Ctrl+拖动  复制\nCtrl+F  查找对象    F8  设计检查\nF  适应全部（原理图）／翻转板子（PCB）\nHome  PCB 适应全部    Shift+F  2D 预览切换板面\nW  导线    Alt+B  总线    Tab  放置端口参数\nL  网络标签    Shift+L  跨页标识\nAlt+L  折线    Alt+A  圆弧    Alt+Z  贝塞尔\nAlt+R  矩形    N  非连接    T  文本    F2  重命名\nX  PCB 布线    V  过孔 / 换层    E  铺铜\nAlt+M  PCB 测量距离    Shift+C  清除测量\nShift+P  PCB 元件区域分布\nCtrl+Shift+G  对齐网格    Ctrl+Shift+L  左对齐\nR  旋转    Delete  删除    Enter  确认预览 / 结束绘制\nEsc  取消    中键  平移    滚轮  缩放"
             lineHeight: 1.4
         }
     }

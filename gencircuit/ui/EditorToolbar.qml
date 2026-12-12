@@ -15,12 +15,15 @@ Rectangle {
     readonly property var layout: arrange(commands, width)
     property bool showRulers: true
     property bool filtering: false
+    property bool edgeReference: false
+    property bool centerReference: false
     signal newRequested()
     signal newSheetRequested()
     signal newLibraryRequested(string kind)
     signal openRequested()
     signal saveRequested()
     signal findRequested()
+    signal similarRequested()
     signal filterRequested()
     signal toolRequested(string name)
     signal selectionRequested(string mode)
@@ -33,47 +36,51 @@ Rectangle {
     signal poursRequested()
     signal previewRequested(string kind)
     signal settingsRequested()
+    signal layoutRequested(bool alignment, string mode)
+    signal referenceChanged(bool center, bool enabled)
     implicitHeight: 42
     color: tones.panelTop
     clip: true
     Theme { id: tones }
 
     function isChoice(key) { return ["gridChoice", "unitChoice", "routeAngle"].includes(key) }
-    function metrics(key, compact) {
+    function metrics(key, density) {
         switch (key) {
         case "space": return 0
-        case "divider": return compact ? 6 : 13
-        case "gridChoice": return compact ? 48 : 74
-        case "unitChoice": return compact ? 48 : 58
-        case "routeAngle": return compact ? 55 : 81
-        case "pcbPreviewButton": return compact ? 37 : 52
-        case "checkButton": return compact ? 34 : 45
-        case "gerberButton": return compact ? 23 : 79
-        case "cplButton": return compact ? 23 : 62
-        case "pdfButton": return compact ? 47 : 62
-        case "bomButton": return compact ? 23 : 66
-        default: return compact ? 21 : 30
+        case "divider": return [13, 10, 6][density]
+        case "gridChoice": return [74, 61, 47][density]
+        case "unitChoice": return [58, 52, 44][density]
+        case "routeAngle": return [81, 68, 52][density]
+        case "pcbPreviewButton": return [52, 44, 35][density]
+        case "checkButton": return [45, 39, 33][density]
+        case "gerberButton": return [79, 65, 22][density]
+        case "cplButton": return [62, 52, 22][density]
+        case "pdfButton": return [62, 55, 45][density]
+        case "bomButton": return [66, 58, 22][density]
+        default: return [30, 26, 19][density]
         }
     }
     function arrange(items, extent) {
         const available = Math.max(0, extent - 52)
-        const fullWidth = items.reduce((total, item) => total + metrics(item.key, false), 0)
-        const compact = fullWidth > available
-        const total = compact ? items.reduce((sum, item) => sum + metrics(item.key, true), 0) : fullWidth
+        let density = 0, total = 0
+        for (; density <= 2; ++density) {
+            total = items.reduce((sum, item) => sum + metrics(item.key, density), 0)
+            if (total <= available || density === 2) break
+        }
         const ending = total <= available ? available : Math.max(0, available - 33)
         let widthUsed = 0, end = items.length
         for (let index = 0; index < items.length; ++index) {
-            const span = metrics(items[index].key, compact)
+            const span = metrics(items[index].key, density)
             if (widthUsed + span > ending) { end = index; break }
             widthUsed += span
         }
         const hasOverflow = end < items.length
         while (end > 0 && ["space", "divider"].includes(items[end - 1].key)) {
             --end
-            widthUsed -= metrics(items[end].key, compact)
+            widthUsed -= metrics(items[end].key, density)
         }
         const visible = items.slice(0, end).map(item => ({key: item.key, glyph: item.glyph, label: item.label, shortcut: item.shortcut,
-            span: item.key === "space" ? Math.max(9, ending - widthUsed) : metrics(item.key, compact)}))
+            span: item.key === "space" ? Math.max(9, ending - widthUsed) : metrics(item.key, density)}))
         if (!hasOverflow) {
             const nominalWidth = visible.reduce((sum, item) => sum + item.span, 0)
             if (nominalWidth > available) {
@@ -81,7 +88,7 @@ Rectangle {
                 if (space) space.span = Math.max(0, space.span - (nominalWidth - available))
             }
         }
-        return {visible: visible, hidden: items.slice(end).filter(item => item.key !== "divider" && item.key !== "space"), compact: compact}
+        return {visible: visible, hidden: items.slice(end).filter(item => item.key !== "divider" && item.key !== "space"), density: density, compact: density === 2}
     }
     function titleFor(key) {
         switch (key) {
@@ -98,16 +105,20 @@ Rectangle {
         switch (key) {
         case "editUndo": return backend.canUndo
         case "editRedo": return backend.canRedo
+        case "arrayButton": return backend.canArray
         case "editCopy": return backend.canCopy
         case "editCut": return backend.canCut
         case "editPaste": return backend.canPaste
         case "zoomSelection": return backend.selectionCount > 0
         case "flipButton": return backend.canFlip
+        case "alignButton": return backend.layoutCount > 0
+        case "distributeButton": return backend.layoutCount > 1 || backend.canArray
         default: return true
         }
     }
     function active(key) {
         switch (key) {
+        case "arrayButton": return backend.activeTool === "array"
         case "filterButton": return filtering
         case "rulerButton": return showRulers
         case "gridButton": return backend.showGrid
@@ -139,6 +150,8 @@ Rectangle {
         case "fileSave": saveRequested(); break
         case "editUndo": backend.undo(); break
         case "editRedo": backend.redo(); break
+        case "arrayButton": toolRequested("array"); break
+        case "similarButton": similarRequested(); break
         case "editCopy": backend.copySelection(); design.forceActiveFocus(); break
         case "editCut": backend.cutSelection(); design.forceActiveFocus(); break
         case "editPaste": design.paste(); design.forceActiveFocus(); break
@@ -160,6 +173,8 @@ Rectangle {
         case "checkButton": checkRequested(); break
         case "rotateButton": backend.rotate(); break
         case "flipButton": backend.flipSelected(); break
+        case "alignButton": alignMenu.popup(anchor, 0, anchor.height + 4); break
+        case "distributeButton": distributeMenu.popup(anchor, 0, anchor.height + 4); break
         case "toolbarRules": rulesRequested(); break
         case "toolbarPours": poursRequested(); break
         case "gerberButton": exportRequested("gerber"); break
@@ -210,7 +225,7 @@ Rectangle {
                             enabled: toolbar.allowed(cell.key)
                             active: toolbar.active(cell.key)
                             inset: 2
-                            iconSize: toolbar.layout.compact ? 16 : 18
+                            iconSize: [18, 17, 15][toolbar.layout.density]
                             onClicked: toolbar.run(cell.key, commandButton)
                         }
                     }
@@ -222,8 +237,14 @@ Rectangle {
                             Accessible.name: cell.modelData.label
                             model: toolbar.choices(cell.key)
                             currentIndex: toolbar.choiceIndex(cell.key)
-                            padding: 0; leftPadding: 7; rightPadding: 15
+                            padding: 0
+                            leftPadding: toolbar.layout.compact ? 5 : 7
+                            rightPadding: toolbar.layout.compact ? 12 : 15
                             font.pixelSize: 11
+                            contentItem: Text {
+                                text: input.displayText; font: input.font; color: tones.text
+                                verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+                            }
                             background: Rectangle {
                                 anchors.fill: parent; anchors.margins: 2
                                 radius: 5
@@ -232,7 +253,7 @@ Rectangle {
                             }
                             indicator: Mark {
                                 glyph: "down"; ink: tones.muted; width: 11; height: 11
-                                x: input.width - width - 5; anchors.verticalCenter: parent.verticalCenter
+                                x: input.width - width - (toolbar.layout.compact ? 3 : 5); anchors.verticalCenter: parent.verticalCenter
                             }
                             popup.y: height + 4
                             onActivated: index => toolbar.setChoice(cell.key, index)
@@ -271,6 +292,18 @@ Rectangle {
         id: previewMenu
         MenuItem { objectName: "toolbarPreview2D"; text: "2D 预览"; onTriggered: toolbar.previewRequested("2d") }
         MenuItem { objectName: "toolbarPreview3D"; text: "3D 预览"; onTriggered: toolbar.previewRequested("3d") }
+    }
+    LayoutToolsMenu {
+        id: alignMenu
+        backend: toolbar.backend; alignment: true
+        edgeReference: toolbar.edgeReference; centerReference: toolbar.centerReference
+        onReferenceChanged: (center, enabled) => toolbar.referenceChanged(center, enabled)
+        onRequested: mode => toolbar.layoutRequested(true, mode)
+    }
+    LayoutToolsMenu {
+        id: distributeMenu
+        backend: toolbar.backend; alignment: false
+        onRequested: mode => toolbar.layoutRequested(false, mode)
     }
     Menu {
         id: overflowMenu

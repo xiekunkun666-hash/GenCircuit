@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import sys
 
-from . import __version__, board, fragments, library, measurement, placement, pours, profile, project, schematic, schematic_graphics, storage
+from . import __version__, arrange, arraying, board, fragments, library, measurement, placement, pours, profile, project, region_layout, schematic, schematic_graphics, search, storage
 from .demo import led_demo
 from .export import write_bom, write_gerber
 
@@ -41,6 +41,11 @@ def parser():
     edit = commands.add_parser('apply', help='Apply an atomic JSON batch with revision checking')
     edit.add_argument('project', type=Path)
     edit.add_argument('--ops', required=True, help='UTF-8 JSON batch file, or - for stdin')
+    find = commands.add_parser('find', help='Find text or similar object attributes without changing the project')
+    find.add_argument('project', type=Path)
+    find.add_argument('--query', required=True, help='UTF-8 JSON query file, or - for stdin')
+    find.add_argument('--limit', type=int, default=1000, help=f'Rows per page (1–{search.MAX_ROWS})')
+    find.add_argument('--offset', type=int, default=0, help='Zero-based result offset')
     copy = commands.add_parser('copy', help='Read selected objects as a self-contained JSON fragment')
     copy.add_argument('project', type=Path)
     copy.add_argument('--view', choices=fragments.VIEWS, default='schematic')
@@ -109,7 +114,19 @@ def execute(args):
                                               'block': {'block': ['block_id', 'child_port_id']}}},
                     'selection': {'fragment_format': fragments.FORMAT, 'object': ['kind', 'id'],
                                   'schematic_kinds': list(fragments.SHEET_OBJECTS), 'pcb_kinds': list(fragments.BOARD_OBJECTS),
-                                  'pcb_copy_kinds': list(fragments.BOARD_RECORDS)},
+                                  'pcb_copy_kinds': list(fragments.BOARD_RECORDS), 'align_modes': list(arrange.ALIGN),
+                                  'distribute_modes': list(arrange.DISTRIBUTE), 'arrange_kinds': arrange.KINDS},
+                     'measure': {'input_unit': 'mm', 'output_units': list(placement.UNITS), 'angle': '+X toward +Y, degrees'},
+                     'array': {'max_cells': arraying.MAX_CELLS, 'max_new_objects': arraying.MAX_OBJECTS,
+                               'rect': {'required': ['rows', 'columns', 'pitch_x', 'pitch_y'], 'optional': ['order', 'rotation']},
+                               'circle': {'required': ['count', 'center'], 'optional': ['angle_step', 'direction', 'rotation', 'follow']},
+                               'orders': list(arraying.ORDERS), 'directions': list(arraying.DIRECTIONS)},
+                     'placement_region': {'max_components': region_layout.MAX_PARTS, 'unit': 'mm',
+                                          'bounds': ['left', 'top', 'right', 'bottom'], 'default_grid': 0.1},
+                     'search': {'types': ['text', 'similar'], 'scopes': search.SCOPES, 'text_matches': search.TEXT_MATCH,
+                                'property_matches': search.PROPERTY_MATCH, 'kinds': search.KINDS, 'fields': search.KIND_FIELDS,
+                                'replaceable': search.REPLACEABLE, 'batch_editable': search.EDITABLE,
+                                'target': ['sheet', 'kind', 'id', 'field'], 'max_rows': search.MAX_ROWS},
                     'library': {'pin_types': list(library.PIN_TYPES), 'pad_shapes': list(library.PAD_SHAPES),
                                 'pad_sides': list(library.PAD_SIDES), 'graphics': list(library.GRAPHICS),
                                 'pin': {'required': ['number', 'at'], 'optional': ['name', 'rotation', 'length', 'electrical']},
@@ -146,6 +163,10 @@ def execute(args):
         case 'copy':
             objects = [value.split(':', 1) for value in args.objects]
             return fragments.capture(document, args.view, objects, args.sheet), 0
+        case 'find':
+            content = sys.stdin.buffer.read() if args.query == '-' else Path(args.query).read_bytes()
+            query = json.loads(content.decode('utf-8-sig'))
+            return {'revision': document['revision'], **search.report(document, query, limit=args.limit, offset=args.offset)}, 0
         case 'sheets':
             diagram = document['schematic']
             return {'revision': document['revision'], 'global_labels': diagram['global_labels'], 'sheets': schematic.sheet_index(diagram)}, 0

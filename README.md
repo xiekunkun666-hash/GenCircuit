@@ -20,6 +20,8 @@ PySide6-Essentials 要求 6.9 或以上，铺铜几何使用 Shapely 2.1 或以�
 
 两个编辑器都从顶部菜单和横向工具栏开始：左边是打开、保存、撤销、查找和视图，中间随图纸切换成原理图的元件／导线／网络标签，或 PCB 的过孔／板框／区域／布线。图纸页签在画布上方；左侧是**图页、网络、元件、对象**。右侧原理图默认显示**属性**，PCB 默认显示**图层**。两边可收起，也可拖动分隔线调整宽度。
 
+工具栏最右的齿轮（**设置 → 顶部工具栏**）能分别调整原理图和 PCB 的按钮。选一个位置，添加、移除或上移／下移；点**应用**立即生效，或点**确定**保存并关闭。左下的**导入配置／导出配置**可用同一个 JSON 文件带走两套布局，导入后先预览列表再应用。窄窗口先缩紧按钮，放不下的工具自动收进右侧**更多**。
+
 1. 切到**原理图**，用顶部的元件按钮或底部的**元件库**打开库。搜索器件后，右边可以预览符号和封装；双击表格或点**放置**，再点画布。选中对象后，右侧可修改元件值、位置、旋转和兼容封装。
 2. `W` 画导线：点引脚开始，点空白处加拐点，点另一个引脚或已有导线连接。`L` 放网络标签，先在属性栏填网名。同名标签会把不同位置的导线接到同一网络。
 3. 点 **更新 PCB** 导入元件和网络。右侧 **图层管理器** 设置 2–32 偶数铜层和板厚；从图层列表选当前铜层。`X` 从带网络的焊盘走线；在右侧设好换层目标和过孔类型，再把鼠标放到换层位置按 `V`。选「按起止层」会按指定跨度生成通孔、盲孔或埋孔。
@@ -40,6 +42,11 @@ PySide6-Essentials 要求 6.9 或以上，铺铜几何使用 Shapely 2.1 或以�
 - 选中 PCB 元件，在**布局 → 翻面**，或点顶栏旋转旁边的翻面按钮；右侧**面别**也能切换。贴片焊盘和封装丝印随元件镜像到对应面，通孔仍贯穿铜层。原走线留在原位；翻面后按 `F8` 检查需要重新连接的网络。
 - 在右侧**图层**选**顶层丝印**或**底层丝印**。顶栏禁区右边是折线和文字，也可从**放置 → 线条 → 折线**或**放置 → 文本**进入。折线逐点点击、按 `Enter` 结束，选中后可拖整条线或拖顶点；`T` 放文字，右侧可改内容、字高和旋转。两种对象都能翻面，底层字从板的背面看是正的。
 - **导出 → 坐标文件**也在顶栏 Gerber 旁边。可选 CSV、TXT、XLSX、毫米或 mil，可按面统计、调整列顺序，或只输出全贴片器件。坐标和 Gerber 共用板框左下原点；交嘉立创贴片时用默认设置：逗号 CSV、mm、两个底层镜像选项留空。上传时用工厂的装配预览检查极性和 1 脚方向。
+
+### PCB 测量距离
+
+- 丝印文本右侧的斜尺按钮是**工具 → 测量距离**（`Alt+M`，也可用 `Ctrl+M`）。点起点和终点，画布和右侧显示直线距离、带正负号的 X/Y 差和角度。右侧可以在候选焊盘中心、铜边、孔边、走线和板形端点之间切换，或关闭对象吸附改用网格点。
+- 打开**保留测量结果**可以连续比对多组尺寸；`Shift+C`、右键**清除测量结果**或右侧删除按钮清空。换单位会刷新读数。完成的结果也记在底部**日志**中，测量不会写入 `.gcp`。
 
 ### PCB 翻板与预览
 
@@ -68,6 +75,18 @@ PySide6-Essentials 要求 6.9 或以上，铺铜几何使用 Shapely 2.1 或以�
 - **放置 → 图片**可选 PNG、JPEG 等本地图片，也可直接粘贴剪贴板里的图。先看跟随光标的预览，再点击放置。拖动图片角点可调整尺寸，按住 `Shift` 保持比例。图片嵌入 `.gcp`，随图纸一起导出 PDF。
 - 原理图和 PCB 都能用鼠标框选，`Shift` 点击加选，`Ctrl+A` 全选。**编辑 → 选择对象**还有矩形或多边形内外选择和划线选择。多选后可一起移动或删除；顶部缩放组可以适应选中对象或指定区域。
 - 用 `Ctrl+C/X/V` 复制、剪切、粘贴，或按住 `Ctrl` 拖动复制。粘贴先预览，点一下放置，可一次撤销。原理图复制会给元件分配新位号，保留选中对象内部的连线；PCB 可复制走线、过孔、区域和丝印，封装仍由原理图更新。
+
+### 对齐和分布
+
+- 两个编辑器都可从**布局 → 对齐**或顶部旋转组旁的按钮进入。选中至少两项可按左、右、顶、底边或水平／垂直中心对齐；单项也可以对齐网格。勾选相应的**选择参考对象**选项后，执行命令再在画布点参照对象。
+- **布局 → 分布**可保持两端不动、均分中间间距，或按左／上边沿等距排列。选「指定间距」可以按中心或边沿给出数值，两项即可用。原理图支持器件、模块、文字和图形；PCB 支持封装、走线、过孔、丝印和区域。移动 PCB 封装后用 `F8` 查原走线是否需要重接。
+
+### 阵列与元件区域分布
+
+- 原理图或 PCB 选中对象后，点**编辑 → 阵列对象**、顶栏撤销／重做旁的四宫格，或**布局 → 分布 → 阵列分布**。右侧可设矩形行列、间距和编号顺序，或设圆心、数量和方向。支持在图上取间距、取圆心并看蓝色预览，点**应用阵列**或按 `Enter` 提交，`Esc` 退出。阵列总数包括原件，原件留在原位。
+- 原理图导线跟随副本对应的引脚。PCB 封装复制时会建一张 `PCB 阵列` 原理图页，分配新位号，新元件引脚暂不接线；带网铜对象和封装请分开阵列。对象旋转支持 90° 的倍数。
+- PCB 选中至少两个元件，点**布局 → 分布 → 元件区域分布**或按 `Shift+P`。在板上拖出矩形，可以调整最小间距。蓝色虚线显示摆放结果，单次应用或撤销全部元件；放不下时可以重新框选。原走线留在原处，摆放后按 `F8` 查需要重接的线。
+- 对刚创建的空白工程应用 `examples/array-and-layout.json`，即可生成带挖槽和禁区、双面放置的演示板。
 
 ### 工程库：符号、封装和器件
 
@@ -105,6 +124,10 @@ $py = '.\.venv\Scripts\python.exe'
 - `graphic.add` / `.update` / `.remove` 编辑原理图图形：`type` 是 `polyline`、`arc`、`bezier`、`circle`、`ellipse`、`rect` 或 `image`。`points` 为坐标数组；圆弧是起点、终点、经过点，圆形用圆心和圆周点，贝塞尔用起点加每段的两个控制点和一个终点。图片用两个对角点和 `data`（Base64 PNG）。图形可传 `width`、`style`（`solid`/`dash`/`dot`）、`color` 和封闭图形的可选 `fill`；颜色用 `#RRGGBB`。
 - `copy 工程.gcp --sheet P1 --object part:TP1 --object wire:W1` 返回独立的 JSON 对象片段。把它传给 `selection.paste` 的 `fragment`，指定 `offset: [x, y]`，原理图可指定目标 `sheet`。片段包含所需的工程库和层次子页；外部引脚锚点会变成普通坐标。
 - 同工程用 `selection.duplicate`、`selection.move`、`selection.remove` 批量编辑，`objects` 填 `[ ["part", "TP1"], ["wire", "W1"] ]`；复制和移动另传 `offset`，跨页复制可用 `source` 和 `sheet`。PCB 用 `view: "pcb"`，可复制对象类型见 `schema`，携带的网络须在目标板上存在。
+- `selection.align` 和 `selection.distribute` 使用相同的 `objects`、`view` 和 `sheet`。例如 `{"op":"selection.align","objects":[["part","TP1"],["part","TP2"]],"mode":"top","reference":["part","TP1"]}`。`mode: "grid"` 用 `grid` 指定步长；`horizontal-edge-step` 等指定间距模式用 `spacing`。模式和适用对象见 `schema`；PCB 批次的数值用毫米。
+- `selection.array` 也使用 `objects`、`view` 和 `sheet`。`pattern` 可写 `{"type":"rect","rows":2,"columns":3,"pitch_x":160,"pitch_y":80,"order":"rows"}`，或写 `{"type":"circle","count":4,"center":[20,15],"direction":"clockwise"}`。`order` 支持 `rows`（先水平）和 `columns`（先垂直）；圆阵列可指定 `angle_step`。两种阵列都可指定 `rotation`，圆阵列的 `follow: true` 要用 90° 倍数的角间距。一次最多 144 个阵列位置。
+- `pcb.place_region` 接受 `refs` 位号数组和 `bounds: [左, 上, 右, 下]`，可选 `spacing` 和 `grid`，单位是 mm。按封装外形大小排布 2–256 个元件，绕开板边、挖槽、放置禁区和未选元件；不移动原走线。没有找到空位时整条操作失败。
+- `measure 工程.gcp --from 2 6 --to 5 2 --unit mm` 只读取工程并返回两点距离、`dx`、`dy` 和角度。输入是工程毫米坐标（X 向右、Y 向下），输出可选 `mm` 或 `mil`，角度从 +X 朝 +Y 为正。
 - `pcb.sync` 汇总所有图页的元件与网络，保留摆放位置、角度、面别和走线。原理图删元件、改封装或改网络后，先同步再检查；原来的走线可能需要重画。`examples/cross-page.json` 是已布线的跨页样板；`examples/bus-hierarchy.json` 是总线接入两个模块的三页样板，同样可以从空白工程用 `apply` 生成。
 - `export 工程.gcp --format pdf --out 原理图.pdf` 导出整份原理图；带 `--sheet P2` 只导出该页。PDF 使用系统字体，导出中文页需要系统有中文字体。
 - `stackup` 返回工程铜层顺序、铜厚、介质厚度与总板厚。`pcb.stackup` 可用 `count` + `thickness` 选预设，或用 `stackup: {"copper": [...], "dielectric": [...]}` 传入从顶到底的厚度明细。
@@ -131,3 +154,5 @@ $py = '.\.venv\Scripts\python.exe'
 Gerber ZIP 包含每层铜（含实际铺铜）、外层阻焊、贴片焊盘锡膏开口、顶底层丝印、板框和挖槽，以及按跨度分开的镀铜钻孔。打样前用独立 Gerber 查看器复核丝印、锡膏和钻孔，并向工厂确认叠层和盲埋孔工艺。项目导入、自动布线和 3D 器件模型等待补项见 `ROADMAP.md`。
 
 开发时，`python -m unittest discover -s tests` 跑工程回归。`python -m tests.gui_workspace`、`python -m tests.gui_pours`、`python -m tests.gui_sheets`、`python -m tests.gui_bus_hierarchy`、`python -m tests.gui_schematic_editing`、`python -m tests.gui_library`、`python -m tests.gui_assembly`、`python -m tests.gui_preview` 和 `python -m tests.gui_start` 用真实 Qt 窗口检查编辑布局和操作。安装 Gerbonara 后，可用 `python -m tests.verify_assembly_gerber 制造.zip` 验证 `examples/double-sided-assembly.json` 的制板文件。
+
+`python -m tests.gui_toolbar`、`python -m tests.gui_measurement`、`python -m tests.gui_arrange` 和 `python -m tests.gui_array_region` 分别检查工具栏配置导入导出、测量卡片与吸附、两种编辑器的对齐和分布、阵列与元件摆放。

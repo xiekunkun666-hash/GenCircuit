@@ -1,6 +1,6 @@
 from copy import deepcopy
 
-from . import board, library, profile, project, schematic
+from . import arrange, arraying, board, library, profile, project, schematic
 from .validation import ProjectError, angle, array, identifier, lookup, mapping, number, point, title
 
 
@@ -187,31 +187,43 @@ def shift(at, delta):
     return point([at[0] + delta[0], at[1] + delta[1]], '对象坐标')
 
 
-def translate_board(item, delta):
+def map_board(item, map_at, turn=0):
     if 'at' in item:
-        item['at'] = shift(item['at'], delta)
+        item['at'] = map_at(item['at'])
+        if turn and 'rotation' in item:
+            item['rotation'] = (item['rotation'] + turn) % 360
     elif 'points' in item:
-        item['points'] = [shift(at, delta) for at in item['points']]
+        item['points'] = [map_at(at) for at in item['points']]
     else:
         shape = item['shape']
         if shape['type'] == 'rect':
             limits = shape['bounds']
-            shape['bounds'] = [*shift(limits[:2], delta), *shift(limits[2:], delta)]
+            shape['bounds'] = list(profile.edge_bounds(map_at(limits[:2]), map_at(limits[2:])))
         elif shape['type'] == 'circle':
-            shape['center'] = shift(shape['center'], delta)
+            shape['center'] = map_at(shape['center'])
         else:
-            shape['points'] = [shift(at, delta) for at in shape['points']]
+            shape['points'] = [map_at(at) for at in shape['points']]
 
 
-def translate_schematic(kind, item, delta, remap):
+def translate_board(item, delta):
+    map_board(item, lambda at: shift(at, delta))
+
+
+def map_schematic(kind, item, map_at, remap, turn=0):
     if kind in ('part', 'block', 'text', 'busentry'):
-        item['at'] = shift(item['at'], delta)
+        item['at'] = map_at(item['at'])
+    if turn and 'rotation' in item:
+        item['rotation'] = (item['rotation'] + turn) % 360
     if kind in ('bus', 'graphic'):
-        item['points'] = [shift(at, delta) for at in item['points']]
+        item['points'] = [map_at(at) for at in item['points']]
     elif kind == 'wire':
         item['points'] = [remap(at) for at in item['points']]
     elif kind in schematic.MARK_COLLECTIONS or kind == 'busentry':
         item['anchor'] = remap(item['anchor'])
+
+
+def translate_schematic(kind, item, delta, remap):
+    map_schematic(kind, item, lambda at: shift(at, delta), remap)
 
 
 def merge_library(existing, added):
@@ -226,30 +238,28 @@ def merge_library(existing, added):
     return library.validate(existing)
 
 
-def paste(document, fragment, delta, sheet_id, catalog):
-    _, pages = read(fragment)
+def insert_fragment(document, destination, fragment, catalog, pages, map_at, turn=0):
     view = fragment['view']
-    destination = section_for(document, view, sheet_id)
     if view == 'pcb':
         nets = {net['name'] for net in destination['nets']}
         for kind, items in fragment['objects'].items():
             collection, _, prefix = BOARD_OBJECTS[kind]
-            for item in items:
+            for source in items:
+                item = deepcopy(source)
                 if item.get('net') is not None and title(item['net'], 'PCB 网络名') not in nets:
                     raise ProjectError(f'目标 PCB 没有网络 {item["net"]}')
-                translate_board(item, delta)
+                map_board(item, map_at, turn)
                 item['id'] = project.next_id(destination[collection], prefix)
                 destination[collection].append(item)
         return catalog
 
-    catalog = merge_library(document['library'], fragment['library'])
     diagram = document['schematic']
     reserved_parts = schematic.all_parts(diagram)
     object_ids = {}
 
     def remap(at):
         if not isinstance(at, dict):
-            return shift(at, delta)
+            return map_at(at)
         key = 'pin' if 'pin' in at else 'block'
         ref, pin = at[key]
         return {key: [object_ids['part' if key == 'pin' else 'block', ref], pin]}
@@ -258,9 +268,10 @@ def paste(document, fragment, delta, sheet_id, catalog):
     for kind in ('part', 'block', 'bus', *(name for name in SHEET_OBJECTS if name not in ('part', 'block', 'bus'))):
         collection, field, prefix = SHEET_OBJECTS[kind]
         items = destination[collection]
-        for (source_kind, original), item in source_items.items():
+        for (source_kind, original), source in source_items.items():
             if source_kind != kind:
                 continue
+            item = deepcopy(source)
             if kind == 'part':
                 item['ref'] = project.next_id(reserved_parts, catalog.symbols[item['symbol']].prefix, 'ref')
                 reserved_parts.append(item)
@@ -278,9 +289,164 @@ def paste(document, fragment, delta, sheet_id, catalog):
                 elif kind == 'busentry':
                     item['bus'] = object_ids['bus', item['bus']]
                 object_ids[kind, original] = item[field]
-            translate_schematic(kind, item, delta, remap)
+            map_schematic(kind, item, map_at, remap, turn)
             items.append(item)
     return catalog
+
+
+def paste(document, fragment, delta, sheet_id, catalog):
+    _, pages = read(fragment)
+    view = fragment['view']
+    destination = section_for(document, view, sheet_id)
+    if view == 'schematic':
+        catalog = merge_library(document['library'], fragment['library'])
+    return insert_fragment(document, destination, fragment, catalog, pages, lambda at: shift(at, delta))
+
+
+def array_source(document, view, objects, sheet_id, catalog):
+    selected = targets(section_for(document, view, sheet_id), view, objects)
+    if view == 'schematic':
+        fragment = capture(document, view, objects, sheet_id, catalog)
+        single = next(iter(selected.values())) if len(selected) == 1 else {}
+        return selected, fragment, single.get('at', fragment['origin'])
+    linked = any(kind == 'placement' for kind, _ in selected)
+    if linked and any(item.get('net') is not None for item in selected.values()):
+        raise ProjectError('请分开阵列元件和带网铜对象，避免把新元件接到原来的网络')
+    fragment = capture(document, view, objects, None, catalog) if copyable(view, selected) else None
+    points = []
+    for item in selected.values():
+        if 'at' in item:
+            points.append(item['at'])
+        elif 'points' in item:
+            points.extend(item['points'])
+        else:
+            shape = item['shape']
+            points.append(shape['center'] if shape['type'] == 'circle' else profile.bounds(shape)[:2])
+    return selected, fragment, origin(points)
+
+
+def array_size(fragment, placements, repetitions):
+    objects = 2 * len(placements)
+    if fragment is not None:
+        if fragment['view'] == 'pcb':
+            objects += sum(len(items) for items in fragment['objects'].values())
+        else:
+            pages = (fragment['root'], *fragment['sheets'])
+            objects += sum(len(page[field]) for page in pages for field in schematic.SHEET_CONTENTS)
+            images = sum(len(item.get('data', '')) for page in pages for item in page['graphics'])
+            if images * repetitions > CLIPBOARD_LIMIT:
+                raise ProjectError('阵列新增的图片数据超过 32 MiB，请减少数量')
+    if objects * repetitions > arraying.MAX_OBJECTS:
+        raise ProjectError(f'一次阵列最多新建 {arraying.MAX_OBJECTS} 个对象')
+
+
+def linked_copies(document, layout, placements, replicas, catalog):
+    diagram = document['schematic']
+    sheets = diagram['sheets']
+    originals = {part['ref']: part for part in schematic.all_parts(diagram)}
+    reserved = {*originals, *(place['ref'] for place in layout['placements']), *(ref for net in layout['nets'] for ref, _ in net['pins'])}
+    sources = []
+    for place in placements:
+        part = originals.get(place['ref'])
+        if part is None or part['footprint'] != place['footprint']:
+            raise ProjectError(f'{place["ref"]} 的封装与原理图不同，请先更新 PCB')
+        sources.append((place, part))
+    identity = project.next_id(sheets, 'P')
+    page = schematic.new_sheet(identity, f'PCB 阵列 · {identity}')
+    source_bounds = [arrange.bounds('schematic', 'part', {**part, 'at': (0, 0)}, catalog, {}) for _, part in sources]
+    pitch = tuple(2 * max(max(abs(limits[axis]), abs(limits[axis + 2])) for limits in source_bounds) + 35 for axis in (0, 1))
+    next_suffix = {}
+    for cell, replica in enumerate(replicas):
+        for index, (place, part) in enumerate(sources):
+            prefix = catalog.symbols[part['symbol']].prefix
+            suffix = next_suffix.get(prefix, 1)
+            while f'{prefix}{suffix}' in reserved:
+                suffix += 1
+            ref = f'{prefix}{suffix}'
+            next_suffix[prefix] = suffix + 1
+            reserved.add(ref)
+            row, column = divmod(cell * len(sources) + index, 12)
+            at = point((column * pitch[0], row * pitch[1]), '阵列原理图坐标')
+            page['parts'].append({**part, 'ref': ref, 'at': at})
+            clone = {**place, 'ref': ref}
+            map_board(clone, replica.map, replica.rotation)
+            layout['placements'].append(clone)
+    sheets.append(page)
+
+
+def array_items(document, view, data, catalog):
+    sheet_id = data.get('sheet')
+    selected, fragment, pivot = array_source(document, view, data['objects'], sheet_id, catalog)
+    pattern = arraying.plan(data['pattern'], pivot)
+    replicas = pattern.copies
+    if any(kind == 'block' for kind, _ in selected) and any(replica.rotation for replica in replicas):
+        raise ProjectError('层次模块可阵列，但不能旋转')
+    placements = [item for (kind, _), item in selected.items() if kind == 'placement']
+    array_size(fragment, placements, len(replicas))
+    section = section_for(document, view, sheet_id)
+    before = {key for key, _ in entries(section, view)} if view == 'pcb' else set()
+    if placements:
+        linked_copies(document, section, placements, replicas, catalog)
+    if fragment is not None:
+        _, pages = read(fragment)
+        for replica in replicas:
+            insert_fragment(document, section, fragment, catalog, pages, replica.map, replica.rotation)
+    if view == 'pcb':
+        arrange.verify_keepouts(section, (key for key, _ in entries(section, view) if key not in before), catalog)
+    return catalog
+
+
+def added_preview(before, after, view, sheet_id, catalog):
+    existing = {key for key, _ in entries(section_for(before, view, sheet_id), view)}
+    section = section_for(after, view, sheet_id)
+    added = {key: item for key, item in entries(section, view) if key not in existing}
+    pages = {page['id']: page for page in after['schematic']['sheets']}
+    if view == 'pcb':
+        objects = {kind: [] for kind in BOARD_OBJECTS}
+        for (kind, _), item in added.items():
+            objects[kind].append(item)
+        fragment = {'view': view, 'objects': objects}
+    else:
+        root = schematic.new_sheet(section['id'], section['name'])
+        for (kind, _), item in added.items():
+            root[SHEET_OBJECTS[kind][0]].append(item)
+        fragment = {'view': view, 'root': root}
+    return fragment, (0, 0), catalog, pages, frozenset(added)
+
+
+def move_items(section, view, selected, offsets):
+    for (kind, name), item in selected.items():
+        delta = offsets[kind, name]
+        if view == 'pcb':
+            if kind == 'pour' and item.get('locked', False):
+                raise ProjectError(f'铺铜 {name} 已锁定，请先解锁')
+            translate_board(item, delta)
+        elif kind != 'busentry':
+            translate_schematic(kind, item, delta, lambda at: at if isinstance(at, dict) else shift(at, delta))
+    if view == 'schematic':
+        for item in section['bus_entries']:
+            if (delta := offsets.get(('bus', item['bus']))) is not None:
+                translate_schematic('busentry', item, delta, lambda at: shift(at, delta))
+
+
+def arrange_items(document, section, view, selected, operation, data, catalog):
+    for (kind, identity), item in selected.items():
+        if not arrange.can_arrange(view, kind, item):
+            raise ProjectError(f'{kind} {identity} 已锁定或不支持此布局操作')
+    pages = {page['id']: page for page in document['schematic']['sheets']}
+    if operation == 'selection.align':
+        reference = None
+        if 'reference' in data:
+            key = arrange.reference_key(data['reference'])
+            if key[0] not in arrange.KINDS[view]:
+                raise ProjectError('该对象不能作为对齐参考')
+            reference = targets(section, view, [key])
+        offsets = arrange.align(view, data, selected, reference, catalog, pages)
+    else:
+        offsets = arrange.distribute(view, data, selected, catalog, pages)
+    move_items(section, view, selected, offsets)
+    if view == 'pcb':
+        arrange.verify_keepouts(section, (key for key, delta in offsets.items() if any(delta)), catalog)
 
 
 def change(document, operation, data, catalog):
@@ -292,20 +458,14 @@ def change(document, operation, data, catalog):
     if operation == 'selection.duplicate':
         fragment = capture(document, view, data['objects'], data.get('source', sheet_id), catalog)
         return paste(document, fragment, delta, sheet_id, catalog)
+    if operation == 'selection.array':
+        return array_items(document, view, data, catalog)
     section = section_for(document, view, sheet_id)
     selected = targets(section, view, data['objects'])
     if operation == 'selection.move':
-        for (kind, name), item in selected.items():
-            if view == 'pcb':
-                if kind == 'pour' and item.get('locked', False):
-                    raise ProjectError(f'铺铜 {name} 已锁定，请先解锁')
-                translate_board(item, delta)
-            elif kind != 'busentry':
-                translate_schematic(kind, item, delta, lambda at: at if isinstance(at, dict) else shift(at, delta))
-        if view == 'schematic':
-            for item in section['bus_entries']:
-                if ('bus', item['bus']) in selected:
-                    translate_schematic('busentry', item, delta, lambda at: shift(at, delta))
+        move_items(section, view, selected, dict.fromkeys(selected, delta))
+    elif operation in ('selection.align', 'selection.distribute'):
+        arrange_items(document, section, view, selected, operation, data, catalog)
     elif view == 'pcb':
         for (kind, _), item in selected.items():
             section[BOARD_OBJECTS[kind][0]].remove(item)

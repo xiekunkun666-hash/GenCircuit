@@ -23,15 +23,28 @@ ColumnLayout {
         required property string caption
         required property string value
         spacing: 2
-        HintText { text: caption }
-        Label { text: value; color: tones.text; font.family: "Consolas"; font.pixelSize: 12; font.weight: Font.DemiBold }
+        HintText { Layout.fillWidth: true; text: caption }
+        Label { Layout.fillWidth: true; text: value; color: tones.text; font.family: "Consolas"; font.pixelSize: 12; font.weight: Font.DemiBold; elide: Text.ElideRight }
     }
     component OptionRow: CheckBox {
+        id: option
         required property string key
         Layout.fillWidth: true
         focusPolicy: Qt.NoFocus
         font.pixelSize: 12
-        padding: 3
+        implicitHeight: 25
+        padding: 3; spacing: 7
+        indicator: Rectangle {
+            x: option.leftPadding; anchors.verticalCenter: parent.verticalCenter
+            implicitWidth: 15; implicitHeight: 15; radius: 4
+            color: option.checked ? tones.accent : tones.field
+            border.color: option.checked ? tones.accent : tones.accentBorder
+            Mark { anchors.centerIn: parent; glyph: "tick"; ink: "white"; width: 12; height: 12; visible: option.checked }
+        }
+        contentItem: Label {
+            text: option.text; color: tones.text; font: option.font; verticalAlignment: Text.AlignVCenter
+            leftPadding: option.indicator.width + option.spacing
+        }
         checked: panel.options[key]
         onClicked: { panel.design.setMeasurementOption(key, checked); panel.focusRequested() }
     }
@@ -82,15 +95,14 @@ ColumnLayout {
                     }
                     HintText { objectName: "measurementConversion"; text: panel.reading.conversion; visible: text.length > 0 }
                     Rectangle { Layout.fillWidth: true; Layout.topMargin: 3; Layout.preferredHeight: 1; color: tones.stroke }
-                    GridLayout {
+                    RowLayout {
                         Layout.fillWidth: true
                         Layout.topMargin: 3
-                        columns: 2
-                        columnSpacing: 3; rowSpacing: 3
-                        Metric { Layout.fillWidth: true; caption: "ΔX 水平"; value: panel.reading.display.dx || "—" }
-                        Metric { Layout.fillWidth: true; caption: "ΔY 垂直"; value: panel.reading.display.dy || "—" }
-                        Metric { visible: panel.options.showAngle; Layout.columnSpan: 2; caption: "角度 ∠"; value: panel.reading.display.angle || "—" }
+                        spacing: 9
+                        Metric { Layout.fillWidth: true; Layout.preferredWidth: 1; caption: "ΔX 水平"; value: panel.reading.display.dx || "—" }
+                        Metric { Layout.fillWidth: true; Layout.preferredWidth: 1; caption: "ΔY 垂直"; value: panel.reading.display.dy || "—" }
                     }
+                    Metric { visible: panel.options.showAngle; Layout.fillWidth: true; caption: "角度 ∠"; value: panel.reading.display.angle || "—" }
                 }
             }
             HintText {

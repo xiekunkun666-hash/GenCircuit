@@ -8,7 +8,7 @@ import re
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QMimeData, QObject, Property, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QGuiApplication, QImage, QImageReader
 
-from . import board, bus, fragments, library, placement, pours, profile, project, schematic, schematic_graphics, storage, toolbar
+from . import arrange, board, bus, fragments, library, placement, pours, profile, project, schematic, schematic_graphics, search, storage, toolbar
 from .demo import led_demo
 from .export import write_bom, write_gerber
 from .library_editor import LibraryEditor
@@ -37,6 +37,8 @@ TOOLS = {
     'silkline': ('丝印折线', '点击放置各顶点，按 Enter 结束，Esc 取消'),
     'silktext': ('丝印文本', '在右侧输入文字和字高，点击放置，R 旋转'),
     'measure': ('测量距离', '依次点选两点 · Esc 退出 · Shift+C 清除读数'),
+    'array': ('阵列对象', '在右侧设置阵列，先看蓝色预览，再应用 · Esc 退出'),
+    'region': ('元件区域分布', '在板上拖出一个矩形，预览后按 Enter 或点击应用'),
     'graphic-polyline': ('折线', '逐点点击；右键或 Enter 完成，Backspace 退一个点'),
     'graphic-arc': ('圆弧', '先点起点和终点，再拉出圆弧'),
     'graphic-bezier': ('贝塞尔曲线', '依次选择起点、两个控制点、终点；右键或 Enter 完成'),
@@ -51,8 +53,8 @@ SILK_TOOLS = tuple(project.SILK_FIELDS)
 COPPER_TOOLS = ('route', 'via', 'pour')
 SILK_NAMES = {layer: name for layer, (name, _) in board.SILK_LAYERS.items()}
 SILK_IDS = {name: layer for layer, name in SILK_NAMES.items()}
-VIEW_TOOLS = {'schematic': ('select', 'pan', 'paste', 'part', 'wire', 'bus', 'label', 'port', 'connector', 'noconnect', 'block', 'text', *GRAPHIC_TOOLS),
-              'pcb': ('select', 'pan', 'paste', 'route', 'via', 'measure', *SHAPE_TOOLS, *SILK_TOOLS)}
+VIEW_TOOLS = {'schematic': ('select', 'pan', 'paste', 'array', 'part', 'wire', 'bus', 'label', 'port', 'connector', 'noconnect', 'block', 'text', *GRAPHIC_TOOLS),
+              'pcb': ('select', 'pan', 'paste', 'array', 'region', 'route', 'via', 'measure', *SHAPE_TOOLS, *SILK_TOOLS)}
 SHAPE_NAMES = {'rect': '矩形', 'circle': '圆形', 'polygon': '多边形'}
 AUTO_NET, NO_NET, NET_PREFIX = '根据区域自动选网', '不连接网络', '网络：'
 AUTO_SELECTION = object()
@@ -88,6 +90,8 @@ class Workbench(QObject):
     navigationChanged = Signal()
     recentProjectsChanged = Signal()
     toolbarChanged = Signal()
+    searchChanged = Signal()
+    findIndexChanged = Signal()
     fitRequested = Signal()
     resetViewport = Signal()
     centerRequested = Signal(float, float)
@@ -110,6 +114,9 @@ class Workbench(QObject):
         self.sheet_id = self.sheets[0]['id']
         self.selection = ()
         self.selection_mode = 'rect'
+        self._find_query, self._find_document, self._find_result = None, None, {}
+        self._find_index = -1
+        self.documentChanged.connect(self.searchChanged.emit)
         self.clipboard_state = (False, False)
         self.paste_data = None
         self.symbol_key = 'resistor'
@@ -258,6 +265,8 @@ class Workbench(QObject):
             self.view, self.drawer = 'schematic', False
             self._board_flipped = False
             self.sheet_id = self.sheets[0]['id']
+            self._find_query, self._find_document, self._find_result = None, None, {}
+            self._set_find_index(-1)
             self.library_editor.clear()
         self._updated(settings=True, reset=not keep_view)
 
@@ -533,6 +542,146 @@ class Workbench(QObject):
     def selection_operation(self, action, **fields):
         view = {'sheet': self.sheet_id} if self.view == 'schematic' else {'view': 'pcb'} if action != 'paste' else {}
         return {'op': 'selection.' + action, **view, **fields}
+
+    @Property('QVariantList', notify=settingsChanged)
+    def findKinds(self):
+        return [{'key': key, 'name': name} for key, name in search.KINDS[self.view].items()]
+
+    @Property('QVariantList', notify=settingsChanged)
+    def findFields(self):
+        available = {key for kind in search.KINDS[self.view] for key in search.KIND_FIELDS[kind]}
+        return [{'key': '', 'name': '全部属性'}, *({'key': key, 'name': label} for key, label in search.FIELDS.items() if key in available)]
+
+    @Property('QVariantList', notify=settingsChanged)
+    def findScopes(self):
+        names = {'sheet': '当前图页', 'hierarchy': '当前层次树', 'project': '全部图页', 'selection': '当前选中对象', 'board': '当前 PCB'}
+        return [{'key': key, 'name': names[key]} for key in search.SCOPES[self.view]]
+
+    @Property(str, notify=selectionChanged)
+    def findSampleKind(self):
+        return self.selection[0][0] if self.selection else ('part' if self.view == 'schematic' else 'placement')
+
+    @Slot(str, result='QVariantList')
+    def similarFields(self, kind):
+        if kind not in search.KINDS[self.view]:
+            return []
+        sample = next((key for key in self.selection if key[0] == kind), None)
+        row = next(search.records(self.doc, self.catalog, self.view, 'selection', self.sheet_id, [sample], (kind,),
+                                  self.net_membership), None) if sample else None
+        values = row.values if row else {}
+        first = next((key for key in ('symbol', 'footprint', 'net', 'name', 'type', 'shape', 'text', 'layer') if values.get(key)), '')
+        return [{'key': key, 'name': search.FIELDS[key], 'value': search.display(values.get(key)), 'preset': key == first}
+                for key in search.KIND_FIELDS[kind]]
+
+    @Property('QVariantMap', notify=searchChanged)
+    def findResult(self):
+        if not self._find_result:
+            return {}
+        return {**self._find_result, 'stale': self._find_document is not self.doc}
+
+    @Property(int, notify=findIndexChanged)
+    def findIndex(self):
+        return self._find_index
+
+    def _set_find_index(self, index):
+        if index != self._find_index:
+            self._find_index = index
+            self.findIndexChanged.emit()
+
+    def _store_find(self, query):
+        try:
+            result = search.report(self.doc, query, self.catalog, self.net_membership)
+        except project.ProjectError as error:
+            return str(error)
+        self._find_query, self._find_document, self._find_result = query, self.doc, result
+        self._set_find_index(-1)
+        self.searchChanged.emit()
+        return ''
+
+    @Slot('QVariantMap', result=str)
+    def findObjects(self, options):
+        query = {**options, 'view': self.view}
+        if self.view == 'schematic':
+            query['sheet'] = self.sheet_id
+        if options.get('scope') == 'selection':
+            query['objects'] = self.selection
+        if query.pop('refine', False):
+            result = self.findResult
+            if result.get('view') != self.view or result['stale'] or result['limited'] or not result['rows']:
+                return '请先查找，再在结果中筛选'
+            query['within'] = list(dict.fromkeys(tuple(row['key'][:3]) for row in result['rows']))
+        return self._store_find(query)
+
+    @Slot(int, result=bool)
+    def focusFindResult(self, index):
+        rows = self._find_result.get('rows', ())
+        if self._find_document is not self.doc or not 0 <= index < len(rows):
+            return False
+        if self._find_result['view'] != self.view:
+            self.setView(self._find_result['view'])
+        row = rows[index]
+        kind, identity = row['object']
+        if kind == 'pad':
+            self.shown_layers['Pads'] = True
+        self.focusObject(*row['selection'], row['sheet'])
+        if kind == 'pin':
+            self._center_points([self.schematic_pins()[tuple(identity.split('.', 1))]])
+        elif kind == 'pad':
+            ref, pin = identity.split('.', 1)
+            placement = self.item('placement', ref)
+            at, _ = next((at, pad) for at, pad in board.placed_pads(placement, self.catalog.footprints[placement['footprint']]) if pad.number == pin)
+            self._center_points([at])
+        self._set_find_index(index)
+        return True
+
+    @Slot(int, result=bool)
+    def stepFindResult(self, direction):
+        count = len(self._find_result.get('rows', ()))
+        if direction not in (-1, 1) or count == 0 or self._find_result['view'] != self.view:
+            return False
+        if self._find_index < 0:
+            index = 0 if direction > 0 else count - 1
+        else:
+            index = (self._find_index + direction) % count
+        return self.focusFindResult(index)
+
+    @Slot(result=int)
+    def selectFindResults(self):
+        if self._find_document is not self.doc or self._find_result['view'] != self.view:
+            return 0
+        sheet = self.sheet_id if self.view == 'schematic' else ''
+        targets = {hit.record.selectable: None
+                   for hit in search.matches(self.doc, self._find_query, self.catalog, self.net_membership) if hit.record.sheet == sheet}
+        if targets:
+            self.setTool('select')
+            self.select_many(targets)
+            self._announce(f'当前页选中 {len(targets)} 个匹配对象')
+        return len(targets)
+
+    @Slot(str, int, result=str)
+    def replaceFind(self, replacement, index):
+        if self._find_document is not self.doc or self.view != 'schematic' or not self._find_result.get('replaceable'):
+            return '没有可替换的结果，请重新查找'
+        query = self._find_query
+        operation = {'op': 'search.replace', 'query': query, 'replacement': replacement}
+        if index >= 0:
+            rows = self._find_result['rows']
+            if index >= len(rows) or not rows[index]['replaceable']:
+                return '请选择可替换的结果行'
+            operation['target'] = rows[index]['key']
+        old, selected = self.doc, self.selection
+        if not self.commit([operation], '已替换当前结果' if index >= 0 else '已替换所有匹配项'):
+            return self.notice
+        references = {before['ref']: after['ref'] for before, after in zip(schematic.all_parts(old['schematic']), schematic.all_parts(self.doc['schematic']))
+                      if before['ref'] != after['ref']}
+        if references:
+            self.select_many(search.renamed_object(key, references) for key in selected)
+            if 'objects' in query:
+                query = {**query, 'objects': [search.renamed_object(key, references) for key in query['objects']]}
+            if 'within' in query:
+                query = {**query, 'within': [(sheet, *search.renamed_object(key, references)) for sheet, *key in query['within']]}
+        self._store_find(query)
+        return ''
 
     def use_image(self, image):
         try:
@@ -1017,6 +1166,28 @@ class Workbench(QObject):
         self.toolbarChanged.emit()
         return True
 
+    @Slot(QUrl, result='QVariantMap')
+    def importToolbarOrders(self, url):
+        if not url.isLocalFile():
+            return {'error': '请选择本地工具栏配置文件'}
+        try:
+            return {'orders': toolbar.read_config(Path(url.toLocalFile()))}
+        except (OSError, project.ProjectError) as error:
+            return {'error': f'导入失败：{error}'}
+
+    @Slot(QUrl, 'QVariantMap', result=str)
+    def exportToolbarOrders(self, url, values):
+        if not url.isLocalFile():
+            return '请选择本地配置文件路径'
+        try:
+            target = Path(url.toLocalFile()).resolve()
+            if target == self.path:
+                raise project.ProjectError('导出目标不能是工程文件本身')
+            storage.atomic_write(target, toolbar.encode_config(values))
+        except (OSError, project.ProjectError) as error:
+            return f'导出失败：{error}'
+        return ''
+
     @Property(str, notify=settingsChanged)
     def activeTool(self):
         return self.tool
@@ -1127,6 +1298,11 @@ class Workbench(QObject):
     def noticeLog(self):
         return self.log
 
+    @Slot()
+    def clearNoticeLog(self):
+        self.log = []
+        self.noticeChanged.emit()
+
     @Property(bool, notify=diagnosticsChanged)
     def drawerOpen(self):
         return self.drawer
@@ -1159,6 +1335,16 @@ class Workbench(QObject):
         return fragments.copyable(self.view, (key for key in self.selection if key[0] != 'outline'))
 
     @Property(bool, notify=selectionChanged)
+    def canArray(self):
+        if not self.selection or any(kind == 'outline' for kind, _ in self.selection):
+            return False
+        return self.canCopy or (self.view == 'pcb' and any(kind == 'placement' for kind, _ in self.selection))
+
+    @Property(bool, notify=selectionChanged)
+    def canPlaceInRegion(self):
+        return self.view == 'pcb' and sum(kind == 'placement' for kind, _ in self.selection) >= 2
+
+    @Property(bool, notify=selectionChanged)
     def canCut(self):
         if not self.canCopy:
             return False
@@ -1181,6 +1367,42 @@ class Workbench(QObject):
     @Property(int, notify=selectionChanged)
     def selectionCount(self):
         return len(self.selection)
+
+    @Property(int, notify=selectionChanged)
+    def layoutCount(self):
+        if any(not arrange.can_arrange(self.view, kind, self.item(kind, identity)) for kind, identity in self.selection):
+            return 0
+        return len(self.selection)
+
+    @Property('QVariantList', constant=True)
+    def alignCommands(self):
+        return [{'mode': mode, 'name': label, 'shortcut': keys, 'method': side, 'minimum': 1 if mode == 'grid' else 2}
+                for mode, (label, keys, _, side) in arrange.ALIGN.items()]
+
+    @Property('QVariantList', constant=True)
+    def distributeCommands(self):
+        return [{'mode': mode, 'name': label, 'shortcut': '', 'method': method, 'minimum': 2 if method.endswith('-step') else 3}
+                for mode, (label, _, method) in arrange.DISTRIBUTE.items()]
+
+    @Slot(str, 'QVariantList', result=bool)
+    def alignSelection(self, mode, reference):
+        if mode not in arrange.ALIGN:
+            return False
+        fields = {'grid': self.grids[self.view]} if mode == 'grid' else {'reference': reference} if reference else {}
+        return self.commit([self.selection_operation('align', objects=self.selection, mode=mode, **fields)], f'已{arrange.ALIGN[mode][0]}')
+
+    @Slot(str, str, result=bool)
+    def distributeSelection(self, mode, spacing):
+        if mode not in arrange.DISTRIBUTE:
+            return False
+        fields = {}
+        if arrange.DISTRIBUTE[mode][2].endswith('-step'):
+            try:
+                fields['spacing'] = project.number(float(spacing) / self.display_factor, '分布间距', 0, 100000)
+            except (ValueError, OverflowError):
+                self._announce('请输入有效的分布间距', True)
+                return False
+        return self.commit([self.selection_operation('distribute', objects=self.selection, mode=mode, **fields)], f'已完成{arrange.DISTRIBUTE[mode][0]}')
 
     @Property(bool, notify=selectionChanged)
     def canFlip(self):
@@ -1327,6 +1549,21 @@ class Workbench(QObject):
             counts = defaultdict(int)
             for kind, _ in self.selection:
                 counts[kind] += 1
+            if len(counts) == 1:
+                kind, = counts
+                items = [self.item(*target) for target in self.selection]
+                batch = []
+                for key in search.editable_fields(kind, items):
+                    choices = self._batch_choices(kind, key, items)
+                    if key == 'footprint' and not choices:
+                        continue
+                    current = items[0][key]
+                    mixed = any(item[key] != current for item in items[1:])
+                    value = '' if mixed else choices.get(search.display(current), search.display(current))
+                    label = search.FIELDS[key] + (' (mm)' if self.view == 'pcb' and key in ('width', 'size', 'diameter', 'drill') else '')
+                    batch.append(field('batch-' + key, label, value, choices.values(), placeholder='多种值' if mixed else ''))
+                if batch:
+                    return batch
             return [field('count-' + kind, OBJECTS[kind][0], count, readonly=True) for kind, count in counts.items()]
         if self.selected is None:
             fields = [field('projectName', '工程名称', self.doc['name'])]
@@ -1412,9 +1649,37 @@ class Workbench(QObject):
             fields.append(field('rotation', '角度', item['rotation'], ('0', '90', '180', '270')))
         return fields
 
+    def _batch_choices(self, kind, key, items):
+        if key == 'rotation':
+            return {str(value): str(value) for value in (0, 90, 180, 270)}
+        if key == 'side':
+            return board.PLACEMENT_SIDES
+        if key == 'direction':
+            return schematic.CONNECTOR_DIRECTIONS
+        if key == 'style':
+            return schematic_graphics.STYLES
+        if key == 'locked':
+            return {'true': '锁定', 'false': '解锁'}
+        if key == 'layer':
+            return SILK_NAMES if kind in project.SILK_FIELDS else {layer: layer for layer in self.copper}
+        if key == 'footprint':
+            choices = set.intersection(*(set(self.catalog.choices[item['symbol']]) for item in items))
+            return {key: key for key in sorted(choices)}
+        return {}
+
     @Slot(str, str, result=bool)
     def editField(self, key, text):
         try:
+            if key.startswith('batch-'):
+                if len(self.selection) < 2 or len({kind for kind, _ in self.selection}) != 1:
+                    return False
+                kind = self.selection[0][0]
+                key = key.removeprefix('batch-')
+                items = [self.item(*target) for target in self.selection]
+                choices = self._batch_choices(kind, key, items)
+                value = next((code for code, label in choices.items() if label == text), text)
+                operation = self.selection_operation('properties', objects=self.selection, fields={key: value})
+                return self.commit([operation], f'已修改 {len(self.selection)} 个对象的{search.FIELDS.get(key, "属性")}')
             if key.startswith('graphic'):
                 return self.edit_graphic(key, text)
             if key == 'projectName':
@@ -1689,7 +1954,7 @@ class Workbench(QObject):
     def setTool(self, tool):
         if tool not in VIEW_TOOLS[self.view] or tool == self.tool:
             return
-        if tool not in ('select', 'pan'):
+        if tool not in ('select', 'pan', 'array', 'region'):
             self.selection = ()
         if tool != 'paste':
             self.paste_data = None
@@ -2030,7 +2295,10 @@ class Workbench(QObject):
                 self._remember_project()
                 self._announce(f'已保存 {target.name} · r{self.doc["revision"]}')
                 return True
+            current_find = self._find_document is self.doc
             self.doc, self.stamp = storage.save(target, self.doc, expected_stamp)
+            if current_find:
+                self._find_document = self.doc
             self.saved, self.path, self.external = self.doc, target, False
             self.disk_signature = None
             self.documentChanged.emit()
