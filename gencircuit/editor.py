@@ -1,0 +1,2106 @@
+from collections import defaultdict
+import base64
+import json
+from math import dist
+from pathlib import Path
+import re
+
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QMimeData, QObject, Property, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QGuiApplication, QImage, QImageReader
+
+from . import board, bus, fragments, library, placement, pours, profile, project, schematic, schematic_graphics, storage, toolbar
+from .demo import led_demo
+from .export import write_bom, write_gerber
+from .library_editor import LibraryEditor
+from .recent import RecentProjects
+
+TOOLS = {
+    'select': ('选择', '拖动空白处框选，Shift 加选，Ctrl 拖动复制；滚轮缩放，中键平移'),
+    'pan': ('平移', '按住左键拖动画布，滚轮缩放'),
+    'paste': ('粘贴', '移动鼠标预览，点击放置，Esc 取消'),
+    'part': ('放置元件', '点击放置，R 旋转，Esc 结束放置'),
+    'wire': ('画导线', '点击起点和终点；空白处加拐点，Enter 结束'),
+    'bus': ('总线', '点击绘制总线路径，Enter 结束；用 W 接入或右键扇出分支'),
+    'busentry': ('总线分支', ''),
+    'port': ('网络端口', '点击引脚或导线放置，Tab 设置名称和增序，R 旋转'),
+    'block': ('复用模块 / 层次图', '在右侧选择子图页，点击画布放置；双击符号进入子图页'),
+    'label': ('网络标签', '在属性里输入网名，点击引脚或导线放置'),
+    'connector': ('跨页连接标识', '输入网名后点引脚或导线放置；同名跨页相连，R 旋转'),
+    'noconnect': ('非连接标识', '点一个故意不接的引脚；选中标识后按 Delete 可清除'),
+    'text': ('文本', '在属性里修改文字和字高，点击画布放置，R 旋转'),
+    'route': ('走线', '从有网络的焊盘开始；V 按属性中的目标层换层，Enter 结束'),
+    'via': ('放过孔', '点击有网络的焊盘或走线，放置一个过孔'),
+    'outline': ('板框', ''),
+    'cutout': ('挖槽', ''),
+    'pour': ('铺铜区域', ''),
+    'keepout': ('禁止区域', ''),
+    'silkline': ('丝印折线', '点击放置各顶点，按 Enter 结束，Esc 取消'),
+    'silktext': ('丝印文本', '在右侧输入文字和字高，点击放置，R 旋转'),
+    'measure': ('测量距离', '依次点选两点 · Esc 退出 · Shift+C 清除读数'),
+    'graphic-polyline': ('折线', '逐点点击；右键或 Enter 完成，Backspace 退一个点'),
+    'graphic-arc': ('圆弧', '先点起点和终点，再拉出圆弧'),
+    'graphic-bezier': ('贝塞尔曲线', '依次选择起点、两个控制点、终点；右键或 Enter 完成'),
+    'graphic-circle': ('圆形', '先点圆心，再点圆周'),
+    'graphic-ellipse': ('椭形', '点击两个对角点'),
+    'graphic-rect': ('矩形', '点击两个对角点'),
+    'graphic-image': ('图片', '移动鼠标预览，点击嵌入图页；拖动图片角点调整大小'),
+}
+SHAPE_TOOLS = ('outline', 'cutout', 'pour', 'keepout')
+GRAPHIC_TOOLS = tuple(f'graphic-{kind}' for kind in schematic_graphics.TYPES)
+SILK_TOOLS = tuple(project.SILK_FIELDS)
+COPPER_TOOLS = ('route', 'via', 'pour')
+SILK_NAMES = {layer: name for layer, (name, _) in board.SILK_LAYERS.items()}
+SILK_IDS = {name: layer for layer, name in SILK_NAMES.items()}
+VIEW_TOOLS = {'schematic': ('select', 'pan', 'paste', 'part', 'wire', 'bus', 'label', 'port', 'connector', 'noconnect', 'block', 'text', *GRAPHIC_TOOLS),
+              'pcb': ('select', 'pan', 'paste', 'route', 'via', 'measure', *SHAPE_TOOLS, *SILK_TOOLS)}
+SHAPE_NAMES = {'rect': '矩形', 'circle': '圆形', 'polygon': '多边形'}
+AUTO_NET, NO_NET, NET_PREFIX = '根据区域自动选网', '不连接网络', '网络：'
+AUTO_SELECTION = object()
+DISPLAY_LAYERS = (
+    *((layer, name, color) for layer, (name, color) in board.SILK_LAYERS.items()),
+    ('Pads', '焊盘 / 过孔', '#edbb62'),
+    ('Edge.Cuts', '板框', '#cf93ff'), ('Bodies', '元件轮廓', '#a9bacd'), ('Rats', '飞线', '#879fe3'),
+    ('Pours', '铺铜区域', '#679fff'), ('Keepouts', '禁止区域', '#e1a96c'),
+)
+COLLECTION = {kind: (view, field, identity) for view, kinds in fragments.VIEWS.items() for kind, (field, identity, _) in kinds.items()}
+OBJECTS = {'part': ('元件', 'part'), 'wire': ('导线', 'wire'), 'label': ('网络标签', 'label'),
+           **{kind: (TOOLS[kind][0], kind) for kind in ('bus', 'busentry', 'port', 'connector', 'noconnect', 'block', 'text')},
+           'placement': ('元件', 'part'), 'track': ('走线', 'route'), 'via': ('过孔', 'via'),
+           **{kind: (TOOLS[kind][0], kind) for kind in SHAPE_TOOLS},
+           'silkline': (TOOLS['silkline'][0], 'line'), 'silktext': (TOOLS['silktext'][0], 'text'), 'graphic': ('图形 / 图片', 'line')}
+VIEW_OBJECTS = {view: tuple(kind for kind, entry in COLLECTION.items() if entry[0] == view)
+                + (('outline',) if view == 'pcb' else ()) for view in VIEW_TOOLS}
+ROUTE_ANGLES = (45, 90, 0)
+MM_PER_MIL = 0.0254
+
+
+def copper_name(layer):
+    return {'F.Cu': '顶层铜', 'B.Cu': '底层铜'}.get(layer, f'内层铜 {layer[2:-3]}')
+
+
+class Workbench(QObject):
+    documentChanged = Signal()
+    settingsChanged = Signal()
+    selectionChanged = Signal()
+    noticeChanged = Signal()
+    pointerChanged = Signal()
+    diagnosticsChanged = Signal()
+    navigationChanged = Signal()
+    recentProjectsChanged = Signal()
+    toolbarChanged = Signal()
+    fitRequested = Signal()
+    resetViewport = Signal()
+    centerRequested = Signal(float, float)
+
+    def __init__(self, startup=None, *, demo=False, settings=None):
+        super().__init__()
+        self.doc = led_demo() if demo else project.blank()
+        self.saved = self.doc
+        self._project_open = demo
+        self._recent = RecentProjects(settings)
+        self._toolbars = toolbar.ToolbarSettings(settings)
+        self.path = None
+        self.stamp = None
+        self.disk_signature = None
+        self.external = False
+        self.undo_stack, self.redo_stack = [], []
+        self.view, self.tool = 'schematic', 'select'
+        self._board_flipped = False
+        self._preview_input, self._preview_geometry = None, None
+        self.sheet_id = self.sheets[0]['id']
+        self.selection = ()
+        self.selection_mode = 'rect'
+        self.clipboard_state = (False, False)
+        self.paste_data = None
+        self.symbol_key = 'resistor'
+        self.place_rotation = 0
+        self.label_text = 'GND'
+        self.bus_name = 'NET[0:7]'
+        self.port_options = {'name': 'PORT1', 'direction': 'bidirectional', 'rotation': 0}
+        self.port_step = 0
+        self.block_source_id = ''
+        self.block_copy = False
+        self.connector_name, self.connector_direction, self.connector_rotation = 'SIG', 'bidirectional', 0
+        self.text_value, self.text_size, self.text_rotation = '说明文字', 18, 0
+        self.graphic_options = dict(schematic_graphics.DEFAULTS)
+        self.image_draft = None
+        self.route_width = None
+        self.route_angle = 45
+        self.active_layer = 'F.Cu'
+        self.silk_layer, self.silk_active = 'F.SilkS', False
+        self.silk_width = project.SILK_FIELDS['silkline'][3]['width']
+        self.silk_value = 'PCB 标识'
+        self.silk_size, self.silk_rotation = (project.SILK_FIELDS['silktext'][3][key] for key in ('size', 'rotation'))
+        self.next_layer = 'B.Cu'
+        self.via_through = True
+        self.shape_kind = 'rect'
+        self.pour_options = dict(project.POUR_DEFAULTS, net=AUTO_SELECTION)
+        self.keepout_layers = 'all'
+        self.keepout_blocks = list(board.KEEPOUT_BLOCKS)
+        self._fill_layout = None
+        self._library_data = None
+        self.copper = board.copper_layers(self.doc['pcb'])
+        self.shown_layers = dict.fromkeys((*self.copper, *(row[0] for row in DISPLAY_LAYERS)), True)
+        self.grid_visible = True
+        self.grid_options = {'schematic': (5, 10, 20, 50), 'pcb': (0.1, 0.25, 0.5, 1.0)}
+        self.grids = {'schematic': 10, 'pcb': 0.25}
+        self.units = 'mm'
+        self.pick_filters = {view: set(kinds) for view, kinds in VIEW_OBJECTS.items()}
+        self.highlighted_net = ''
+        self.notice, self.failed = ('已载入 LED 示例' if demo else '准备就绪'), False
+        self.log = [{'message': self.notice, 'error': False}]
+        self.drawer = False
+        self._coordinates, self._zoom = 'X 0   Y 0', '100%'
+        self._derive()
+        self.library_editor = LibraryEditor(self)
+        if startup is not None:
+            self.openProject(QUrl.fromLocalFile(str(Path(startup).resolve())))
+        self.timer = QTimer(self)
+        self.timer.setInterval(650)
+        self.timer.timeout.connect(self.refresh_disk)
+        self.timer.start()
+        app = QGuiApplication.instance()
+        if isinstance(app, QGuiApplication):
+            self.clipboard = app.clipboard()
+            self.clipboard.dataChanged.connect(self._clipboard_changed)
+            self._clipboard_changed()
+        else:
+            self.clipboard = None
+
+    def _derive(self):
+        library_changed = self.doc['library'] != self._library_data
+        if library_changed:
+            self._library_data = self.doc['library']
+            self.catalog = library.Catalog(self._library_data)
+        if self.symbol_key not in self.catalog.symbols:
+            self.symbol_key = 'resistor'
+        self.net_membership = {}
+        self.nets, self.erc, self.junctions = schematic.analyze(self.doc['schematic'], self.net_membership, self.catalog)
+        self.pages = {sheet['id']: sheet for sheet in self.sheets}
+        self.sheet_owners = schematic.sheet_owners(self.sheets)
+        self.part_sheets = {part['ref']: sheet['id'] for sheet in self.sheets for part in sheet['parts']}
+        self.parts_by_ref = {part['ref']: part for part in schematic.all_parts(self.doc['schematic'])}
+        self.net_pages = defaultdict(set)
+        for net in self.nets:
+            self.net_pages[net['name']].update(self.part_sheets[ref] for ref, _ in net['pins'])
+        for sheet_id, memberships in self.net_membership.items():
+            for entries in memberships.values():
+                for name in set(entries.values()) - {None}:
+                    self.net_pages[name].add(sheet_id)
+        layout = self.doc['pcb']
+        copper_input = {field: layout[field] for field in (*project.PCB_V2_FIELDS, *project.PCB_REGION_FIELDS)}
+        if library_changed or copper_input != self._fill_layout:
+            self.fill = board.fill_pours(layout, catalog=self.catalog)
+            self.keepouts = board.Keepouts(layout, self.catalog)
+            self.route_rules = board.CopperRules(layout)
+            self._fill_layout = copper_input
+        self.drc, self.airwires = project.check_layout(self.doc, self.nets, self.fill, self.erc, self.catalog)
+
+    @property
+    def sheets(self):
+        return self.doc['schematic']['sheets']
+
+    def get_sheet(self, identity=None):
+        return next((sheet for sheet in self.sheets if sheet['id'] == (identity or self.sheet_id)), None)
+
+    def view_section(self):
+        return self.get_sheet() if self.view == 'schematic' else self.doc['pcb']
+
+    def schematic_pins(self, sheet=None):
+        return schematic.pin_positions(self.get_sheet() if sheet is None else sheet, catalog=self.catalog, pages=self.pages)
+
+    def view_key(self):
+        return self.view, self.sheet_id if self.view == 'schematic' else ''
+
+    def preview_board(self):
+        layout = self.doc['pcb']
+        key = layout, self.catalog, self.fill
+        if self._preview_input is None or any(old is not current for old, current in zip(self._preview_input, key)):
+            from .preview import make_board
+
+            self._preview_geometry = make_board(layout, self.catalog, self.fill)
+            self._preview_input = key
+        return self._preview_geometry
+
+    def _announce(self, text, error=False):
+        self.notice, self.failed = text, error
+        self.log = [{'message': text, 'error': error}, *self.log[:149]]
+        self.noticeChanged.emit()
+
+    def _signature(self):
+        status = self.path.stat()
+        return status.st_mtime_ns, status.st_ctime_ns, status.st_size
+
+    def _read(self, target):
+        for _ in range(2):
+            before = target.stat()
+            document, stamp = storage.load(target)
+            after = target.stat()
+            signature = after.st_mtime_ns, after.st_ctime_ns, after.st_size
+            if (before.st_mtime_ns, before.st_ctime_ns, before.st_size) == signature:
+                return document, stamp, signature
+        raise storage.RevisionConflict('磁盘工程正在更新，请重试')
+
+    def _replace(self, document, target=None, stamp=None, signature=None, keep_view=False, open_project=True):
+        self._project_open = open_project
+        self.doc = self.saved = document
+        self.path, self.stamp, self.disk_signature = target, stamp, signature
+        self.external = False
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.selection, self.selection_mode = (), 'rect'
+        self.paste_data = self.image_draft = None
+        self.tool = 'select'
+        self.highlighted_net = ''
+        self.pour_options['net'] = AUTO_SELECTION
+        self.keepout_layers = 'all'
+        if not keep_view:
+            self.view, self.drawer = 'schematic', False
+            self._board_flipped = False
+            self.sheet_id = self.sheets[0]['id']
+            self.library_editor.clear()
+        self._updated(settings=True, reset=not keep_view)
+
+    def _updated(self, settings=False, reset=False):
+        if self.get_sheet() is None:
+            self.sheet_id = self.sheets[0]['id']
+            if self.view == 'schematic':
+                self.tool, self.selection = 'select', ()
+                self.paste_data = self.image_draft = None
+            settings = True
+        self.selection = tuple(key for key in self.selection if self.item(*key) is not None)
+        self._derive()
+        if self.highlighted_net and all(net['name'] != self.highlighted_net for net in self.view_nets()):
+            self.highlighted_net = ''
+            settings = True
+        if self.pour_options['net'] not in (AUTO_SELECTION, None, *self.pcb_nets()):
+            self.pour_options['net'] = AUTO_SELECTION
+        copper = board.copper_layers(self.doc['pcb'])
+        if copper != self.copper:
+            self.copper = copper
+            self.shown_layers = {key: self.shown_layers.get(key, True) for key in (*copper, *(row[0] for row in DISPLAY_LAYERS))}
+            if self.active_layer not in copper:
+                self.active_layer = 'F.Cu'
+            if self.next_layer not in copper or self.next_layer == self.active_layer:
+                self.next_layer = 'B.Cu' if self.active_layer != 'B.Cu' else 'F.Cu'
+            if self.keepout_layers != 'all':
+                self.keepout_layers = [layer for layer in self.keepout_layers if layer in copper] or 'all'
+            settings = True
+        if reset:
+            self.resetViewport.emit()
+        if settings:
+            self.settingsChanged.emit()
+        self.documentChanged.emit()
+        self.navigationChanged.emit()
+        self.selectionChanged.emit()
+        self.diagnosticsChanged.emit()
+
+    def commit(self, ops, message='已更新工程'):
+        try:
+            ops = [{'sheet': self.sheet_id, **operation} if operation['op'] in project.SHEET_OPERATIONS else operation
+                   for operation in ops]
+            updated = project.apply(self.doc, ops)
+            if any(item['op'] in ('track.add', 'track.update', 'via.add', 'via.update', 'pcb.place', 'pcb.flip',
+                                  'selection.move', 'selection.paste', 'selection.duplicate') for item in ops):
+                self.check_keepout_edits(updated['pcb'], self.catalog if updated['library'] == self._library_data else library.Catalog(updated['library']))
+        except project.ProjectError as error:
+            self._announce(str(error), True)
+            return False
+        if updated != self.doc:
+            self.undo_stack.append(self.doc)
+            self.undo_stack = self.undo_stack[-100:]
+            self.redo_stack.clear()
+            self.doc = updated
+            self._updated()
+        self._announce(message)
+        return True
+
+    def check_keepout_edits(self, layout, catalog):
+        if not layout['keepouts']:
+            return
+        previous = self.doc['pcb']
+        keepouts = board.Keepouts(layout, catalog)
+        for kind, collection in (('track', 'tracks'), ('via', 'vias')):
+            old = {item['id']: item for item in previous[collection]}
+            changed = {item['id'] for item in layout[collection] if item != old.get(item['id'])}
+            if changed:
+                for shape in board.copper_shapes(layout, catalog):
+                    if shape.key[0] == kind and shape.key[1] in changed:
+                        identity = next(keepouts.copper(shape), None)
+                        if identity:
+                            raise project.ProjectError(f'{shape.key[1]} 进入禁止{board.KEEPOUT_BLOCKS[kind]}的区域 {identity}')
+        placements = {item['ref']: item for item in previous['placements']}
+        for place in layout['placements']:
+            if place != placements.get(place['ref']) and (hits := keepouts.placement(place, self.copper)):
+                raise project.ProjectError(f'{place["ref"]} 进入禁止放置元件的区域 {hits[0]}')
+
+    def pcb_nets(self):
+        return [item['name'] for item in self.doc['pcb']['nets']]
+
+    def view_nets(self):
+        return self.nets if self.view == 'schematic' else self.doc['pcb']['nets']
+
+    def width_for(self, net):
+        return self.route_width if self.route_width is not None else self.route_rules.route_width(net)
+
+    def refresh_disk(self):
+        if self.path is None:
+            return
+        try:
+            signature = self._signature()
+        except OSError:
+            if not self.external:
+                self.external = True
+                self._announce('找不到磁盘上的工程，可以另存为', True)
+                self.documentChanged.emit()
+            return
+        if signature == self.disk_signature:
+            return
+        if self.dirty:
+            if not self.external:
+                self.external = True
+                self._announce('磁盘上有新版本。本地改动可以另存为', True)
+                self.documentChanged.emit()
+            return
+        try:
+            document, stamp, signature = self._read(self.path)
+        except (OSError, project.ProjectError) as error:
+            self.disk_signature = signature
+            self.external = True
+            self._announce(f'无法载入磁盘上的版本：{error}', True)
+            self.documentChanged.emit()
+            return
+        if stamp != self.stamp:
+            self._replace(document, self.path, stamp, signature, keep_view=True)
+            self._announce(f'已载入磁盘上的版本 r{document["revision"]}')
+        else:
+            self.disk_signature = signature
+            if self.external:
+                self.external = False
+                self.documentChanged.emit()
+
+    @staticmethod
+    def object_identity(kind, item):
+        return f'{item["ref"]}.{item["pin"]}' if kind == 'noconnect' else item[COLLECTION[kind][2]]
+
+    def item(self, kind, identity, sheet_id=None):
+        if kind == 'outline':
+            return self.doc['pcb']['outline']
+        section, name, _ = COLLECTION[kind]
+        contents = self.get_sheet(sheet_id) if section == 'schematic' else self.doc['pcb']
+        return next((item for item in contents[name] if self.object_identity(kind, item) == identity), None) if contents else None
+
+    def profile_item(self, target):
+        item = self.item(*target)
+        return item['shape'] if item is not None and target[0] != 'outline' else item
+
+    def profile_visible(self, target):
+        kind, identity = target
+        if kind == 'pour':
+            return self.shown_layers['Pours'] and self.shown_layers[self.item(kind, identity)['layer']]
+        if kind == 'keepout':
+            layers = self.item(kind, identity)['layers']
+            return self.shown_layers['Keepouts'] and (layers == 'all' or any(self.shown_layers[layer] for layer in layers))
+        return self.shown_layers['Edge.Cuts']
+
+    def profile_locked(self, target):
+        return target[0] == 'pour' and self.item(*target).get('locked', False)
+
+    def suggested_pour_net(self, shape):
+        boundary = profile.Boundary(shape)
+        counts = {}
+        nets = set(self.pcb_nets())
+        for item in board.copper_shapes(self.doc['pcb'], self.catalog):
+            if (item.net in nets and self.active_layer in item.layers and profile.bounds_overlap(boundary.bounds, item.limits)
+                    and item.outside_gap(boundary) <= profile.EPS):
+                counts.setdefault(item.net, set()).add(item.key)
+        return min(counts, key=lambda net: (net.upper() != 'GND', -len(counts[net]), net)) if counts else None
+
+    def set_profile(self, kind, identity, shape):
+        if kind == 'outline':
+            return self.commit([{'op': 'pcb.outline', 'outline': shape}], '已更新板框')
+        name = TOOLS[kind][0]
+        if identity is not None:
+            return self.commit([{'op': f'{kind}.update', 'id': identity, 'shape': shape}], f'已更新{name}')
+        layout = self.doc['pcb']
+        identity = project.next_id(layout[COLLECTION[kind][1]], {'cutout': 'Cut', 'pour': 'Pour', 'keepout': 'Keepout'}[kind])
+        operation = {'op': f'{kind}.add', 'id': identity, 'shape': shape}
+        if kind == 'pour':
+            net = self.pour_options['net']
+            operation.update({key: value for key, value in self.pour_options.items() if key not in ('priority', 'net')})
+            operation.update(layer=self.active_layer, net=self.suggested_pour_net(shape) if net is AUTO_SELECTION else net)
+        elif kind == 'keepout':
+            operation.update(layers=self.keepout_layers, blocks=self.keepout_blocks)
+        if not self.commit([operation], f'已放置{name}'):
+            return False
+        if kind in ('pour', 'keepout'):
+            self.shown_layers['Pours' if kind == 'pour' else 'Keepouts'] = True
+            if kind == 'pour':
+                self.setLayer(self.active_layer)
+            self.setTool('select')
+            self.select((kind, identity))
+        return True
+
+    def new_via_span(self):
+        return list(board.OUTER_LAYERS if self.via_through else (self.active_layer, self.next_layer))
+
+    @property
+    def selected(self):
+        return self.selection[0] if len(self.selection) == 1 else None
+
+    def select_many(self, targets):
+        selection = tuple(dict.fromkeys(targets))
+        if selection != self.selection:
+            previous = self.selected
+            self.selection = selection
+            self.selectionChanged.emit()
+            if any(item and item[0] in SHAPE_TOOLS for item in (previous, self.selected)):
+                self.settingsChanged.emit()
+
+    def select(self, target):
+        self.select_many((target,) if target else ())
+
+    def toggle_selection(self, target):
+        self.select_many((key for key in self.selection if key != target) if target in self.selection else (*self.selection, target))
+
+    def _clipboard_changed(self):
+        content = self.clipboard.mimeData()
+        self.clipboard_state = (content.hasFormat(fragments.MIME), content.hasImage()) if content else (False, False)
+        self.selectionChanged.emit()
+
+    def capture_selection(self, selection=None):
+        keys = self.selection if selection is None else selection
+        return fragments.capture(self.doc, self.view, [key for key in keys if key[0] != 'outline'],
+                                 self.sheet_id if self.view == 'schematic' else None, self.catalog)
+
+    @Slot(result=bool)
+    def copySelection(self):
+        if not self.clipboard or not self.canCopy:
+            return False
+        try:
+            fragment = self.capture_selection()
+            payload = json.dumps(fragment, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+            if len(payload) > fragments.CLIPBOARD_LIMIT:
+                raise project.ProjectError('对象剪贴板不能超过 32 MiB')
+        except project.ProjectError as error:
+            self._announce(str(error), True)
+            return False
+        content = QMimeData()
+        content.setData(fragments.MIME, payload)
+        self.clipboard.setMimeData(content)
+        self._announce('已复制选中对象')
+        return True
+
+    @Slot()
+    def cutSelection(self):
+        if self.canCut and self.copySelection():
+            self.remove()
+
+    def read_clipboard(self):
+        if self.clipboard is None or not self.canPaste:
+            return None
+        content = self.clipboard.mimeData()
+        if content is None:
+            return None
+        if content.hasFormat(fragments.MIME):
+            try:
+                payload = content.data(fragments.MIME)
+                if payload.size() > fragments.CLIPBOARD_LIMIT:
+                    raise project.ProjectError('对象剪贴板不能超过 32 MiB')
+                fragment = json.loads(bytes(payload))
+                if isinstance(fragment, dict) and fragment.get('view') != self.view:
+                    raise project.ProjectError('请切到剪贴板对象所属的编辑器再粘贴')
+                catalog, pages = fragments.read(fragment)
+                return fragment, catalog, pages
+            except (ValueError, TypeError, KeyError, RecursionError) as error:
+                self._announce(str(error) if isinstance(error, project.ProjectError) else '读不出对象剪贴板', True)
+        elif self.view == 'schematic' and content.hasImage():
+            self.use_image(self.clipboard.image())
+        return None
+
+    def start_paste(self, data):
+        self.paste_data = data
+        self.setTool('paste')
+
+    def select_added(self, operation, message):
+        before = {key for key, _ in fragments.entries(self.view_section(), self.view)}
+        if not self.commit([operation], message):
+            return False
+        self.setTool('select')
+        self.select_many(key for key, _ in fragments.entries(self.view_section(), self.view) if key not in before)
+        return True
+
+    def selection_operation(self, action, **fields):
+        view = {'sheet': self.sheet_id} if self.view == 'schematic' else {'view': 'pcb'} if action != 'paste' else {}
+        return {'op': 'selection.' + action, **view, **fields}
+
+    def use_image(self, image):
+        try:
+            schematic_graphics.check_image_size(image.width(), image.height())
+            payload = QByteArray()
+            buffer = QBuffer(payload)
+            if not buffer.open(QIODevice.OpenModeFlag.WriteOnly) or not image.save(buffer, 'PNG'):
+                raise project.ProjectError('图片转换成 PNG 失败')
+            if payload.size() > schematic_graphics.IMAGE_BYTE_LIMIT:
+                raise project.ProjectError('嵌入的 PNG 不能超过 6 MiB')
+            self.image_draft = (base64.b64encode(bytes(payload)).decode('ascii'), image.width(), image.height())
+            self.setTool('graphic-image')
+            self.selectionChanged.emit()
+        except project.ProjectError as error:
+            self._announce(str(error), True)
+
+    @Slot(QUrl)
+    def openSchematicImage(self, url):
+        if self.view != 'schematic' or not url.isLocalFile():
+            return
+        reader = QImageReader(url.toLocalFile())
+        reader.setAutoTransform(True)
+        size = reader.size()
+        try:
+            schematic_graphics.check_image_size(size.width(), size.height())
+            image = reader.read()
+            if image.isNull():
+                raise project.ProjectError(f'无法打开图片：{reader.errorString()}')
+            self.use_image(image)
+        except project.ProjectError as error:
+            self._announce(str(error), True)
+
+    def write_pointer(self, at, zoom):
+        if self.view == 'pcb':
+            factor = self.display_factor
+            precision = 3 if self.units == 'mm' else 2
+            coordinates = f'X {at[0] * factor:.{precision}f}   Y {at[1] * factor:.{precision}f} {self.units}'
+        else:
+            coordinates = f'X {at[0]:.0f}   Y {at[1]:.0f}'
+        zoom_text = f'{round(zoom * 100)}%'
+        if (coordinates, zoom_text) != (self._coordinates, self._zoom):
+            self._coordinates, self._zoom = coordinates, zoom_text
+            self.pointerChanged.emit()
+
+    @Property(str, notify=documentChanged)
+    def projectName(self):
+        return self.doc['name']
+
+    @Property(bool, notify=documentChanged)
+    def hasProject(self):
+        return self._project_open
+
+    @Property('QVariantList', notify=recentProjectsChanged)
+    def recentProjects(self):
+        return self._recent.rows
+
+    @Property(str, notify=documentChanged)
+    def filePath(self):
+        return str(self.path) if self.path else ''
+
+    @Property(str, notify=documentChanged)
+    def fileName(self):
+        return self.path.name if self.path else '未保存.gcp'
+
+    @Property(int, notify=documentChanged)
+    def revision(self):
+        return self.doc['revision']
+
+    @Property(bool, notify=documentChanged)
+    def dirty(self):
+        return self.doc != self.saved
+
+    @Property(bool, notify=documentChanged)
+    def conflict(self):
+        return self.external
+
+    @Property(bool, notify=documentChanged)
+    def canUndo(self):
+        return bool(self.undo_stack)
+
+    @Property(bool, notify=documentChanged)
+    def canRedo(self):
+        return bool(self.redo_stack)
+
+    @Property('QVariantMap', notify=navigationChanged)
+    def counts(self):
+        left, top, right, bottom = profile.bounds(self.doc['pcb']['outline'])
+        sheet = self.get_sheet()
+        return {'parts': len(sheet['parts']), 'wires': len(sheet['wires']), 'sheets': len(self.sheets),
+                'nets': len(self.nets), 'placements': len(self.doc['pcb']['placements']), 'tracks': len(self.doc['pcb']['tracks']),
+                'airwires': len(self.airwires), 'size': f'{right - left:g} × {bottom - top:g} mm', 'copper': len(self.copper)}
+
+    @Property('QVariantList', notify=documentChanged)
+    def sheetRows(self):
+        return schematic.sheet_index(self.doc['schematic'])
+
+    @Property(str, notify=settingsChanged)
+    def currentSheet(self):
+        return self.sheet_id
+
+    @Property(str, notify=documentChanged)
+    def proposedSheetName(self):
+        return project.next_id(self.sheets, 'P')
+
+    @Property(bool, notify=documentChanged)
+    def globalLabels(self):
+        return self.doc['schematic']['global_labels']
+
+    @Slot(bool, result=bool)
+    def setGlobalLabels(self, enabled):
+        return self.commit([{'op': 'schematic.settings', 'global_labels': enabled}], '已更新网络标签连接范围')
+
+    @Slot(str, result=bool)
+    def createSheet(self, name):
+        identity = self.proposedSheetName
+        if self.commit([{'op': 'sheet.add', 'id': identity, 'name': name or identity}], '已新建图页'):
+            self.setSheet(identity)
+            return True
+        return False
+
+    @Slot(str, str, result=bool)
+    def renameSheet(self, identity, name):
+        return self.commit([{'op': 'sheet.update', 'id': identity, 'name': name}], '已重命名图页')
+
+    @Slot(str, int, result=bool)
+    def moveSheet(self, identity, offset):
+        sheet = self.get_sheet(identity)
+        if sheet is None:
+            return False
+        return self.commit([{'op': 'sheet.update', 'id': identity, 'index': self.sheets.index(sheet) + offset}], '已调整图页顺序')
+
+    @Slot(str, result=bool)
+    def removeSheet(self, identity):
+        return self.commit([{'op': 'sheet.remove', 'id': identity}], '已删除图页；PCB 的变更请手动同步')
+
+    @Property(str, notify=navigationChanged)
+    def parentSheet(self):
+        return self.sheet_owners.get(self.sheet_id, ('', ''))[0] if self.view == 'schematic' else ''
+
+    @Slot()
+    def goParent(self):
+        if self.parentSheet:
+            sheet, block = self.sheet_owners[self.sheet_id]
+            self.focusObject('block', block, sheet)
+
+    def block_candidates(self):
+        chain, current = {self.sheet_id}, self.sheet_id
+        while current in self.sheet_owners:
+            current = self.sheet_owners[current][0]
+            chain.add(current)
+        return [sheet for sheet in self.sheets if sheet['id'] not in chain]
+
+    def block_source(self):
+        choices = self.block_candidates()
+        return next((sheet for sheet in choices if sheet['id'] == self.block_source_id), choices[0] if choices else None)
+
+    def place_block(self, at):
+        source = self.block_source()
+        if source is None:
+            self._announce('请先新建子图页并放置网络端口', True)
+            return False
+        copy = self.block_copy or source['id'] in self.sheet_owners
+        return self.commit([{'op': 'block.add', 'child': source['id'], 'at': at, 'copy': copy}], '已放置层次图符号')
+
+    @Slot(str)
+    def useBlock(self, identity):
+        if not any(sheet['id'] == identity for sheet in self.block_candidates()):
+            self._announce('请选择当前图页及其父页之外的模块', True)
+            return
+        self.block_source_id = identity
+        self.setTool('block')
+        self.selectionChanged.emit()
+
+    @Property('QVariantMap', notify=selectionChanged)
+    def portPlacement(self):
+        return {**self.port_options, 'step': self.port_step}
+
+    @Slot(str, str, result=bool)
+    def setPortPlacement(self, name, step):
+        try:
+            name = project.label_name(name)
+            step = project.number(int(step), '端口名称增量', 0, 1000)
+        except ValueError as error:
+            self._announce(str(error) if isinstance(error, project.ProjectError) else '端口名称增量须为 0–1000 的整数', True)
+            return False
+        self.port_options['name'], self.port_step = name, step
+        self.selectionChanged.emit()
+        return True
+
+    def place_port(self, anchor):
+        name = self.port_options['name']
+        if self.commit([{'op': 'port.add', 'anchor': anchor, **self.port_options}], f'已放置端口 {name}') and self.port_step:
+            match = re.search(r'[0-9]+\Z', name)
+            next_name = (name[:match.start()] + str(int(match[0]) + self.port_step).zfill(len(match[0]))
+                         if match else name + str(self.port_step))
+            if len(next_name) <= 64:
+                self.port_options['name'] = next_name
+                self.selectionChanged.emit()
+            else:
+                self._announce('端口名称已达 64 字符，按 Tab 缩短名称后再增序', True)
+
+    @Property('QVariantMap', notify=documentChanged)
+    def stackInfo(self):
+        stackup = self.doc['pcb']['stackup']
+        rows = []
+        for index, layer in enumerate(self.copper):
+            rows.append({'name': f'L{index + 1}  {copper_name(layer)}', 'value': f'{stackup["copper"][index]:g} mm', 'color': board.layer_color(layer)})
+            if index < len(stackup['dielectric']):
+                rows.append({'name': f'介质 {index + 1}', 'value': f'{stackup["dielectric"][index]:g} mm', 'color': '#7189a2'})
+        return {'count': len(self.copper), 'thickness': f'{board.total_thickness(stackup):g}', 'rows': rows}
+
+    @Slot(int, str, result=bool)
+    def setStackup(self, count, thickness):
+        try:
+            value = float(thickness)
+        except ValueError:
+            self._announce('总板厚请输入毫米数', True)
+            return False
+        return self.commit([{'op': 'pcb.stackup', 'count': count, 'thickness': value}], f'已更新为 {count} 层铜板')
+
+    @Property('QVariantMap', notify=selectionChanged)
+    def keepoutScope(self):
+        layers = self.item(*self.selected)['layers'] if self.selected and self.selected[0] == 'keepout' else self.keepout_layers
+        return {'all': layers == 'all', 'active': self.active_layer, 'ids': list(self.copper if layers == 'all' else layers),
+                'options': [{'id': layer, 'name': copper_name(layer), 'color': board.layer_color(layer)} for layer in self.copper]}
+
+    @Slot(bool, 'QVariantList', result=bool)
+    def setKeepoutLayers(self, all_layers, layers):
+        try:
+            targets = project.region_layers('all' if all_layers else layers, self.copper, '禁区')
+        except project.ProjectError as error:
+            self._announce(str(error), True)
+            return False
+        if self.selected and self.selected[0] == 'keepout':
+            return self.commit([{'op': 'keepout.update', 'id': self.selected[1], 'layers': targets}], '已更新禁区铜层')
+        if self.tool != 'keepout':
+            return False
+        self.keepout_layers = targets
+        self.selectionChanged.emit()
+        return True
+
+    @Property('QVariantList', notify=documentChanged)
+    def pourRows(self):
+        return [{**{key: zone[key] for key in ('id', 'name', 'layer', 'priority')}, 'net': zone['net'] or '无网络',
+                 'area': f'{sum(island.polygon.area for island in self.fill[zone["id"]]):.3f} mm²',
+                 'color': board.layer_color(zone['layer'])}
+                for zone in sorted(self.doc['pcb']['pours'], key=lambda item: (self.copper.index(item['layer']), -item['priority']))]
+
+    @Property(str, notify=selectionChanged)
+    def selectedPour(self):
+        return self.selected[1] if self.selected and self.selected[0] == 'pour' else ''
+
+    @Slot(str)
+    def focusPour(self, identity):
+        if (zone := self.item('pour', identity)) is None:
+            return
+        self.setView('pcb')
+        self.setTool('select')
+        self.shown_layers['Pours'] = True
+        self.setLayer(zone['layer'])
+        self.select(('pour', identity))
+        left, top, right, bottom = profile.bounds(zone['shape'])
+        self.centerRequested.emit((left + right) / 2, (top + bottom) / 2)
+
+    @Slot(str, int)
+    def movePour(self, identity, offset):
+        if (selected := self.item('pour', identity)) is None:
+            return
+        rows = [item for item in self.pourRows if item['layer'] == selected['layer']]
+        index = next(index for index, item in enumerate(rows) if item['id'] == identity)
+        target = index + offset
+        if not 0 <= target < len(rows):
+            return
+        rows.insert(target, rows.pop(index))
+        self.commit([{'op': 'pour.update', 'id': item['id'], 'priority': len(rows) - index}
+                     for index, item in enumerate(rows) if item['priority'] != len(rows) - index], '已调整本层铺铜顺序')
+
+    @Slot(str)
+    def removePour(self, identity):
+        if identity:
+            self.commit([{'op': 'pour.remove', 'id': identity}], '已删除铺铜')
+
+    @Slot()
+    def rebuildPours(self):
+        self._fill_layout = None
+        self._derive()
+        self.documentChanged.emit()
+        self.selectionChanged.emit()
+        self.diagnosticsChanged.emit()
+        self._announce(f'已重建铺铜：{len(self.fill)} 个区域，{sum(map(len, self.fill.values()))} 片铜皮')
+
+    @Property('QVariantList', notify=documentChanged)
+    def netClassRows(self):
+        return [{'id': '@default', 'name': '默认设计规则', 'members': ''},
+                *({'id': group['id'], 'name': group['name'], 'members': f'{len(group["nets"])} 个网络'}
+                  for group in self.doc['pcb']['net_classes'])]
+
+    @Slot(str, result='QVariantMap')
+    def netClassDraft(self, identity):
+        layout = self.doc['pcb']
+        group = next((item for item in layout['net_classes'] if item['id'] == identity), {})
+        rules = layout['rules']
+        names = {net: item['name'] for item in layout['net_classes'] if item['id'] != identity for net in item['nets']}
+        return {'name': group.get('name', '网络类 ' + project.next_id(layout['net_classes'], 'Class')),
+                'clearance': f'{group.get("clearance", rules["clearance"]):g}', 'track_width': f'{group.get("track_width", rules["track_width"]):g}',
+                'edge_clearance': f'{rules["edge_clearance"]:g}', 'via_ring': f'{rules["via_ring"]:g}',
+                'via_diameter': f'{group.get("via_diameter", board.DEFAULT_VIA["diameter"]):g}',
+                'via_drill': f'{group.get("via_drill", board.DEFAULT_VIA["drill"]):g}', 'nets': group.get('nets', []),
+                'choices': [{'name': net, 'owner': names.get(net, '')} for net in self.pcb_nets()]}
+
+    @Slot(str, 'QVariantMap', result=str)
+    def saveNetClass(self, identity, data):
+        try:
+            numeric = board.DEFAULT_RULES if identity == '@default' else ('clearance', 'track_width', 'via_diameter', 'via_drill')
+            values = {key: float(data[key]) for key in numeric}
+            if identity == '@default':
+                operation = {'op': 'pcb.rules', 'rules': values}
+            else:
+                kind = 'netclass.update' if identity else 'netclass.add'
+                identity = identity or project.next_id(self.doc['pcb']['net_classes'], 'Class')
+                operation = {'op': kind, 'id': identity, 'name': data['name'], 'nets': data['nets'], **values}
+        except (KeyError, TypeError, ValueError):
+            self._announce('请输入有效的规则尺寸', True)
+            return ''
+        return identity if self.commit([operation], '已应用设计规则') else ''
+
+    @Slot(str, result=bool)
+    def removeNetClass(self, identity):
+        return self.commit([{'op': 'netclass.remove', 'id': identity}], '已删除网络类')
+
+    @Property('QVariantList', notify=documentChanged)
+    def symbols(self):
+        return library.catalog(self.catalog)
+
+    @Property(LibraryEditor, constant=True)
+    def libraryEditor(self):
+        return self.library_editor
+
+    @Property('QVariantMap', notify=documentChanged)
+    def projectLibrary(self):
+        return self.doc['library']
+
+    @Property('QVariantList', notify=documentChanged)
+    def libraryTemplates(self):
+        return [{'id': key, 'name': symbol.name, 'count': len(symbol.pins)} for key, symbol in self.catalog.templates.items()]
+
+    @Property('QVariantList', notify=documentChanged)
+    def libraryFootprints(self):
+        return [{'id': key, 'name': footprint.name, 'count': len(footprint.pads)} for key, footprint in self.catalog.footprints.items()]
+
+    @Slot(str, str, 'QVariantMap', bool, result=bool)
+    def saveLibrary(self, kind, identity, fields, update):
+        if kind not in library.KINDS:
+            return False
+        operation = {**fields, 'op': f'library.{kind}.{"update" if update else "add"}', 'id': identity}
+        verb = '已修改' if update else '已新建'
+        return self.commit([operation], f'{verb}工程{library.KINDS[kind]} {identity}')
+
+    @Slot(str, str, result=bool)
+    def removeLibrary(self, kind, identity):
+        return kind in library.KINDS and self.commit([{'op': f'library.{kind}.remove', 'id': identity}], f'已删除工程{library.KINDS[kind]} {identity}')
+
+    @Slot(str, str, result=str)
+    def matchLibrary(self, symbol_id, footprint_id):
+        symbol = self.catalog.templates.get(symbol_id)
+        footprint = self.catalog.footprints.get(footprint_id)
+        if symbol is None or footprint is None:
+            return '找不到符号或封装'
+        if not symbol.pins:
+            return '符号至少需要一个引脚'
+        missing = {pin.number for pin in symbol.pins} - {pad.number for pad in footprint.pads}
+        return '缺少焊盘：' + '、'.join(sorted(missing)) if missing else ''
+
+    @Property('QVariantList', notify=documentChanged)
+    def projectItems(self):
+        return [{'id': part['ref'], 'name': self.catalog.symbols[part['symbol']].name, 'value': part['value'], 'sheet': self.part_sheets[part['ref']]}
+                for part in self.parts_by_ref.values()]
+
+    @Property('QVariantList', notify=navigationChanged)
+    def navigatorNets(self):
+        rows = []
+        for net in self.view_nets():
+            name = net['name']
+            display = name[2:] if name.startswith('N$') and '/' in name else name
+            pages = len(self.net_pages.get(name, ())) if self.view == 'schematic' else 0
+            rows.append({'id': name, 'name': display, 'detail': f"{len(net['pins'])} 引脚" + (f' · {pages} 页' if pages > 1 else ''), 'glyph': 'wire'})
+        return rows
+
+    @Property('QVariantList', notify=navigationChanged)
+    def navigatorObjects(self):
+        rows = []
+        for section in self.sheets if self.view == 'schematic' else (self.doc['pcb'],):
+            for kind in VIEW_OBJECTS[self.view]:
+                name, glyph = OBJECTS[kind]
+                if kind == 'outline':
+                    rows.append({'kind': kind, 'id': 'Edge.Cuts', 'name': name, 'detail': '', 'glyph': glyph, 'sheet': ''})
+                    continue
+                _, collection, _ = COLLECTION[kind]
+                for item in section[collection]:
+                    identity = self.object_identity(kind, item)
+                    if kind in ('part', 'placement') and identity in self.parts_by_ref:
+                        part = self.parts_by_ref[identity]
+                        detail = f"{self.catalog.symbols[part['symbol']].name}  {part['value']}"
+                    elif kind == 'block':
+                        detail = self.pages[item['child']]['name']
+                    elif kind == 'busentry':
+                        detail = bus.members(self.item('bus', item['bus'], section['id'])['name'])[item['member']]
+                    else:
+                        detail = item.get('name') or item.get('text') or item.get('net') or item.get('footprint') or name
+                    sheet_id = section.get('id', '')
+                    if sheet_id and len(self.sheets) > 1:
+                        detail = f'{sheet_id} · {detail}'
+                    rows.append({'kind': kind, 'id': identity, 'name': identity, 'detail': detail, 'glyph': glyph, 'sheet': sheet_id})
+        return rows
+
+    @Property(str, notify=settingsChanged)
+    def highlightedNet(self):
+        return self.highlighted_net
+
+    @Property('QVariantList', notify=settingsChanged)
+    def selectionFilters(self):
+        return [{'kind': kind, 'name': OBJECTS[kind][0], 'checked': self.can_pick(kind)}
+                for kind in VIEW_OBJECTS[self.view]]
+
+    def can_pick(self, kind):
+        return kind in self.pick_filters[self.view]
+
+    @Slot(str, bool)
+    def setSelectionAllowed(self, kind, allowed):
+        if kind in VIEW_OBJECTS[self.view] and allowed != self.can_pick(kind):
+            filters = self.pick_filters[self.view]
+            (filters.add if allowed else filters.discard)(kind)
+            self._filters_changed()
+
+    @Slot(bool)
+    def setAllSelectionAllowed(self, allowed):
+        self.pick_filters[self.view] = set(VIEW_OBJECTS[self.view]) if allowed else set()
+        self._filters_changed()
+
+    def _filters_changed(self):
+        self.select_many(key for key in self.selection if self.can_pick(key[0]))
+        self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def selectionMode(self):
+        return self.selection_mode
+
+    @Slot(str)
+    def setSelectionMode(self, mode):
+        if mode in ('rect', 'toggle', 'inside', 'outside', 'polygon', 'polygon-outside', 'fence', 'zoom'):
+            self.setTool('select')
+            self.selection_mode = mode
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def mode(self):
+        return self.view
+
+    @Slot(str, result='QVariantList')
+    def toolbarItems(self, view):
+        return self._toolbars.items(view) if view in toolbar.VIEWS else []
+
+    @Slot(str, result='QVariantList')
+    def toolbarOptions(self, view):
+        return [toolbar.item(view, key) for key in toolbar.available(view)] if view in toolbar.VIEWS else []
+
+    @Slot(str, result='QVariantList')
+    def defaultToolbarOrder(self, view):
+        return list(toolbar.DEFAULTS.get(view, ()))
+
+    @Property('QVariantMap', notify=toolbarChanged)
+    def toolbarOrders(self):
+        return {view: list(order) for view, order in self._toolbars.orders.items()}
+
+    @Slot('QVariantMap', result=bool)
+    def saveToolbarOrders(self, values):
+        try:
+            self._toolbars.save(values)
+        except project.ProjectError as error:
+            self._announce(str(error), True)
+            return False
+        self.toolbarChanged.emit()
+        return True
+
+    @Property(str, notify=settingsChanged)
+    def activeTool(self):
+        return self.tool
+
+    @Property(str, notify=settingsChanged)
+    def toolName(self):
+        return TOOLS[self.tool][0]
+
+    @Property(str, notify=settingsChanged)
+    def hint(self):
+        if self.tool in SHAPE_TOOLS:
+            return {'rect': '点击两个对角点', 'circle': '先点圆心，再点圆周',
+                    'polygon': '逐个点击顶点，点回起点或按 Enter 闭合'}[self.shape_kind]
+        if self.selected and self.selected[0] in SHAPE_TOOLS:
+            if self.profile_locked(self.selected):
+                return '铺铜轮廓已锁定，可在右侧解锁'
+            if self.profile_item(self.selected)['type'] == 'polygon':
+                return '拖动区域上的方形控制点可调整顶点'
+        if self.tool == 'select' and self.selection_mode in ('polygon', 'polygon-outside', 'fence'):
+            return '依次点选顶点，按 Enter 或右键完成，Esc 取消'
+        if self.tool == 'select' and self.selection_mode in ('inside', 'outside', 'zoom'):
+            return '在画布上拖出一个矩形'
+        return TOOLS[self.tool][1]
+
+    @Property(str, notify=settingsChanged)
+    def copperLayer(self):
+        return self.active_layer
+
+    @Property(str, notify=settingsChanged)
+    def copperColor(self):
+        return board.layer_color(self.active_layer)
+
+    @Property(str, notify=settingsChanged)
+    def drawingLayer(self):
+        return self.silk_layer if self.silk_active else self.active_layer
+
+    @Property('QVariantList', notify=settingsChanged)
+    def layers(self):
+        copper_rows = [(key, copper_name(key), board.layer_color(key)) for key in self.copper]
+        return [{'id': key, 'name': name, 'color': color, 'visible': self.shown_layers[key],
+                 'copper': key in self.copper, 'editable': key in self.copper or key in SILK_NAMES}
+                for key, name, color in (*copper_rows, *DISPLAY_LAYERS)]
+
+    @Property(str, notify=settingsChanged)
+    def gridText(self):
+        return self.gridChoices[self.gridChoice] + (f' {self.units}' if self.view == 'pcb' else '')
+
+    @property
+    def display_factor(self):
+        return 1 / MM_PER_MIL if self.view == 'pcb' and self.units == 'mil' else 1
+
+    @Property('QStringList', notify=settingsChanged)
+    def gridChoices(self):
+        return [f'{step * self.display_factor:.4g}' for step in self.grid_options[self.view]]
+
+    @Property(int, notify=settingsChanged)
+    def gridChoice(self):
+        return self.grid_options[self.view].index(self.grids[self.view])
+
+    @Slot(int)
+    def setGridChoice(self, index):
+        options = self.grid_options[self.view]
+        if 0 <= index < len(options) and self.grids[self.view] != options[index]:
+            self.grids[self.view] = options[index]
+            self.settingsChanged.emit()
+
+    @Property(str, notify=settingsChanged)
+    def displayUnit(self):
+        return self.units if self.view == 'pcb' else ''
+
+    @Slot(str)
+    def setDisplayUnit(self, unit):
+        if self.view == 'pcb' and unit in ('mm', 'mil') and unit != self.units:
+            self.units = unit
+            self.settingsChanged.emit()
+
+    @Property(int, notify=settingsChanged)
+    def angleChoice(self):
+        return ROUTE_ANGLES.index(self.route_angle)
+
+    @Slot(int)
+    def setAngleChoice(self, index):
+        if 0 <= index < len(ROUTE_ANGLES) and self.route_angle != ROUTE_ANGLES[index]:
+            self.route_angle = ROUTE_ANGLES[index]
+            self.settingsChanged.emit()
+
+    @Property(bool, notify=settingsChanged)
+    def showGrid(self):
+        return self.grid_visible
+
+    @Property(str, notify=pointerChanged)
+    def cursorText(self):
+        return self._coordinates
+
+    @Property(str, notify=pointerChanged)
+    def zoomText(self):
+        return self._zoom
+
+    @Property(str, notify=noticeChanged)
+    def statusText(self):
+        return self.notice
+
+    @Property(bool, notify=noticeChanged)
+    def statusError(self):
+        return self.failed
+
+    @Property('QVariantList', notify=noticeChanged)
+    def noticeLog(self):
+        return self.log
+
+    @Property(bool, notify=diagnosticsChanged)
+    def drawerOpen(self):
+        return self.drawer
+
+    @Property('QVariantList', notify=diagnosticsChanged)
+    def diagnostics(self):
+        return self.erc if self.view == 'schematic' else self.drc
+
+    @Property(int, notify=diagnosticsChanged)
+    def errorCount(self):
+        return sum(issue['severity'] == 'error' for issue in self.diagnostics)
+
+    @Property(str, notify=selectionChanged)
+    def selectionTitle(self):
+        if len(self.selection) > 1:
+            return f'已选中 {len(self.selection)} 个对象'
+        if self.selected is None:
+            return ''
+        kind, identity = self.selected
+        if kind == 'graphic':
+            return schematic_graphics.TYPES[self.item(kind, identity)['type']] + f' · {identity}'
+        return OBJECTS[kind][0] + f' · {identity}'
+
+    @Property(bool, notify=selectionChanged)
+    def canRemove(self):
+        return any(kind != 'outline' for kind, _ in self.selection)
+
+    @Property(bool, notify=selectionChanged)
+    def canCopy(self):
+        return fragments.copyable(self.view, (key for key in self.selection if key[0] != 'outline'))
+
+    @Property(bool, notify=selectionChanged)
+    def canCut(self):
+        if not self.canCopy:
+            return False
+        if self.view == 'pcb':
+            return all(kind in fragments.BOARD_RECORDS for kind, _ in self.selection)
+        selected = set(self.selection)
+        for kind, identity in self.selection:
+            item = self.item(kind, identity)
+            if kind == 'noconnect' and ('part', item['ref']) not in selected:
+                return False
+            if kind == 'busentry' and ('bus', item['bus']) not in selected:
+                return False
+        return True
+
+    @Property(bool, notify=selectionChanged)
+    def canPaste(self):
+        has_fragment, has_image = self.clipboard_state
+        return has_fragment or (self.view == 'schematic' and has_image)
+
+    @Property(int, notify=selectionChanged)
+    def selectionCount(self):
+        return len(self.selection)
+
+    @Property(bool, notify=selectionChanged)
+    def canFlip(self):
+        return bool(self.selected and self.selected[0] in ('placement', *SILK_TOOLS))
+
+    @Property('QVariantList', notify=selectionChanged)
+    def connectorLinks(self):
+        if not self.selected or self.selected[0] != 'connector':
+            return []
+        source = self.item(*self.selected)
+        return [{'sheet': sheet['id'], 'id': mark['id'], 'title': f'{sheet["name"]} · {mark["id"]}'}
+                for sheet in self.sheets for mark in sheet['connectors']
+                if (sheet['id'] == self.sheet_id or not ({sheet['id'], self.sheet_id} & self.sheet_owners.keys()))
+                and mark['name'] == source['name'] and (sheet['id'] != self.sheet_id or mark['id'] != source['id'])]
+
+    @Property(str, notify=selectionChanged)
+    def probeLabel(self):
+        if self.selected:
+            kind, identity = self.selected
+            if kind == 'part' and self.item('placement', identity):
+                return '在 PCB 定位'
+            if kind == 'placement' and identity in self.part_sheets:
+                return '在原理图定位'
+            if kind == 'block':
+                return '展开子图页'
+        return ''
+
+    @Slot()
+    def crossProbe(self):
+        if self.probeLabel:
+            kind, identity = self.selected
+            if kind == 'part':
+                self.setView('pcb')
+                self.focusObject('placement', identity)
+            elif kind == 'block':
+                self.setSheet(self.item('block', identity)['child'])
+            else:
+                self.focusObject('part', identity, self.part_sheets[identity])
+
+    @Property('QVariantList', notify=selectionChanged)
+    def fields(self):
+        def field(key, name, value, choices=None, readonly=False, kind='input', placeholder=''):
+            return {'key': key, 'name': name, 'value': f'{value:g}' if type(value) in (int, float) else str(value),
+                    'choices': list(choices or ()), 'readonly': readonly, 'kind': kind, 'placeholder': placeholder}
+
+        def pour_fields(options, placing):
+            options = {**pours.FILL_DEFAULTS, **options}
+            net = options['net']
+            choices = [NO_NET, *(NET_PREFIX + name for name in self.pcb_nets())]
+            if placing:
+                choices.insert(0, AUTO_NET)
+            current = AUTO_NET if net is AUTO_SELECTION else NO_NET if net is None else NET_PREFIX + net
+            if current not in choices:
+                choices.append(current)
+            targets = [field('pourNet', '网络', current, choices),
+                       field('routeLayer' if placing else 'layer', '铜层', self.active_layer if placing else options['layer'], self.copper),
+                       field('fill_style', '填充样式', pours.FILL_STYLES[options['fill_style']], pours.FILL_STYLES.values())]
+            if options['fill_style'] != 'solid':
+                targets.extend((field('grid_pitch', '网格间距 (mm)', options['grid_pitch']),
+                                field('grid_width', '网格线宽 (mm)', options['grid_width'])))
+            targets.extend((field('connection', '焊盘连接', project.POUR_CONNECTIONS[options['connection']], project.POUR_CONNECTIONS.values()),
+                            field('keep_islands', '保留孤岛', options['keep_islands'], kind='toggle')))
+            if options['connection'] == 'thermal':
+                targets.extend((field('thermal_gap', '热焊盘间隙 (mm)', options['thermal_gap']),
+                                field('spoke_width', '辐条宽度 (mm)', options['spoke_width'])))
+            if not placing:
+                islands = self.fill[options['id']]
+                area = sum(island.polygon.area for island in islands)
+                targets = [field('name', '铺铜名称', options['name']), field('priority', '优先级', options['priority']),
+                           field('filled_area', '铜皮面积', f'{area:.3f} mm² · {len(islands)} 片', readonly=True),
+                           field('locked', '锁定轮廓', options['locked'], kind='toggle'), *targets]
+            return targets
+
+        def keepout_fields(layers, blocks):
+            return [field('keepoutLayers', '适用铜层', '所有铜层' if layers == 'all' else '、'.join(layers), kind='layers'),
+                    *(field('block_' + kind, '禁止' + label, kind in blocks, kind='toggle') for kind, label in board.KEEPOUT_BLOCKS.items())]
+
+        def connector_fields(name, direction, rotation, name_key='name', name_label='网络名'):
+            return [field(name_key, name_label, name),
+                    field('direction', '样式', schematic.CONNECTOR_DIRECTIONS[direction], schematic.CONNECTOR_DIRECTIONS.values()),
+                    field('rotation', '角度', rotation, ('0', '90', '180', '270'))]
+
+        def silk_layer(layer):
+            return field('silkLayer', '丝印层', SILK_NAMES[layer], SILK_IDS)
+
+        def graphic_fields(kind, item):
+            if kind == 'image':
+                return []
+            fields = [field('graphicWidth', '线宽', item['width']), field('graphicColor', '线色', item['color']),
+                      field('graphicStyle', '线型', schematic_graphics.STYLES[item['style']], schematic_graphics.STYLES.values())]
+            if kind in schematic_graphics.CLOSED:
+                fields.append(field('graphicFill', '填充颜色', item['fill'] or '', placeholder='留空：不填充'))
+            return fields
+
+        if self.tool == 'label':
+            return [field('labelText', '网络名', self.label_text)]
+        if self.tool == 'bus':
+            return [field('busName', '总线名称', self.bus_name, placeholder='NET[0:7]'),
+                    field('members', '成员数', len(bus.members(self.bus_name)), readonly=True)]
+        if self.tool == 'port':
+            return [*connector_fields(**self.port_options, name_key='portName', name_label='端口名称'),
+                    field('portStep', '名称增量', self.port_step)]
+        if self.tool == 'block':
+            source = self.block_source()
+            if not source:
+                return [field('blockMissing', '子图页', '请先新建图页', readonly=True)]
+            fields = [field('blockSource', '子图页', source['name'], [sheet['name'] for sheet in self.block_candidates()]),
+                      field('ports', '引脚数', len(source['ports']), readonly=True)]
+            if source['id'] in self.sheet_owners:
+                return fields + [field('instance', '放置方式', '复制出独立实例', readonly=True)]
+            return fields + [field('blockCopy', '复制为独立实例', self.block_copy, kind='toggle')]
+        if self.tool == 'connector':
+            return connector_fields(self.connector_name, self.connector_direction, self.connector_rotation, 'connectorName')
+        if self.tool == 'noconnect':
+            return []
+        if self.tool == 'text':
+            return [field('text', '内容', self.text_value), field('size', '字高', self.text_size),
+                    field('rotation', '角度', self.text_rotation, ('0', '90', '180', '270'))]
+        if self.tool in GRAPHIC_TOOLS and (self.selected is None or self.selected[0] != 'graphic'):
+            return graphic_fields(self.tool.removeprefix('graphic-'), self.graphic_options)
+        if self.tool == 'paste':
+            return []
+        if self.tool == 'silkline':
+            return [silk_layer(self.silk_layer), field('width', '线宽 (mm)', self.silk_width)]
+        if self.tool == 'silktext':
+            return [silk_layer(self.silk_layer), field('text', '内容', self.silk_value), field('size', '字高 (mm)', self.silk_size),
+                    field('rotation', '角度', self.silk_rotation, ('0', '90', '180', '270'))]
+        if self.tool in ('route', 'via'):
+            settings = [field('routeWidth', '走线宽度 (mm)', self.route_width or '', placeholder='留空：按网络类')] if self.tool == 'route' else []
+            return settings + [field('routeLayer', '当前铜层', self.active_layer, self.copper),
+                               field('nextLayer', '换层目标', self.next_layer, [layer for layer in self.copper if layer != self.active_layer]),
+                               field('viaStyle', '过孔类型', '通孔' if self.via_through else '按起止层', ('通孔', '按起止层'))]
+        if self.tool in SHAPE_TOOLS:
+            settings = [field('shapeKind', '形状', SHAPE_NAMES[self.shape_kind], SHAPE_NAMES.values())]
+            if self.tool == 'pour':
+                settings.extend(pour_fields(self.pour_options, True))
+            elif self.tool == 'keepout':
+                settings.extend(keepout_fields(self.keepout_layers, self.keepout_blocks))
+            return settings
+        if self.tool == 'part':
+            symbol = self.catalog.symbols[self.symbol_key]
+            return [field('librarySymbol', '符号', symbol.name, readonly=True), field('rotation', '角度', self.place_rotation, ('0', '90', '180', '270'))]
+        if len(self.selection) > 1:
+            counts = defaultdict(int)
+            for kind, _ in self.selection:
+                counts[kind] += 1
+            return [field('count-' + kind, OBJECTS[kind][0], count, readonly=True) for kind, count in counts.items()]
+        if self.selected is None:
+            fields = [field('projectName', '工程名称', self.doc['name'])]
+            if self.view == 'schematic':
+                fields.append(field('sheetName', '图页名称', self.get_sheet()['name']))
+            return fields
+        kind, identity = self.selected
+        item = self.item(kind, identity)
+        if kind in SHAPE_TOOLS:
+            outline = self.profile_item(self.selected)
+            shape_type = outline['type']
+            locked = self.profile_locked(self.selected)
+            fields = pour_fields(item, False) if kind == 'pour' else []
+            if kind == 'keepout':
+                fields.extend([field('name', '禁区名称', item['name']), *keepout_fields(item['layers'], item['blocks'])])
+            fields.append(field('shape', '形状', SHAPE_NAMES[shape_type], readonly=True))
+            if shape_type == 'rect':
+                left, top, right, bottom = outline['bounds']
+                return fields + [field('shapeX', '左边 X (mm)', left, readonly=locked), field('shapeY', '上边 Y (mm)', top, readonly=locked),
+                                 field('shapeWidth', '宽 (mm)', right - left, readonly=locked), field('shapeHeight', '高 (mm)', bottom - top, readonly=locked)]
+            if shape_type == 'circle':
+                return fields + [field('shapeX', '圆心 X (mm)', outline['center'][0], readonly=locked),
+                                 field('shapeY', '圆心 Y (mm)', outline['center'][1], readonly=locked),
+                                 field('shapeRadius', '半径 (mm)', outline['radius'], readonly=locked)]
+            return fields + [field('vertices', '顶点数', len(outline['points']), readonly=True)]
+        fields = []
+        if kind == 'part':
+            fields.extend((field('value', '数值 / 型号', item['value']),
+                           field('footprint', '封装', item['footprint'], self.catalog.choices[item['symbol']])))
+        elif kind == 'placement':
+            fields.extend((field('footprint', '封装', item['footprint'], readonly=True),
+                           field('side', '面别', board.PLACEMENT_SIDES[item['side']], board.PLACEMENT_SIDES.values())))
+        elif kind == 'label':
+            fields.append(field('name', '网络名', item['name']))
+        elif kind == 'connector':
+            return connector_fields(item['name'], item['direction'], item['rotation'])
+        elif kind == 'port':
+            return connector_fields(item['name'], item['direction'], item['rotation'], name_label='端口名称')
+        elif kind == 'bus':
+            return [field('name', '总线名称', item['name']), field('members', '成员数', len(bus.members(item['name'])), readonly=True),
+                    field('vertices', '路径顶点', len(item['points']), readonly=True)]
+        elif kind == 'busentry':
+            names = bus.members(self.item('bus', item['bus'])['name'])
+            return [field('bus', '所属总线', item['bus'], readonly=True),
+                    field('member', '网络', names[item['member']], names.values())]
+        elif kind == 'block':
+            child = self.pages[item['child']]
+            fields.extend((field('child', '子图页', child['name'], readonly=True), field('ports', '引脚数', len(child['ports']), readonly=True)))
+        elif kind == 'noconnect':
+            return [field('pin', '引脚', identity, readonly=True)]
+        elif kind == 'graphic':
+            fields = graphic_fields(item['type'], item)
+            first = item['points'][0]
+            fields.extend((field('graphicX', '基点 X', first[0]), field('graphicY', '基点 Y', first[1])))
+            if item['type'] in ('rect', 'ellipse', 'image'):
+                left, top, right, bottom = schematic_graphics.limits(item['points'])
+                fields.extend((field('graphicSizeX', '宽度', round(right - left, 6)), field('graphicSizeY', '高度', round(bottom - top, 6))))
+            elif item['type'] == 'circle':
+                fields.append(field('graphicRadius', '半径', round(dist(*item['points']), 6)))
+            return fields
+        elif kind == 'text':
+            fields.extend((field('text', '内容', item['text']), field('size', '字高', item['size'])))
+        elif kind == 'silkline':
+            fields.extend((silk_layer(item['layer']), field('width', '线宽 (mm)', item['width']),
+                           field('vertices', '顶点数', len(item['points']), readonly=True)))
+        elif kind == 'silktext':
+            fields.extend((silk_layer(item['layer']), field('text', '内容', item['text']), field('size', '字高 (mm)', item['size'])))
+        elif kind in ('track', 'via'):
+            fields.append(field('net', '网络', item['net'], readonly=True))
+            if kind == 'track':
+                fields.extend((field('layer', '铜层', item['layer'], self.copper), field('width', '线宽 (mm)', item['width'])))
+            else:
+                start, end = sorted(item['span'], key=self.copper.index)
+                fields.extend((field('viaStart', '起始铜层', start, self.copper[:self.copper.index(end)]),
+                               field('viaEnd', '终止铜层', end, self.copper[self.copper.index(start) + 1:])))
+                fields.extend((field('diameter', '外径 (mm)', item['diameter']), field('drill', '孔径 (mm)', item['drill'])))
+        elif kind == 'wire':
+            fields.append(field('vertices', '路径顶点', len(item['points']), readonly=True))
+        if 'at' in item:
+            unit = ' (mm)' if self.view == 'pcb' else ''
+            fields.extend((field('x', 'X' + unit, item['at'][0]), field('y', 'Y' + unit, item['at'][1])))
+        if 'rotation' in item:
+            fields.append(field('rotation', '角度', item['rotation'], ('0', '90', '180', '270')))
+        return fields
+
+    @Slot(str, str, result=bool)
+    def editField(self, key, text):
+        try:
+            if key.startswith('graphic'):
+                return self.edit_graphic(key, text)
+            if key == 'projectName':
+                return self.commit([{'op': 'project.rename', 'name': text}], '已重命名工程')
+            if key == 'sheetName':
+                return self.renameSheet(self.sheet_id, text)
+            if key == 'labelText':
+                self.label_text = project.label_name(text)
+                self.selectionChanged.emit()
+                return True
+            if self.tool == 'bus' and key == 'busName':
+                name = project.title(text, '总线名称', 64)
+                bus.members(name)
+                self.bus_name = name
+                self.selectionChanged.emit()
+                return True
+            if self.tool == 'port' and key in ('portName', 'portStep', 'rotation', 'direction'):
+                if key in ('portName', 'portStep'):
+                    return self.setPortPlacement(text if key == 'portName' else self.port_options['name'],
+                                                 text if key == 'portStep' else str(self.port_step))
+                self.port_options[key] = self._direction(text) if key == 'direction' else project.angle(int(text))
+                self.selectionChanged.emit()
+                return True
+            if self.tool == 'block' and key in ('blockSource', 'blockCopy'):
+                if key == 'blockSource':
+                    self.block_source_id = project.lookup(text, {sheet['name']: sheet['id'] for sheet in self.block_candidates()}, '子图页')
+                else:
+                    self.block_copy = text == 'true'
+                self.selectionChanged.emit()
+                return True
+            if self.tool == 'connector' and key in ('connectorName', 'direction', 'rotation'):
+                if key == 'connectorName':
+                    self.connector_name = project.label_name(text)
+                elif key == 'direction':
+                    self.connector_direction = self._direction(text)
+                else:
+                    self.connector_rotation = project.angle(int(text))
+                self.selectionChanged.emit()
+                return True
+            if self.tool == 'text' and key in ('text', 'size', 'rotation'):
+                if key == 'text':
+                    self.text_value = project.title(text, '文本', 500)
+                elif key == 'size':
+                    self.text_size = project.number(float(text), '字高', 4, 200)
+                else:
+                    self.text_rotation = project.angle(int(text))
+                self.selectionChanged.emit()
+                return True
+            if self.tool in SILK_TOOLS:
+                if key == 'silkLayer':
+                    self.setLayer(project.lookup(text, SILK_IDS, '丝印层'))
+                elif key == 'width' and self.tool == 'silkline':
+                    self.silk_width = project.number(float(text), '丝印线宽', 0.01, 20)
+                elif key == 'text' and self.tool == 'silktext':
+                    self.silk_value = project.title(text, '丝印文本')
+                elif key == 'size' and self.tool == 'silktext':
+                    self.silk_size = project.number(float(text), '丝印字高', 0.1, 50)
+                elif key == 'rotation' and self.tool == 'silktext':
+                    self.silk_rotation = project.angle(int(text))
+                else:
+                    return False
+                self.selectionChanged.emit()
+                return True
+            if key == 'routeWidth':
+                self.route_width = project.number(float(text), '线宽', 0.01, 20) if text.strip() else None
+                self.selectionChanged.emit()
+                self.settingsChanged.emit()
+                return True
+            if key == 'routeLayer':
+                self.setLayer(text)
+                return True
+            if key == 'nextLayer' and text in self.copper and text != self.active_layer:
+                self.next_layer = text
+                self.selectionChanged.emit()
+                return True
+            if key == 'viaStyle' and text in ('通孔', '按起止层'):
+                self.via_through = text == '通孔'
+                self.selectionChanged.emit()
+                return True
+            if key == 'shapeKind' and text in SHAPE_NAMES.values():
+                self.shape_kind = next(kind for kind, name in SHAPE_NAMES.items() if name == text)
+                self.settingsChanged.emit()
+                self.selectionChanged.emit()
+                return True
+            if key == 'rotation' and self.tool == 'part':
+                self.place_rotation = project.angle(int(text))
+                self.selectionChanged.emit()
+                self.settingsChanged.emit()
+                return True
+            kind, identity = self.selected or (self.tool, None)
+            if kind == 'placement' and key == 'side':
+                side = next((side for side, label in board.PLACEMENT_SIDES.items() if label == text), None)
+                project.lookup(side, board.PLACEMENT_SIDES, '封装面别')
+                return self.item(kind, identity)['side'] == side or self.flipSelected()
+            if kind in SILK_TOOLS and key == 'silkLayer':
+                layer = project.lookup(text, SILK_IDS, '丝印层')
+                if self.commit([{'op': kind + '.update', 'id': identity, 'layer': layer}], '已更换丝印层'):
+                    self.setLayer(layer)
+                    return True
+                return False
+            if kind == 'pour' and key in ('pourNet', 'connection', 'keep_islands', 'thermal_gap', 'spoke_width', 'name', 'layer', 'priority', *pours.FILL_DEFAULTS):
+                if key == 'pourNet':
+                    key = 'net'
+                    value = AUTO_SELECTION if text == AUTO_NET else None if text == NO_NET else text.removeprefix(NET_PREFIX)
+                elif key == 'connection':
+                    value = next((mode for mode, name in project.POUR_CONNECTIONS.items() if name == text), None)
+                elif key == 'fill_style':
+                    value = next((mode for mode, name in pours.FILL_STYLES.items() if name == text), None)
+                elif key in ('keep_islands', 'locked'):
+                    value = text == 'true'
+                elif key in ('thermal_gap', 'spoke_width'):
+                    value = project.number(float(text), '热焊盘参数', 0.05, 10)
+                elif key == 'grid_pitch':
+                    value = project.number(float(text), '网格间距', 0.1, 50)
+                elif key == 'grid_width':
+                    value = project.number(float(text), '网格线宽', 0.05, 20)
+                elif key == 'priority':
+                    value = int(text)
+                else:
+                    value = text
+                if identity is None:
+                    self.pour_options[key] = value
+                    self.selectionChanged.emit()
+                    return True
+                return self.commit([{'op': 'pour.update', 'id': identity, key: value}], '已更新铺铜')
+            if kind == 'keepout' and key.startswith('block_'):
+                blocks = set(self.item(kind, identity)['blocks'] if identity else self.keepout_blocks)
+                block = key.removeprefix('block_')
+                (blocks.add if text == 'true' else blocks.discard)(block)
+                rules = project.region_blocks(sorted(blocks))
+                if identity:
+                    return self.commit([{'op': 'keepout.update', 'id': identity, 'blocks': rules}], '已更新禁止项')
+                self.keepout_blocks = rules
+                self.selectionChanged.emit()
+                return True
+            if kind == 'keepout' and identity and key == 'name':
+                return self.commit([{'op': 'keepout.update', 'id': identity, 'name': text}], '已重命名禁区')
+            if self.selected is None:
+                return False
+            if kind in SHAPE_TOOLS:
+                return self.edit_profile(key, float(text))
+            action = {'part': 'part.update', 'placement': 'pcb.place', 'label': 'label.update', 'connector': 'connector.update',
+                      'port': 'port.update', 'bus': 'bus.update', 'busentry': 'busentry.update', 'block': 'block.update',
+                      'text': 'text.update', 'track': 'track.update', 'via': 'via.update',
+                      **{tool: tool + '.update' for tool in SILK_TOOLS}}.get(kind)
+            if action is None:
+                return False
+            if key in ('x', 'y'):
+                at = list(self.item(kind, identity)['at'])
+                at[key == 'y'] = float(text)
+                key, value = 'at', at
+            elif key in ('width', 'drill', 'diameter', 'size'):
+                value = float(text)
+            elif key == 'rotation':
+                value = int(text)
+            elif key == 'direction':
+                value = self._direction(text)
+            elif key == 'member' and kind == 'busentry':
+                item = self.item(kind, identity)
+                names = bus.members(self.item('bus', item['bus'])['name'])
+                value = project.lookup(text, {name: index for index, name in names.items()}, '总线成员')
+            elif key in ('viaStart', 'viaEnd') and kind == 'via':
+                value = sorted(self.item(kind, identity)['span'], key=self.copper.index)
+                value[key == 'viaEnd'] = text
+                key = 'span'
+            else:
+                value = text
+            return self.commit([{'op': action, COLLECTION[kind][2]: identity, key: value}])
+        except ValueError as error:
+            self._announce(str(error) if isinstance(error, project.ProjectError) else '请输入有效的数字', True)
+            return False
+
+    @staticmethod
+    def _direction(label):
+        return project.lookup(label, {name: key for key, name in schematic.CONNECTOR_DIRECTIONS.items()}, '跨页标识样式')
+
+    def edit_graphic(self, key, text):
+        item = self.item(*self.selected) if self.selected and self.selected[0] == 'graphic' else None
+        if key == 'graphicWidth':
+            field, value = 'width', project.number(float(text), '图形线宽', 0.1, 80)
+        elif key == 'graphicColor':
+            field, value = 'color', schematic_graphics.color(text.strip())
+        elif key == 'graphicStyle':
+            field = 'style'
+            value = project.lookup(text, {name: kind for kind, name in schematic_graphics.STYLES.items()}, '线型')
+        elif key == 'graphicFill':
+            field, value = 'fill', schematic_graphics.color(text.strip()) if text.strip() else None
+        elif item and key in ('graphicX', 'graphicY'):
+            axis = int(key == 'graphicY')
+            delta = [0, 0]
+            delta[axis] = project.number(float(text), '图形坐标') - item['points'][0][axis]
+            field, value = 'points', [fragments.shift(at, delta) for at in item['points']]
+        elif item and key in ('graphicSizeX', 'graphicSizeY', 'graphicRadius'):
+            requested = project.number(float(text), '图形尺寸', 0.000001, 100000)
+            first, second = item['points']
+            if key == 'graphicRadius':
+                if item['type'] != 'circle':
+                    return False
+                scale = requested / dist(first, second)
+                new_point = [first[axis] + (second[axis] - first[axis]) * scale for axis in (0, 1)]
+            else:
+                if item['type'] not in ('rect', 'ellipse', 'image'):
+                    return False
+                axis = int(key == 'graphicSizeY')
+                new_point = list(second)
+                new_point[axis] = first[axis] + (requested if second[axis] > first[axis] else -requested)
+            field, value = 'points', [first, new_point]
+        else:
+            return False
+        if item:
+            return self.commit([{'op': 'graphic.update', 'id': item['id'], field: value}], '已更新图形')
+        if self.tool in GRAPHIC_TOOLS and field in self.graphic_options:
+            self.graphic_options[field] = value
+            self.selectionChanged.emit()
+            return True
+        return False
+
+    def edit_profile(self, key, value):
+        kind, identity = self.selected
+        outline = self.profile_item(self.selected)
+        if outline['type'] == 'rect' and key in ('shapeX', 'shapeY', 'shapeWidth', 'shapeHeight'):
+            left, top, right, bottom = outline['bounds']
+            width, height = right - left, bottom - top
+            left = value if key == 'shapeX' else left
+            top = value if key == 'shapeY' else top
+            width = value if key == 'shapeWidth' else width
+            height = value if key == 'shapeHeight' else height
+            return self.set_profile(kind, identity, profile.rectangle((left, top, left + width, top + height)))
+        if outline['type'] == 'circle' and key in ('shapeX', 'shapeY', 'shapeRadius'):
+            center_x, center_y = outline['center']
+            return self.set_profile(kind, identity, {**outline, 'center': [value if key == 'shapeX' else center_x,
+                                                                          value if key == 'shapeY' else center_y],
+                                                     'radius': value if key == 'shapeRadius' else outline['radius']})
+        return False
+
+    @Slot(str)
+    def setView(self, view):
+        if view not in VIEW_TOOLS or view == self.view:
+            return
+        self.view = view
+        self._enter_view()
+
+    @Property(bool, notify=settingsChanged)
+    def boardFlipped(self):
+        return self._board_flipped
+
+    @Slot()
+    def flipBoardView(self):
+        if self.view == 'pcb':
+            self._board_flipped = not self._board_flipped
+            self.settingsChanged.emit()
+
+    @Slot(str)
+    def setSheet(self, identity):
+        if not identity or self.get_sheet(identity) is None or (self.view == 'schematic' and identity == self.sheet_id):
+            return
+        self.sheet_id = identity
+        self.view = 'schematic'
+        self._enter_view()
+
+    def _enter_view(self):
+        self.tool, self.selection, self.selection_mode = 'select', (), 'rect'
+        self.paste_data = self.image_draft = None
+        if all(net['name'] != self.highlighted_net for net in self.view_nets()):
+            self.highlighted_net = ''
+        self.settingsChanged.emit()
+        self.navigationChanged.emit()
+        self.selectionChanged.emit()
+        self.diagnosticsChanged.emit()
+
+    @Slot(str)
+    def setTool(self, tool):
+        if tool not in VIEW_TOOLS[self.view] or tool == self.tool:
+            return
+        if tool not in ('select', 'pan'):
+            self.selection = ()
+        if tool != 'paste':
+            self.paste_data = None
+        if tool != 'graphic-image':
+            self.image_draft = None
+        self.selection_mode = 'rect'
+        if tool in SILK_TOOLS:
+            self.silk_active = True
+            self.shown_layers[self.silk_layer] = True
+        elif tool in COPPER_TOOLS:
+            self.silk_active = False
+            self.shown_layers[self.active_layer] = True
+        self.tool = tool
+        self.settingsChanged.emit()
+        self.selectionChanged.emit()
+
+    @Slot(str)
+    def useSymbol(self, symbol):
+        if symbol not in self.catalog.symbols:
+            return
+        self.setView('schematic')
+        self.symbol_key, self.place_rotation = symbol, 0
+        if self.tool != 'part':
+            self.setTool('part')
+            return
+        self.settingsChanged.emit()
+        self.selectionChanged.emit()
+
+    @Slot(str)
+    def setLayer(self, layer):
+        if layer not in (*self.copper, *SILK_NAMES) or (layer == self.drawingLayer and self.shown_layers[layer]):
+            return
+        self.silk_active = layer in SILK_NAMES
+        if self.silk_active:
+            self.silk_layer = layer
+            if self.tool in COPPER_TOOLS:
+                self.tool = 'select'
+        else:
+            if layer == self.next_layer:
+                self.next_layer = self.active_layer
+            self.active_layer = layer
+            if self.tool in SILK_TOOLS:
+                self.tool = 'select'
+        self.shown_layers[layer] = True
+        self.settingsChanged.emit()
+        self.selectionChanged.emit()
+
+    @Slot(str)
+    def toggleLayer(self, layer):
+        if layer in self.shown_layers:
+            self.shown_layers[layer] = not self.shown_layers[layer]
+            self.settingsChanged.emit()
+
+    @Slot()
+    def resetLayerVisibility(self):
+        self.shown_layers = dict.fromkeys(self.shown_layers, True)
+        self.settingsChanged.emit()
+
+    @Slot()
+    def toggleGrid(self):
+        self.grid_visible = not self.grid_visible
+        self.settingsChanged.emit()
+
+    @Slot()
+    def cycleGrid(self):
+        self.setGridChoice((self.gridChoice + 1) % len(self.grid_options[self.view]))
+
+    @Slot()
+    def syncBoard(self):
+        if self.commit([{'op': 'pcb.sync'}], '已从原理图更新 PCB'):
+            self.setView('pcb')
+
+    @Slot()
+    def undo(self):
+        if self.undo_stack:
+            self.redo_stack.append(self.doc)
+            self.doc = {**self.undo_stack.pop(), 'revision': self.doc['revision']}
+            self._updated()
+            self._announce('已撤销')
+
+    @Slot()
+    def redo(self):
+        if self.redo_stack:
+            self.undo_stack.append(self.doc)
+            self.doc = {**self.redo_stack.pop(), 'revision': self.doc['revision']}
+            self._updated()
+            self._announce('已重做')
+
+    @Slot()
+    def rotate(self):
+        if self.tool == 'part':
+            self.place_rotation = (self.place_rotation + 90) % 360
+            self.settingsChanged.emit()
+            self.selectionChanged.emit()
+        elif self.tool in ('connector', 'port', 'text'):
+            current = {'connector': self.connector_rotation, 'port': self.port_options['rotation'], 'text': self.text_rotation}[self.tool]
+            self.editField('rotation', str((current + 90) % 360))
+        elif self.tool == 'silktext':
+            self.editField('rotation', str((self.silk_rotation + 90) % 360))
+        elif self.selected and self.selected[0] in ('part', 'placement', 'connector', 'port', 'text', 'silktext'):
+            self.editField('rotation', str((self.item(*self.selected)['rotation'] + 90) % 360))
+
+    @Slot(result=bool)
+    def flipSelected(self):
+        if not self.canFlip:
+            return False
+        kind, identity = self.selected
+        if not self.commit([{'op': 'pcb.flip', 'kind': kind, 'id': identity}], f'已翻面 {identity}'):
+            return False
+        item = self.item(kind, identity)
+        if kind == 'placement':
+            self.shown_layers[board.component_layer(item)] = True
+            self.shown_layers[board.component_layer(item, 'SilkS')] = True
+            self.settingsChanged.emit()
+        else:
+            self.setLayer(item['layer'])
+        return True
+
+    @Slot()
+    def remove(self):
+        if self.canRemove:
+            keys = [key for key in self.selection if key[0] != 'outline']
+            return self.commit([self.selection_operation('remove', objects=keys)], f'已删除 {len(keys)} 个对象')
+
+    @Slot()
+    def fit(self):
+        self.fitRequested.emit()
+
+    @Slot(str)
+    def focusPart(self, identity):
+        if self.view == 'pcb' and self.item('placement', identity) is not None:
+            self.focusObject('placement', identity)
+        elif identity in self.part_sheets:
+            self.focusObject('part', identity, self.part_sheets[identity])
+
+    @Slot(str, str)
+    @Slot(str, str, str)
+    def focusObject(self, kind, identity, sheet_id=''):
+        if sheet_id:
+            if kind not in VIEW_OBJECTS['schematic'] or self.item(kind, identity, sheet_id) is None:
+                return
+            self.setSheet(sheet_id)
+        if kind not in VIEW_OBJECTS[self.view] or (kind == 'outline' and identity != 'Edge.Cuts'):
+            return
+        item = self.item(kind, identity)
+        if item is None:
+            return
+        self.setTool('select')
+        section = self.view_section()
+        if kind in SHAPE_TOOLS:
+            left, top, right, bottom = profile.bounds(self.profile_item((kind, identity)))
+            points = [(left, top), (right, bottom)]
+            layer = {'pour': 'Pours', 'keepout': 'Keepouts'}.get(kind, 'Edge.Cuts')
+            self.shown_layers[layer] = True
+            if kind == 'pour':
+                self.shown_layers[item['layer']] = True
+            elif kind == 'keepout' and item['layers'] != 'all':
+                for layer in item['layers']:
+                    self.shown_layers[layer] = True
+        elif kind in ('wire', *schematic.MARK_COLLECTIONS, 'noconnect'):
+            pins = self.schematic_pins(section)
+            if kind == 'wire':
+                points = schematic.wire_points(pins, item)
+            elif kind == 'noconnect':
+                points = [pins[(item['ref'], item['pin'])]]
+            else:
+                points = [schematic.anchor_at(pins, item['anchor'])]
+        elif kind in ('bus', 'graphic'):
+            points = item['points']
+        elif kind == 'busentry':
+            points = [item['at'], item['anchor']]
+        elif kind == 'block':
+            _, _, width, height = schematic.block_geometry(self.pages[item['child']])[0]
+            points = [item['at'], (item['at'][0] + width, item['at'][1] + height)]
+        elif kind in ('track', 'silkline'):
+            points = item['points']
+            self.shown_layers[item['layer']] = True
+        else:
+            points = [item['at']]
+            if kind == 'placement':
+                self.shown_layers['Bodies'] = True
+                self.shown_layers[board.component_layer(item)] = True
+                self.shown_layers[board.component_layer(item, 'SilkS')] = True
+            elif kind == 'silktext':
+                self.shown_layers[item['layer']] = True
+            elif kind == 'via':
+                self.shown_layers['Pads'] = True
+                for layer in board.via_layers(item, self.copper):
+                    self.shown_layers[layer] = True
+        self.select((kind, identity))
+        self.settingsChanged.emit()
+        self._center_points(points)
+
+    @Slot(str)
+    def focusNet(self, name):
+        if not name:
+            if self.highlighted_net:
+                self.highlighted_net = ''
+                self.settingsChanged.emit()
+            return
+        net = next((net for net in self.view_nets() if net['name'] == name), None)
+        if net is None:
+            return
+        if self.view == 'schematic' and self.sheet_id not in self.net_pages[name]:
+            for sheet in self.sheets:
+                if sheet['id'] in self.net_pages[name]:
+                    self.setSheet(sheet['id'])
+                    break
+        self.setTool('select')
+        self.select(None)
+        self.highlighted_net = name
+        self.settingsChanged.emit()
+        section = self.view_section()
+        if self.view == 'schematic':
+            pins = self.schematic_pins(section)
+            points = [pins[tuple(pin)] for pin in net['pins'] if tuple(pin) in pins]
+            memberships = self.net_membership[self.sheet_id]
+            for wire in section['wires']:
+                if memberships['wire'][wire['id']] == name:
+                    points.extend(schematic.wire_points(pins, wire))
+            for kind, collection in schematic.MARK_COLLECTIONS.items():
+                points.extend(schematic.anchor_at(pins, mark['anchor']) for mark in section[collection]
+                              if memberships[kind][mark['id']] == name)
+            points.extend(mark['anchor'] for mark in section['bus_entries'] if memberships['busentry'][mark['id']] == name)
+        else:
+            pads = board.pad_positions(section, catalog=self.catalog)
+            points = [pads[tuple(pin)][0] for pin in net['pins'] if tuple(pin) in pads]
+            points.extend(point for track in section['tracks'] if track['net'] == name for point in track['points'])
+            points.extend(via['at'] for via in section['vias'] if via['net'] == name)
+        if points:
+            self._center_points(points)
+        self._announce(f"网络 {name} · {len(net['pins'])} 引脚")
+
+    def _center_points(self, points):
+        x_values, y_values = zip(*points)
+        self.centerRequested.emit((min(x_values) + max(x_values)) / 2, (min(y_values) + max(y_values)) / 2)
+
+    @Slot()
+    def runChecks(self):
+        self.drawer = True
+        self.diagnosticsChanged.emit()
+        self._announce(f'设计检查：{self.errorCount} 个错误，{len(self.diagnostics) - self.errorCount} 个警告')
+
+    @Slot()
+    def closeChecks(self):
+        self.drawer = False
+        self.diagnosticsChanged.emit()
+
+    @Slot(int)
+    def focusIssue(self, index):
+        if 0 <= index < len(self.diagnostics):
+            issue = self.diagnostics[index]
+            if issue['code'] == 'schematic-errors' and self.view == 'pcb':
+                self.setView('schematic')
+                self.focusIssue(next(index for index, entry in enumerate(self.erc) if entry['severity'] == 'error'))
+                return
+            if 'sheet' in issue:
+                self.setSheet(issue['sheet'])
+            if 'object' in issue and self.item(*issue['object']) is not None:
+                self.setTool('select')
+                self.select(tuple(issue['object']))
+            if 'at' in issue:
+                self.centerRequested.emit(*issue['at'])
+
+    @Slot(bool)
+    def newProject(self, demo=False):
+        self._replace(led_demo() if demo else project.blank())
+        self._announce('已载入 LED 示例' if demo else '已新建工程')
+
+    @Slot(str, result=bool)
+    def createProject(self, name):
+        try:
+            document = project.blank(name)
+        except project.ProjectError as error:
+            self._announce(str(error), True)
+            return False
+        self._replace(document)
+        self._announce(f'已新建 {document["name"]}')
+        return True
+
+    @Slot()
+    def closeProject(self):
+        self._replace(project.blank(), open_project=False)
+        self._announce('已关闭工程')
+
+    def _remember_project(self):
+        self._recent.remember(self.path, self.doc['name'])
+        self.recentProjectsChanged.emit()
+
+    @Slot(str, result=bool)
+    def openRecentProject(self, path):
+        if any(row['path'] == path for row in self._recent.rows):
+            return self.openProject(QUrl.fromLocalFile(path))
+        return False
+
+    @Slot(str)
+    def removeRecentProject(self, path):
+        self._recent.remove(path)
+        self.recentProjectsChanged.emit()
+
+    @Slot()
+    def clearRecentProjects(self):
+        self._recent.clear()
+        self.recentProjectsChanged.emit()
+
+    @Slot(QUrl, result=bool)
+    def openProject(self, url):
+        try:
+            if not url.isLocalFile():
+                raise project.ProjectError('请选择本地工程文件')
+            target = Path(url.toLocalFile()).resolve()
+            document, stamp, signature = self._read(target)
+            self._replace(document, target, stamp, signature)
+            self._remember_project()
+            self._announce(f'已打开 {target.name}')
+            return True
+        except (OSError, project.ProjectError) as error:
+            self._announce(f'打开失败：{error}', True)
+            return False
+
+    @Slot()
+    def reloadProject(self):
+        if self.path:
+            self.openProject(QUrl.fromLocalFile(str(self.path)))
+
+    @Slot(result=bool)
+    @Slot(QUrl, result=bool)
+    def saveProject(self, url=None):
+        target = Path(url.toLocalFile()).resolve() if url is not None else self.path
+        if target is None:
+            return False
+        try:
+            expected_stamp = self.stamp if target == self.path else None
+            if expected_stamp and not self.dirty:
+                self.refresh_disk()
+                if self.external:
+                    raise storage.RevisionConflict('请另存为或重新载入磁盘版')
+                self._remember_project()
+                self._announce(f'已保存 {target.name} · r{self.doc["revision"]}')
+                return True
+            self.doc, self.stamp = storage.save(target, self.doc, expected_stamp)
+            self.saved, self.path, self.external = self.doc, target, False
+            self.disk_signature = None
+            self.documentChanged.emit()
+            self._remember_project()
+            self._announce(f'已保存 {target.name} · r{self.doc["revision"]}')
+            self.refresh_disk()
+            return True
+        except (OSError, project.ProjectError) as error:
+            if isinstance(error, storage.RevisionConflict) and target == self.path:
+                self.external = True
+                self.documentChanged.emit()
+            self._announce(f'保存失败：{error}', True)
+            return False
+
+    @Property('QVariantMap', notify=documentChanged)
+    def placementStats(self):
+        return placement.statistics(self.doc['pcb'], self.catalog)
+
+    @Property('QVariantMap', constant=True)
+    def placementColumns(self):
+        return {'all': list(placement.COLUMNS), 'required': list(placement.REQUIRED_COLUMNS)}
+
+    @Slot(str)
+    def previewFailure(self, message):
+        self._announce(message, True)
+
+    @Slot(QUrl, QImage, result=bool)
+    def savePreviewImage(self, url, image):
+        from .preview import write_image
+
+        try:
+            if not url.isLocalFile():
+                raise project.ProjectError('请选择本地 PNG 文件')
+            target = Path(url.toLocalFile()).resolve()
+            if target == self.path:
+                raise project.ProjectError('导出目标不能是工程文件本身')
+            write_image(target, image)
+            self._announce(f'已导出预览图片 {target.name}')
+            return True
+        except (OSError, project.ProjectError) as error:
+            self._announce(f'导出失败：{error}', True)
+            return False
+
+    @Slot(QUrl, 'QVariantMap', result=bool)
+    def exportPlacement(self, url, options):
+        try:
+            target = Path(url.toLocalFile()).resolve()
+            if target == self.path:
+                raise project.ProjectError('导出目标不能是工程文件本身')
+            placement.write_placement(self.doc, target, **options)
+            self._announce(f'已导出坐标文件 {target.name}')
+            return True
+        except (OSError, project.ProjectError) as error:
+            self._announce(f'导出失败：{error}', True)
+            return False
+
+    @Slot(str, QUrl, result=bool)
+    def exportProject(self, kind, url):
+        try:
+            target = Path(url.toLocalFile()).resolve()
+            if target == self.path:
+                raise project.ProjectError('导出目标不能是工程文件本身')
+            if kind in ('pdf', 'pdf-sheet'):
+                from .paper import write_schematic_pdf
+
+                write_schematic_pdf(self.doc, target, self.sheet_id if kind == 'pdf-sheet' else None)
+            else:
+                project.lookup(kind, {'gerber': write_gerber, 'bom': write_bom}, '导出格式')(self.doc, target)
+            self._announce(f'已导出 {target.name}')
+            return True
+        except (OSError, project.ProjectError) as error:
+            self._announce(f'导出失败：{error}', True)
+            return False

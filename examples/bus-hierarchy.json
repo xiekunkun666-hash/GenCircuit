@@ -1,0 +1,30 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op": "sheet.update", "id": "P1", "name": "总线与复用模块"},
+    {"op": "sheet.add", "id": "Module", "name": "信号模块"},
+    {"op": "part.add", "sheet": "Module", "symbol": "resistor", "ref": "R1", "at": [0, 0], "value": "1k", "footprint": "R_0603"},
+    {"op": "wire.add", "sheet": "Module", "points": [{"pin": ["R1", "1"]}, [-105, 0]]},
+    {"op": "wire.add", "sheet": "Module", "points": [{"pin": ["R1", "2"]}, [105, 0]]},
+    {"op": "label.add", "sheet": "Module", "name": "SENSE", "anchor": [-68, 0]},
+    {"op": "port.add", "sheet": "Module", "name": "IN", "anchor": [-105, 0], "direction": "input", "rotation": 180},
+    {"op": "port.add", "sheet": "Module", "name": "OUT", "anchor": [105, 0], "direction": "output"},
+    {"op": "block.add", "child": "Module", "at": [-90, 30]},
+    {"op": "block.add", "child": "Module", "at": [210, 30], "copy": true},
+    {"op": "bus.add", "id": "Data", "name": "D[0:1]", "points": [[-200, -120], [410, -120]]},
+    {"op": "bus.fanout", "id": "Data", "segment": 0, "at": [-120, -120], "spacing": 300},
+    {"op": "wire.add", "points": [[-110, -80], {"block": ["Block1", "Port1"]}]},
+    {"op": "wire.add", "points": [[190, -80], {"block": ["Block2", "Port1"]}]},
+    {"op": "part.add", "symbol": "testpoint", "ref": "TP1", "at": [-160, -60]},
+    {"op": "part.add", "symbol": "testpoint", "ref": "TP2", "at": [145, -60]},
+    {"op": "wire.add", "points": [{"pin": ["TP1", "1"]}, [-110, -40]]},
+    {"op": "wire.add", "points": [{"pin": ["TP2", "1"]}, [190, -40]]},
+    {"op": "pcb.sync"},
+    {"op": "pcb.place", "ref": "R1", "at": [16, 12]},
+    {"op": "pcb.place", "ref": "R2", "at": [34, 24]},
+    {"op": "pcb.place", "ref": "TP1", "at": [7, 12]},
+    {"op": "pcb.place", "ref": "TP2", "at": [25, 24]},
+    {"op": "track.add", "layer": "F.Cu", "net": "N$P1/D0", "points": [[7, 12], [15.2, 12]]},
+    {"op": "track.add", "layer": "F.Cu", "net": "N$P1/D1", "points": [[25, 24], [33.2, 24]]}
+  ]
+}

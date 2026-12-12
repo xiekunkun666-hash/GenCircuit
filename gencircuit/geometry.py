@@ -1,0 +1,74 @@
+import math
+
+
+def transform(point, origin, rotation=0):
+    point_x, point_y = point
+    if rotation == 90:
+        point_x, point_y = -point_y, point_x
+    elif rotation == 180:
+        point_x, point_y = -point_x, -point_y
+    elif rotation == 270:
+        point_x, point_y = point_y, -point_x
+    return round(origin[0] + point_x, 6), round(origin[1] + point_y, 6)
+
+
+def distance(first, second):
+    return math.hypot(first[0] - second[0], first[1] - second[1])
+
+
+def project_point(point, start, end):
+    delta_x, delta_y = end[0] - start[0], end[1] - start[1]
+    length = delta_x * delta_x + delta_y * delta_y
+    if length == 0:
+        return tuple(start)
+    fraction = ((point[0] - start[0]) * delta_x + (point[1] - start[1]) * delta_y) / length
+    fraction = min(1.0, max(0.0, fraction))
+    return start[0] + fraction * delta_x, start[1] + fraction * delta_y
+
+
+def point_segment_distance(point, start, end):
+    return distance(point, project_point(point, start, end))
+
+
+def segment_distance(start, end, other_start, other_end):
+    delta_x, delta_y = end[0] - start[0], end[1] - start[1]
+    other_x, other_y = other_end[0] - other_start[0], other_end[1] - other_start[1]
+    cross = delta_x * other_y - delta_y * other_x
+    if abs(cross) > 1e-12:
+        offset_x, offset_y = other_start[0] - start[0], other_start[1] - start[1]
+        first_pos = (offset_x * other_y - offset_y * other_x) / cross
+        second_pos = (offset_x * delta_y - offset_y * delta_x) / cross
+        if 0 <= first_pos <= 1 and 0 <= second_pos <= 1:
+            return 0.0
+    return min(
+        point_segment_distance(start, other_start, other_end), point_segment_distance(end, other_start, other_end),
+        point_segment_distance(other_start, start, end), point_segment_distance(other_end, start, end),
+    )
+
+
+def snap(point, grid):
+    return tuple(round(round(value / grid) * grid, 6) for value in point)
+
+
+class Groups:
+    def __init__(self, keys=()):
+        self.parent = {key: key for key in keys}
+        self.size = dict.fromkeys(self.parent, 1)
+
+    def root(self, key):
+        self.parent.setdefault(key, key)
+        self.size.setdefault(key, 1)
+        while self.parent[key] != key:
+            self.parent[key] = self.parent[self.parent[key]]
+            key = self.parent[key]
+        return key
+
+    def join(self, first, second):
+        first_root, second_root = self.root(first), self.root(second)
+        if first_root == second_root:
+            return False
+        if self.size[first_root] < self.size[second_root]:
+            first_root, second_root = second_root, first_root
+        self.parent[second_root] = first_root
+        self.size[first_root] += self.size[second_root]
+        return True

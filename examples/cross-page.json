@@ -1,0 +1,22 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op": "sheet.update", "id": "P1", "name": "信号输出"},
+    {"op": "sheet.add", "id": "P2", "name": "信号接收"},
+    {"op": "schematic.settings", "global_labels": false},
+    {"op": "part.add", "sheet": "P1", "symbol": "testpoint", "at": [-60, 0], "value": "TX"},
+    {"op": "wire.add", "sheet": "P1", "points": [{"pin": ["TP1", "1"]}, [-60, 50], [40, 50]]},
+    {"op": "connector.add", "sheet": "P1", "name": "SIG", "anchor": [40, 50], "direction": "output"},
+    {"op": "text.add", "sheet": "P1", "text": "信号从这里送到接收页", "at": [-60, -34], "size": 18},
+    {"op": "part.add", "sheet": "P2", "symbol": "testpoint", "at": [60, 0], "value": "RX"},
+    {"op": "wire.add", "sheet": "P2", "points": [{"pin": ["TP2", "1"]}, [60, 50], [-40, 50]]},
+    {"op": "connector.add", "sheet": "P2", "name": "SIG", "anchor": [-40, 50], "direction": "input", "rotation": 180},
+    {"op": "part.add", "sheet": "P2", "symbol": "testpoint", "at": [145, 70], "value": "NC"},
+    {"op": "noconnect.set", "sheet": "P2", "ref": "TP3", "pin": "1", "enabled": true},
+    {"op": "pcb.sync"},
+    {"op": "pcb.place", "ref": "TP1", "at": [8, 12]},
+    {"op": "pcb.place", "ref": "TP2", "at": [28, 12]},
+    {"op": "pcb.place", "ref": "TP3", "at": [28, 22]},
+    {"op": "track.add", "layer": "F.Cu", "net": "SIG", "points": [[8, 12], [28, 12]]}
+  ]
+}

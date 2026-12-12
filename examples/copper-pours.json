@@ -1,0 +1,28 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op": "part.add", "symbol": "testpoint", "ref": "TP1", "at": [-60, 0]},
+    {"op": "part.add", "symbol": "testpoint", "ref": "TP2", "at": [60, 0]},
+    {"op": "part.add", "symbol": "testpoint", "ref": "TP3", "at": [-60, 70]},
+    {"op": "part.add", "symbol": "testpoint", "ref": "TP4", "at": [60, 70]},
+    {"op": "wire.add", "points": [{"pin": ["TP1", "1"]}, {"pin": ["TP2", "1"]}]},
+    {"op": "wire.add", "points": [{"pin": ["TP3", "1"]}, {"pin": ["TP4", "1"]}]},
+    {"op": "label.add", "name": "GND", "anchor": [0, 20]},
+    {"op": "label.add", "name": "VCC", "anchor": [0, 90]},
+    {"op": "pcb.stackup", "count": 4},
+    {"op": "pcb.outline", "outline": {"type": "polygon", "points": [[0, 0], [14, 0], [14, 2], [23, 2], [23, 0], [36, 0], [36, 22], [0, 22]]}},
+    {"op": "cutout.add", "id": "CutCircle", "shape": {"type": "circle", "center": [19, 8], "radius": 1.5}},
+    {"op": "pcb.sync"},
+    {"op": "pcb.place", "ref": "TP1", "at": [6, 11]},
+    {"op": "pcb.place", "ref": "TP2", "at": [30, 11]},
+    {"op": "pcb.place", "ref": "TP3", "at": [10, 5]},
+    {"op": "pcb.place", "ref": "TP4", "at": [26, 5]},
+    {"op": "netclass.add", "id": "Supply", "name": "电源", "nets": ["VCC"], "clearance": 0.55, "track_width": 0.45, "via_diameter": 0.85, "via_drill": 0.4},
+    {"op": "via.add", "id": "GroundViaA", "net": "GND", "at": [6, 14], "span": ["F.Cu", "In1.Cu"]},
+    {"op": "via.add", "id": "GroundViaB", "net": "GND", "at": [30, 14], "span": ["F.Cu", "In1.Cu"]},
+    {"op": "keepout.add", "id": "RadioGap", "name": "顶层避空", "layers": ["F.Cu"], "shape": {"type": "rect", "bounds": [24, 15, 28, 20]}},
+    {"op": "pour.add", "id": "TopGround", "name": "顶层地", "net": "GND", "layer": "F.Cu", "shape": {"type": "rect", "bounds": [-1, -1, 37, 23]}},
+    {"op": "pour.add", "id": "TopSupply", "name": "顶层电源", "net": "VCC", "layer": "F.Cu", "connection": "thermal", "thermal_gap": 0.4, "spoke_width": 0.26, "shape": {"type": "rect", "bounds": [3, 3, 33, 7.5]}},
+    {"op": "pour.add", "id": "InnerGround", "name": "内层地", "net": "GND", "layer": "In1.Cu", "shape": {"type": "rect", "bounds": [-1, -1, 37, 23]}}
+  ]
+}

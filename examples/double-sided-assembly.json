@@ -1,0 +1,39 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op": "project.rename", "name": "双面装配检查板"},
+    {"op": "library.symbol.add", "id": "AsymmetricSymbol", "name": "双焊盘样件", "prefix": "R", "pins": [
+      {"number": "1", "at": [-40, 0]}, {"number": "2", "at": [40, 0], "rotation": 180}
+    ], "graphics": [{"type": "rect", "start": [-20, -10], "end": [20, 10]}]},
+    {"op": "library.footprint.add", "id": "AsymPad", "name": "不对称贴片封装", "pads": [
+      {"number": "1", "at": [-2, -1], "size": [2, 1], "shape": "rect"},
+      {"number": "2", "at": [3, 0.5], "size": [1, 1.5], "shape": "oval"}
+    ], "graphics": [
+      {"type": "line", "start": [-3.8, -2], "end": [-2.2, -2], "width": 0.16},
+      {"type": "circle", "center": [-3, -2.5], "radius": 0.2, "width": 0.16}
+    ]},
+    {"op": "library.device.add", "id": "AsymmetricSmd", "name": "不对称贴片样件", "symbol": "AsymmetricSymbol", "footprint": "AsymPad", "value": "ASYM-2"},
+    {"op": "part.add", "symbol": "AsymmetricSmd", "ref": "R1", "at": [0, 0]},
+    {"op": "part.add", "symbol": "AsymmetricSmd", "ref": "R2", "at": [0, 100]},
+    {"op": "part.add", "symbol": "capacitor", "ref": "C1", "at": [200, 0]},
+    {"op": "label.add", "name": "GND", "anchor": {"pin": ["R1", "1"]}},
+    {"op": "label.add", "name": "GND", "anchor": {"pin": ["R2", "1"]}},
+    {"op": "noconnect.set", "ref": "R1", "pin": "2", "enabled": true},
+    {"op": "noconnect.set", "ref": "R2", "pin": "2", "enabled": true},
+    {"op": "noconnect.set", "ref": "C1", "pin": "1", "enabled": true},
+    {"op": "noconnect.set", "ref": "C1", "pin": "2", "enabled": true},
+    {"op": "pcb.outline", "outline": [10, 20, 60, 50]},
+    {"op": "pcb.stackup", "count": 4},
+    {"op": "pcb.sync"},
+    {"op": "pcb.place", "ref": "R1", "at": [20, 33], "rotation": 90},
+    {"op": "pcb.place", "ref": "R2", "at": [42, 34], "rotation": 90, "side": "bottom"},
+    {"op": "pcb.place", "ref": "C1", "at": [53, 39], "side": "bottom"},
+    {"op": "track.add", "id": "GroundLink", "net": "GND", "layer": "F.Cu", "points": [[21, 31], [30, 31]]},
+    {"op": "via.add", "net": "GND", "at": [30, 31]},
+    {"op": "pour.add", "id": "BottomGround", "layer": "B.Cu", "net": "GND", "shape": {"type": "rect", "bounds": [26, 25, 48, 42]}},
+    {"op": "silkline.add", "id": "TopGuide", "points": [[15, 24], [28, 24], [28, 26]], "width": 0.18},
+    {"op": "silkline.add", "id": "BottomGuide", "layer": "B.SilkS", "points": [[48, 46], [41, 46], [41, 44]], "width": 0.22},
+    {"op": "silktext.add", "id": "TopLegend", "at": [17, 28], "size": 1.25, "text": "O"},
+    {"op": "silktext.add", "id": "BottomLegend", "layer": "B.SilkS", "at": [48, 43], "size": 1.25, "text": "R2 底面"}
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op": "project.rename", "name": "同轴探头焊线转接板"},
+    {"op": "library.symbol.add", "id": "PigtailSymbol", "name": "同轴焊线端", "prefix": "J",
+      "pins": [
+        {"number": "SIG", "name": "芯线", "at": [-40, -10]},
+        {"number": "GND", "name": "屏蔽", "at": [-40, 10]}
+      ],
+      "graphics": [
+        {"type": "rect", "start": [-20, -22], "end": [20, 22]},
+        {"type": "circle", "center": [10, -10], "radius": 5},
+        {"type": "line", "start": [5, 10], "end": [15, 10]}
+      ]},
+    {"op": "library.footprint.add", "id": "ProbeLands", "name": "芯线贴片焊盘与屏蔽线通孔",
+      "pads": [
+        {"number": "SIG", "at": [-2.5, 0], "size": [2.8, 1.4], "shape": "rect", "side": "F.Cu"},
+        {"number": "GND", "at": [2.5, 0.5], "size": [3.4, 2.0], "shape": "oval", "drill": 1.0}
+      ],
+      "graphics": [
+        {"type": "rect", "start": [-4.4, -1.5], "end": [4.7, 2.0], "width": 0.15},
+        {"type": "circle", "center": [-3.4, -2.3], "radius": 0.35, "width": 0.15}
+      ]},
+    {"op": "library.device.add", "id": "ProbePigtail", "name": "同轴探头焊线", "symbol": "PigtailSymbol", "footprint": "ProbeLands", "value": "COAX"},
+    {"op": "sheet.update", "id": "P1", "name": "探头焊线"},
+    {"op": "sheet.add", "id": "P2", "name": "测试点"},
+    {"op": "part.add", "sheet": "P1", "ref": "J1", "symbol": "ProbePigtail", "at": [40, 0]},
+    {"op": "wire.add", "sheet": "P1", "points": [{"pin": ["J1", "SIG"]}, [-60, -10]]},
+    {"op": "wire.add", "sheet": "P1", "points": [{"pin": ["J1", "GND"]}, [-60, 10]]},
+    {"op": "label.add", "sheet": "P1", "name": "SIG", "anchor": [-60, -10]},
+    {"op": "label.add", "sheet": "P1", "name": "GND", "anchor": [-60, 10]},
+    {"op": "part.add", "sheet": "P2", "ref": "TP1", "symbol": "testpoint", "value": "SIGNAL", "at": [-45, 0]},
+    {"op": "part.add", "sheet": "P2", "ref": "TP2", "symbol": "testpoint", "value": "GND", "at": [45, 0]},
+    {"op": "wire.add", "sheet": "P2", "points": [{"pin": ["TP1", "1"]}, [-45, 60]]},
+    {"op": "wire.add", "sheet": "P2", "points": [{"pin": ["TP2", "1"]}, [45, 60]]},
+    {"op": "label.add", "sheet": "P2", "name": "SIG", "anchor": [-45, 60]},
+    {"op": "label.add", "sheet": "P2", "name": "GND", "anchor": [45, 60]},
+    {"op": "pcb.outline", "outline": {"type": "rect", "bounds": [2, 3, 34, 21]}},
+    {"op": "pcb.sync"},
+    {"op": "pcb.place", "ref": "J1", "at": [10, 11], "rotation": 90},
+    {"op": "pcb.place", "ref": "TP1", "at": [25, 8.5]},
+    {"op": "pcb.place", "ref": "TP2", "at": [25, 14.5]},
+    {"op": "track.add", "net": "SIG", "layer": "F.Cu", "width": 0.35, "points": [[10, 8.5], [25, 8.5]]},
+    {"op": "pour.add", "id": "ProbeGround", "name": "探头地", "net": "GND", "layer": "F.Cu", "shape": {"type": "rect", "bounds": [7, 11.5, 27, 17]}}
+  ]
+}

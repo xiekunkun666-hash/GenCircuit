@@ -1,0 +1,14 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op": "part.add", "symbol": "testpoint", "ref": "TP1", "at": [0, 0]},
+    {"op": "part.add", "symbol": "testpoint", "ref": "TP2", "at": [120, 0]},
+    {"op": "wire.add", "points": [{"pin": ["TP1", "1"]}, {"pin": ["TP2", "1"]}]},
+    {"op": "label.add", "name": "SIGNAL", "anchor": [50, 20]},
+    {"op": "pcb.outline", "outline": [0, 0, 32, 22]},
+    {"op": "pcb.sync"},
+    {"op": "pcb.place", "ref": "TP1", "at": [7, 11]},
+    {"op": "pcb.place", "ref": "TP2", "at": [25, 11]},
+    {"op": "track.add", "net": "SIGNAL", "layer": "F.Cu", "width": 0.5, "points": [[7, 11], [12, 11], [16, 15], [21, 15], [25, 11]]}
+  ]
+}

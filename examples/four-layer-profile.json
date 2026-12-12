@@ -1,0 +1,23 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op": "part.add", "symbol": "testpoint", "ref": "TP1", "at": [-60, 0]},
+    {"op": "part.add", "symbol": "testpoint", "ref": "TP2", "at": [60, 0]},
+    {"op": "wire.add", "points": [{"pin": ["TP1", "1"]}, {"pin": ["TP2", "1"]}]},
+    {"op": "label.add", "name": "SIGNAL", "anchor": [0, 20]},
+    {"op": "pcb.stackup", "count": 4, "thickness": 1.6},
+    {"op": "pcb.outline", "outline": {"type": "polygon", "points": [[0, 0], [14, 0], [14, 2], [23, 2], [23, 0], [36, 0], [36, 21], [0, 21]]}},
+    {"op": "cutout.add", "id": "CutCircle", "shape": {"type": "circle", "center": [19, 7], "radius": 2}},
+    {"op": "cutout.add", "id": "CutRect", "shape": {"type": "rect", "bounds": [4, 17, 9, 19]}},
+    {"op": "pcb.sync"},
+    {"op": "pcb.place", "ref": "TP1", "at": [6, 11]},
+    {"op": "pcb.place", "ref": "TP2", "at": [30, 11]},
+    {"op": "via.add", "id": "BlindVia", "at": [10, 11], "net": "SIGNAL", "span": ["F.Cu", "In1.Cu"]},
+    {"op": "via.add", "id": "BuriedVia", "at": [16, 15], "net": "SIGNAL", "span": ["In1.Cu", "In2.Cu"]},
+    {"op": "via.add", "id": "ThroughVia", "at": [22, 15], "net": "SIGNAL"},
+    {"op": "track.add", "net": "SIGNAL", "layer": "F.Cu", "width": 0.35, "points": [[6, 11], [10, 11]]},
+    {"op": "track.add", "net": "SIGNAL", "layer": "In1.Cu", "width": 0.35, "points": [[10, 11], [12, 11], [16, 15]]},
+    {"op": "track.add", "net": "SIGNAL", "layer": "In2.Cu", "width": 0.35, "points": [[16, 15], [22, 15]]},
+    {"op": "track.add", "net": "SIGNAL", "layer": "F.Cu", "width": 0.35, "points": [[22, 15], [26, 11], [30, 11]]}
+  ]
+}

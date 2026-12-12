@@ -1,0 +1,250 @@
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+from . import __version__, board, fragments, library, measurement, placement, pours, profile, project, schematic, schematic_graphics, storage
+from .demo import led_demo
+from .export import write_bom, write_gerber
+
+
+def parser():
+    root = argparse.ArgumentParser(prog='gencircuit', description='Editor and JSON interface for GenCircuit projects.')
+    root.add_argument('--version', action='version', version=__version__)
+    commands = root.add_subparsers(dest='command')
+    gui = commands.add_parser('gui', help='Open the desktop editor')
+    gui.add_argument('project', nargs='?', type=Path)
+    gui.add_argument('--demo', action='store_true', help='Open the LED example instead of the start page')
+    create = commands.add_parser('new', help='Create a project file without overwriting')
+    create.add_argument('project', type=Path)
+    create.add_argument('--name')
+    create.add_argument('--demo', action='store_true')
+    for command, help_text in [('inspect', 'Read the project and its revision'), ('netlist', 'Derive connectivity across schematic sheets'),
+                               ('sheets', 'List schematic sheet IDs and object counts'),
+                               ('stackup', 'Read copper layer IDs and physical thicknesses')]:
+        read = commands.add_parser(command, help=help_text)
+        read.add_argument('project', type=Path)
+        if command == 'netlist':
+            read.add_argument('--objects', action='store_true', help='Include network names for schematic objects and block pins')
+    zones = commands.add_parser('pours', help='Report rebuilt copper areas and electrical contacts')
+    zones.add_argument('project', type=Path)
+    zones.add_argument('--geometry', action='store_true', help='Include filled polygons and their holes in board coordinates')
+    measure = commands.add_parser('measure', help='Measure two PCB coordinates without editing the project')
+    measure.add_argument('project', type=Path)
+    measure.add_argument('--from', dest='start', nargs=2, type=float, metavar=('X', 'Y'), required=True, help='Start in project millimeters')
+    measure.add_argument('--to', dest='end', nargs=2, type=float, metavar=('X', 'Y'), required=True, help='End in project millimeters')
+    measure.add_argument('--unit', choices=placement.UNITS, default='mm', help='Output unit for distances')
+    parts = commands.add_parser('library', help='List built-in and optionally project library entries')
+    parts.add_argument('project', nargs='?', type=Path)
+    commands.add_parser('schema', help='List supported batch operations and their fields')
+    edit = commands.add_parser('apply', help='Apply an atomic JSON batch with revision checking')
+    edit.add_argument('project', type=Path)
+    edit.add_argument('--ops', required=True, help='UTF-8 JSON batch file, or - for stdin')
+    copy = commands.add_parser('copy', help='Read selected objects as a self-contained JSON fragment')
+    copy.add_argument('project', type=Path)
+    copy.add_argument('--view', choices=fragments.VIEWS, default='schematic')
+    copy.add_argument('--sheet', help='Schematic source sheet ID')
+    copy.add_argument('--object', dest='objects', metavar='KIND:ID', action='append', required=True, help='Repeat for each object')
+    check = commands.add_parser('check', help='Run ERC and/or PCB DRC')
+    check.add_argument('project', type=Path)
+    check.add_argument('--view', choices=('all', 'schematic', 'pcb'), default='all')
+    check.add_argument('--strict', action='store_true', help='Exit with status 1 if there are design errors')
+    preview = commands.add_parser('preview', help='Render a top or bottom PCB preview to PNG')
+    preview.add_argument('project', type=Path)
+    preview.add_argument('--out', type=Path, required=True)
+    preview.add_argument('--side', choices=('top', 'bottom'), default='top')
+    preview.add_argument('--width', type=int, default=2160)
+    preview.add_argument('--height', type=int)
+    preview.add_argument('--board-color', default='#16579d')
+    preview.add_argument('--background', help='Background color; default is transparent')
+    preview.add_argument('--finish', choices=('gold', 'silver'), default='gold')
+    preview.add_argument('--hide-silk', action='store_true')
+    export = commands.add_parser('export', help='Export a Gerber ZIP, BOM, schematic PDF or component coordinates')
+    export.add_argument('project', type=Path)
+    export.add_argument('--format', choices=('gerber', 'bom', 'pdf', 'cpl'), required=True)
+    export.add_argument('--out', type=Path, required=True)
+    export.add_argument('--sheet', help='Export only this schematic sheet ID (PDF only)')
+    export.add_argument('--force', action='store_true', help='Export Gerber even when there are design errors')
+    cpl = export.add_argument_group('Component coordinates (--format cpl)')
+    cpl.add_argument('--file-type', choices=placement.FILE_TYPES, help='Default: inferred from the output extension')
+    cpl.add_argument('--unit', choices=placement.UNITS, help='Default: mm')
+    cpl.add_argument('--delimiter', choices=placement.DELIMITERS, help='Default: comma for CSV, tab for TXT')
+    cpl.add_argument('--suffix-unit', action='store_true', help='Append mm or mil to coordinate cells')
+    cpl.add_argument('--mirror-bottom-x', action='store_true', help='Reflect bottom placements across the board centerline')
+    cpl.add_argument('--mirror-bottom-rotation', action='store_true', help='Reverse the angle sign for bottom placements')
+    cpl.add_argument('--smd-only', action='store_true', help='Exclude footprints with drilled pads')
+    cpl.add_argument('--column', action='append', choices=placement.COLUMNS, help='Select and order columns; repeat for each column')
+    return root
+
+
+def library_report(document=None):
+    index = library.Catalog(document['library']) if document is not None else library.BUILTIN
+    return {'symbols': library.catalog(index), 'templates': [
+        {'id': key, 'name': template.name, 'prefix': template.prefix, 'pins': [library.pin_record(pin) for pin in template.pins],
+         'graphics': list(template.graphics), 'project': key not in library.SYMBOLS}
+        for key, template in index.templates.items()
+    ], 'footprints': [
+        {'id': key, 'name': footprint.name, 'graphics': list(footprint.graphics), 'project': key not in library.FOOTPRINTS,
+         'pads': [{'number': pad.number, 'at': list(pad.at), 'diameter': pad.diameter, 'size': list(pad.size), 'shape': pad.shape,
+                   'drill': pad.drill, 'layers': list(pad.layers), 'all_copper': bool(pad.drill)} for pad in footprint.pads]}
+        for key, footprint in index.footprints.items()
+    ], **({'revision': document['revision'], 'project_library': document['library']} if document is not None else {})}
+
+
+def execute(args):
+    match args.command:
+        case 'library':
+            return library_report(storage.load(args.project)[0] if args.project is not None else None), 0
+        case 'schema':
+            return {'format': project.FORMAT, 'readable_project_formats': list(project.READABLE_FORMATS), 'units': {'schematic': 'drawing unit', 'pcb': 'mm'},
+                    'schematic': {'default_sheet': schematic.DEFAULT_SHEET, 'implicit_sheet': 'first sheet in document order',
+                                  'connector_directions': list(schematic.CONNECTOR_DIRECTIONS), 'global_labels_default': True,
+                                  'bus_name_example': 'P0.[0:7]', 'port_scope': 'sheet',
+                                  'graphics': {'types': list(schematic_graphics.TYPES), 'styles': list(schematic_graphics.STYLES),
+                                               'arc_points': ['start', 'end', 'through'],
+                                               'bezier_points': ['start', 'control1', 'control2', 'end', '...'],
+                                               'circle_points': ['center', 'rim'], 'image_data': 'base64 PNG'},
+                                  'anchors': {'coordinate': ['x', 'y'], 'pin': {'pin': ['reference', 'number']},
+                                              'block': {'block': ['block_id', 'child_port_id']}}},
+                    'selection': {'fragment_format': fragments.FORMAT, 'object': ['kind', 'id'],
+                                  'schematic_kinds': list(fragments.SHEET_OBJECTS), 'pcb_kinds': list(fragments.BOARD_OBJECTS),
+                                  'pcb_copy_kinds': list(fragments.BOARD_RECORDS)},
+                    'library': {'pin_types': list(library.PIN_TYPES), 'pad_shapes': list(library.PAD_SHAPES),
+                                'pad_sides': list(library.PAD_SIDES), 'graphics': list(library.GRAPHICS),
+                                'pin': {'required': ['number', 'at'], 'optional': ['name', 'rotation', 'length', 'electrical']},
+                                'pad': {'required': ['number', 'at', 'size'], 'optional': ['shape', 'drill', 'side']},
+                                'graphic': {'line/rect': ['type', 'start', 'end'], 'circle': ['type', 'center', 'radius'],
+                                            'optional': ['id', 'width']}},
+                    'layers': list(board.OUTER_LAYERS), 'copper_layer_counts': list(board.LAYER_COUNTS),
+                    'placement_sides': list(board.PLACEMENT_SIDES), 'silk_layers': list(board.SILK_LAYERS),
+                    'flip_kinds': ['placement', *project.SILK_FIELDS],
+                    'cpl': {'types': list(placement.FILE_TYPES), 'columns': list(placement.COLUMNS),
+                            'required_columns': list(placement.REQUIRED_COLUMNS), 'origin': 'outline lower left'},
+                    'internal_layer_id': 'In{n}.Cu', 'default_via_span': list(board.OUTER_LAYERS),
+                    'profile_types': list(profile.KINDS), 'keepout_blocks': list(board.KEEPOUT_BLOCKS),
+                    'keepout_layers': 'all or an array of copper layer IDs', 'pour_connections': list(project.POUR_CONNECTIONS),
+                    'pour_fill_styles': list(pours.FILL_STYLES), 'pour_defaults': project.POUR_DEFAULTS,
+                    'default_pcb_rules': board.DEFAULT_RULES, 'operations': {
+                        op: {'required': list(required), 'optional': list(optional)}
+                        for op, (required, optional) in project.OPERATIONS.items()
+                    }}, 0
+        case 'new':
+            document = led_demo() if args.demo else project.blank(args.name or args.project.stem)
+            if args.name:
+                document = project.apply(document, [{'op': 'project.rename', 'name': args.name}])
+            saved, _ = storage.save(args.project, document)
+            return {'path': str(args.project.resolve()), 'revision': saved['revision']}, 0
+
+    document, stamp = storage.load(args.project)
+    match args.command:
+        case 'inspect':
+            return document, 0
+        case 'measure':
+            start, end = project.point(args.start, '测量起点'), project.point(args.end, '测量终点')
+            return {'revision': document['revision'], **measurement.report(start, end, args.unit)}, 0
+        case 'copy':
+            objects = [value.split(':', 1) for value in args.objects]
+            return fragments.capture(document, args.view, objects, args.sheet), 0
+        case 'sheets':
+            diagram = document['schematic']
+            return {'revision': document['revision'], 'global_labels': diagram['global_labels'], 'sheets': schematic.sheet_index(diagram)}, 0
+        case 'netlist':
+            diagram = document['schematic']
+            membership = {} if args.objects else None
+            nets, issues, _ = schematic.analyze(diagram, membership, library.Catalog(document['library']))
+            return {'revision': document['revision'], 'nets': nets, 'issues': issues,
+                    'part_sheets': {part['ref']: sheet['id'] for sheet in diagram['sheets'] for part in sheet['parts']},
+                    **({'objects': membership} if membership is not None else {})}, 0
+        case 'stackup':
+            layout = document['pcb']
+            stack = layout['stackup']
+            return {'revision': document['revision'], 'layers': list(board.copper_layers(layout)),
+                    'thickness': board.total_thickness(stack), **stack}, 0
+        case 'pours':
+            layout = document['pcb']
+            fills = board.fill_pours(layout, catalog=library.Catalog(document['library']))
+            regions = []
+            for zone in sorted(layout['pours'], key=lambda item: -item['priority']):
+                islands = fills[zone['id']]
+                entry = {key: zone[key] for key in ('id', 'name', 'net', 'layer', 'priority')}
+                entry.update({key: zone.get(key, value) for key, value in pours.FILL_DEFAULTS.items()})
+                entry.update(area_mm2=round(sum(island.polygon.area for island in islands), 6), islands=len(islands),
+                             contacts=sorted({contact for island in islands for contact in island.contacts}))
+                if args.geometry:
+                    entry['polygons'] = [{'outer': list(island.polygon.exterior.coords),
+                                         'holes': [list(ring.coords) for ring in island.polygon.interiors]}
+                                         for island in islands]
+                regions.append(entry)
+            return {'revision': document['revision'], 'pours': regions}, 0
+        case 'apply':
+            content = sys.stdin.buffer.read() if args.ops == '-' else Path(args.ops).read_bytes()
+            batch = project.mapping(json.loads(content.decode('utf-8-sig')), '批次', ('base_revision', 'ops'))
+            base_revision = batch['base_revision']
+            if type(base_revision) is not int or base_revision != document['revision']:
+                raise storage.RevisionConflict(f'当前 revision 是 {document["revision"]}，请重新读取工程')
+            updated = project.apply(document, batch['ops'])
+            if updated != document:
+                updated, _ = storage.save(args.project, updated, stamp)
+            return {'revision': updated['revision'], 'operations': len(batch['ops']), 'changed': updated != document}, 0
+        case 'check':
+            findings = project.check(document, args.view)
+            errors = sum(issue['severity'] == 'error' for issues in findings.values() for issue in issues)
+            warnings = sum(issue['severity'] == 'warning' for issues in findings.values() for issue in issues)
+            return {'revision': document['revision'], 'errors': errors, 'warnings': warnings, 'issues': findings}, int(args.strict and errors > 0)
+        case 'preview':
+            if args.out.resolve() == args.project.resolve():
+                raise project.ProjectError('导出目标不能是工程文件本身')
+            from .preview import write_preview
+
+            result = write_preview(document, args.out, side=args.side, width=args.width, height=args.height,
+                                   background=args.background, board_color=args.board_color, finish=args.finish,
+                                   show_silk=not args.hide_silk)
+            return {'path': str(args.out.resolve()), 'format': 'png', 'revision': document['revision'], **result}, 0
+        case 'export':
+            if args.out.resolve() == args.project.resolve():
+                raise project.ProjectError('导出目标不能是工程文件本身')
+            if args.sheet is not None and args.format != 'pdf':
+                raise project.ProjectError('--sheet 仅用于原理图 PDF')
+            if args.format != 'cpl' and any((args.file_type, args.unit, args.delimiter, args.suffix_unit, args.mirror_bottom_x,
+                                            args.mirror_bottom_rotation, args.smd_only, args.column)):
+                raise project.ProjectError('坐标导出选项只能用于 --format cpl')
+            if args.format == 'gerber':
+                write_gerber(document, args.out, args.force)
+            elif args.format == 'bom':
+                write_bom(document, args.out)
+            elif args.format == 'cpl':
+                placement.write_placement(document, args.out, file_type=args.file_type, unit=args.unit or 'mm', delimiter=args.delimiter,
+                                          suffix_unit=args.suffix_unit, mirror_bottom_x=args.mirror_bottom_x,
+                                          mirror_bottom_rotation=args.mirror_bottom_rotation, smd_only=args.smd_only, columns=args.column)
+            else:
+                from PySide6.QtGui import QGuiApplication
+
+                from .paper import write_schematic_pdf
+
+                if sys.platform.startswith('linux') and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+                    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+                app = QGuiApplication.instance() or QGuiApplication([sys.argv[0]])
+                write_schematic_pdf(document, args.out, args.sheet)
+            return {'path': str(args.out.resolve()), 'format': args.format, 'revision': document['revision']}, 0
+    raise project.ProjectError(f'未知命令 {args.command}')
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    if args.command in (None, 'gui'):
+        from .app import run
+        if getattr(args, 'demo', False) and args.project is not None:
+            raise SystemExit('gui: 请在项目路径和 --demo 中选一个')
+        return run(getattr(args, 'project', None), demo=getattr(args, 'demo', False))
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
+    try:
+        response, status = execute(args)
+    except (OSError, ValueError, RecursionError) as error:
+        kind = 'revision_conflict' if isinstance(error, storage.RevisionConflict) else 'invalid_request'
+        print(json.dumps({'error': kind, 'message': str(error)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+    print(json.dumps(response, ensure_ascii=False, indent=2))
+    return status

@@ -1,0 +1,7 @@
+{
+  "base_revision": 2,
+  "ops": [
+    {"op": "pour.update", "id": "TopGround", "fill_style": "grid45", "grid_pitch": 2, "grid_width": 0.28},
+    {"op": "pour.update", "id": "InnerGround", "fill_style": "grid90", "grid_pitch": 2, "grid_width": 0.28, "locked": true}
+  ]
+}

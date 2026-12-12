@@ -1,0 +1,361 @@
+from dataclasses import dataclass, replace
+import re
+
+from .geometry import transform
+from .validation import ProjectError, angle, array, identifier, lookup, mapping, number, point, title, unique
+
+KINDS = {'symbol': '符号', 'footprint': '封装', 'device': '器件'}
+GRAPHICS = {'line': '直线', 'rect': '矩形', 'circle': '圆形'}
+PAD_SHAPES = {'circle': '圆形', 'rect': '矩形', 'oval': '椭圆形'}
+PAD_SIDES = {'F.Cu': '顶层', 'B.Cu': '底层'}
+PIN_TYPES = {'passive': '无源', 'input': '输入', 'output': '输出', 'bidirectional': '双向',
+             'power_in': '电源输入', 'power_out': '电源输出', 'open_drain': '开漏', 'no_connect': '不可连接'}
+TERMINAL_ID = re.compile(r'[A-Za-z0-9_-]{1,24}\Z')
+FIELDS = {'symbol': (('name',), ('prefix', 'pins', 'graphics')),
+          'footprint': (('name',), ('pads', 'graphics')),
+          'device': (('name', 'symbol', 'footprint'), ('category', 'value', 'alternates'))}
+OPERATIONS = {
+    f'library.{kind}.{action}': (required, optional)
+    for kind, (fields, defaults) in FIELDS.items()
+    for action, required, optional in (('add', ('id', *fields), defaults), ('update', ('id',), (*fields, *defaults)), ('remove', ('id',), ()))
+}
+
+
+@dataclass(frozen=True)
+class Pin:
+    number: str
+    name: str
+    at: tuple[float, float]
+    rotation: int = 0
+    length: float = 20
+    electrical: str = 'passive'
+
+    @property
+    def end(self):
+        return transform((self.length, 0), self.at, self.rotation)
+
+
+@dataclass(frozen=True)
+class Symbol:
+    name: str
+    category: str
+    prefix: str
+    value: str
+    footprint: str
+    pins: tuple[Pin, ...]
+    body: tuple[float, float, float, float]
+    graphics: tuple = ()
+    custom: bool = False
+    drawing: str = ''
+
+
+@dataclass(frozen=True)
+class Pad:
+    number: str
+    at: tuple[float, float]
+    diameter: float
+    drill: float = 0.0
+    shape: str = 'circle'
+    height: float | None = None
+    side: str = 'F.Cu'
+
+    @property
+    def size(self):
+        return self.diameter, self.diameter if self.height is None else self.height
+
+    @property
+    def layers(self):
+        return tuple(PAD_SIDES) if self.drill else (self.side,)
+
+    def oriented(self, rotation):
+        return replace(self, diameter=self.height, height=self.diameter) if rotation % 180 and self.height is not None else self
+
+    def bounds(self, at):
+        half_width, half_height = (span / 2 for span in self.size)
+        return at[0] - half_width, at[1] - half_height, at[0] + half_width, at[1] + half_height
+
+
+@dataclass(frozen=True)
+class Footprint:
+    name: str
+    pads: tuple[Pad, ...]
+    body: tuple[float, float, float, float]
+    graphics: tuple = ()
+
+
+def pair(pitch, diameter, drill=0.0):
+    return (Pad('1', (-pitch / 2, 0), diameter, drill), Pad('2', (pitch / 2, 0), diameter, drill))
+
+
+def header(count):
+    half = (count - 1) * 1.27
+    return Footprint(
+        f'排针 1×{count} / 2.54 mm',
+        tuple(Pad(str(index + 1), (0, index * 2.54 - half), 1.8, 1.0) for index in range(count)),
+        (-1.6, -half - 1.55, 1.6, half + 1.55),
+    )
+
+
+FOOTPRINTS = {
+    'R_AXIAL_7.62': Footprint('轴向电阻 / 7.62 mm', pair(7.62, 1.8, 0.8), (-2.5, -1.1, 2.5, 1.1)),
+    'R_0603': Footprint('电阻 / 0603', pair(1.6, 0.95), (-1.38, -0.66, 1.38, 0.66)),
+    'C_RADIAL_2.50': Footprint('径向电容 / 2.50 mm', pair(2.5, 1.6, 0.8), (-2.5, -2.5, 2.5, 2.5)),
+    'C_0603': Footprint('电容 / 0603', pair(1.6, 0.95), (-1.38, -0.66, 1.38, 0.66)),
+    'LED_D3.0': Footprint('圆头 LED / Ø3 mm', pair(2.54, 1.8, 0.8), (-1.9, -1.9, 1.9, 1.9)),
+    'D_DO35_7.62': Footprint('二极管 DO-35 / 7.62 mm', pair(7.62, 1.8, 0.8), (-2.15, -0.95, 2.15, 0.95)),
+    'HDR_1x02': header(2),
+    'HDR_1x03': header(3),
+    'DIP_8_W7.62': Footprint(
+        'DIP-8 / 7.62 mm',
+        tuple(Pad(str(index + 1), (-3.81, (index - 1.5) * 2.54), 1.8, 0.8) for index in range(4))
+        + tuple(Pad(str(index + 5), (3.81, (1.5 - index) * 2.54), 1.8, 0.8) for index in range(4)),
+        (-2.8, -5.1, 2.8, 5.1),
+    ),
+    'TP_1.8': Footprint('测试点 / Ø1.8 mm', (Pad('1', (0, 0), 1.8),), (-1.2, -1.2, 1.2, 1.2)),
+}
+
+
+def two_pin(left='1', right='2', left_name='1', right_name='2'):
+    return (Pin(left, left_name, (-40, 0)), Pin(right, right_name, (40, 0)))
+
+
+SYMBOLS = {
+    'resistor': Symbol('电阻', '无源器件', 'R', '1k', 'R_AXIAL_7.62', two_pin(), (-20, -9, 20, 9)),
+    'capacitor': Symbol('电容', '无源器件', 'C', '100n', 'C_RADIAL_2.50', two_pin(), (-6, -14, 6, 14)),
+    'led': Symbol('发光二极管', '二极管', 'D', 'LED', 'LED_D3.0', two_pin('2', '1', 'A', 'K'), (-13, -12, 13, 12)),
+    'diode': Symbol('二极管', '二极管', 'D', '1N4148', 'D_DO35_7.62', two_pin('2', '1', 'A', 'K'), (-13, -12, 13, 12)),
+    'header2': Symbol('双针排针', '连接器', 'J', '1×2', 'HDR_1x02', (Pin('1', '1', (40, -10)), Pin('2', '2', (40, 10))), (-14, -22, 20, 22)),
+    'header3': Symbol('三针排针', '连接器', 'J', '1×3', 'HDR_1x03', tuple(Pin(str(index + 2), str(index + 2), (40, index * 20)) for index in (-1, 0, 1)), (-14, -32, 20, 32)),
+    'ne555': Symbol('NE555 定时器', '集成电路', 'U', 'NE555', 'DIP_8_W7.62', (
+        Pin('1', 'GND', (-80, 30)), Pin('2', 'TRIG', (-80, -30)), Pin('3', 'OUT', (80, -10)), Pin('4', 'RST', (-80, -10)),
+        Pin('5', 'CTRL', (-80, 10)), Pin('6', 'THR', (80, 10)), Pin('7', 'DIS', (80, 30)), Pin('8', 'VCC', (80, -30)),
+    ), (-60, -46, 60, 46)),
+    'testpoint': Symbol('测试点', '其他', 'TP', 'TP', 'TP_1.8', (Pin('1', '1', (0, 20)),), (-6, -6, 6, 6)),
+}
+
+FOOTPRINT_CHOICES = {
+    key: (symbol.footprint,) + {'resistor': ('R_0603',), 'capacitor': ('C_0603',)}.get(key, ())
+    for key, symbol in SYMBOLS.items()
+}
+
+
+def empty():
+    return {kind: [] for kind in KINDS}
+
+
+def extent(bounds, fallback):
+    if not bounds:
+        return fallback
+    left = min(limits[0] for limits in bounds)
+    top = min(limits[1] for limits in bounds)
+    right = max(limits[2] for limits in bounds)
+    bottom = max(limits[3] for limits in bounds)
+    return left, top, right, bottom
+
+
+def graphic_bounds(graphic):
+    half = graphic['width'] / 2
+    if graphic['type'] == 'circle':
+        center_x, center_y = graphic['center']
+        radius = graphic['radius'] + half
+        return center_x - radius, center_y - radius, center_x + radius, center_y + radius
+    start, end = graphic['start'], graphic['end']
+    return min(start[0], end[0]) - half, min(start[1], end[1]) - half, max(start[0], end[0]) + half, max(start[1], end[1]) + half
+
+
+def make_symbol(item):
+    pins = tuple(Pin(**{**pin, 'at': tuple(pin['at'])}) for pin in item['pins'])
+    graphics = tuple(item['graphics'])
+    fallback = extent([(pin.end[0] - 4, pin.end[1] - 4, pin.end[0] + 4, pin.end[1] + 4) for pin in pins], (-10, -10, 10, 10))
+    body = extent([graphic_bounds(graphic) for graphic in graphics], fallback)
+    return Symbol(item['name'], '', item['prefix'], '', '', pins, body, graphics, True)
+
+
+def make_pad(item):
+    return Pad(item['number'], tuple(item['at']), item['size'][0], item['drill'], item['shape'], item['size'][1], item['side'])
+
+
+def make_footprint(item):
+    pads = tuple(make_pad(pad) for pad in item['pads'])
+    graphics = tuple(item['graphics'])
+    body = extent([graphic_bounds(graphic) for graphic in graphics], extent([pad.bounds(pad.at) for pad in pads], (-1, -1, 1, 1)))
+    return Footprint(item['name'], pads, body, graphics)
+
+
+def builtin_symbol(key, symbol):
+    left, top, right, bottom = symbol.body
+    pins = []
+    for pin in symbol.pins:
+        at_x, at_y = pin.at
+        delta_x = min(max(at_x, left), right) - at_x
+        delta_y = min(max(at_y, top), bottom) - at_y
+        rotation = 0 if delta_x > 0 else 180 if delta_x < 0 else 90 if delta_y > 0 else 270
+        pins.append(replace(pin, length=abs(delta_x) + abs(delta_y), rotation=rotation))
+    return replace(symbol, drawing=key, pins=tuple(pins))
+
+
+BUILTIN_TEMPLATES = {key: builtin_symbol(key, symbol) for key, symbol in SYMBOLS.items()}
+
+
+class Catalog:
+    def __init__(self, data=None):
+        data = empty() if data is None else data
+        self.templates = {**BUILTIN_TEMPLATES,
+                          **{item['id']: make_symbol(item) for item in data['symbol']}}
+        self.footprints = {**FOOTPRINTS, **{item['id']: make_footprint(item) for item in data['footprint']}}
+        self.symbols = {key: self.templates[key] for key in SYMBOLS}
+        self.choices = dict(FOOTPRINT_CHOICES)
+        for item in data['device']:
+            identity = item['id']
+            template = self.templates[item['symbol']]
+            self.symbols[identity] = replace(template, name=item['name'], category=item['category'],
+                                             value=item['value'], footprint=item['footprint'])
+            self.choices[identity] = (item['footprint'], *item['alternates'])
+
+
+BUILTIN = Catalog()
+
+
+def validate_terminal_id(value):
+    if not isinstance(value, str) or not TERMINAL_ID.fullmatch(value):
+        raise ProjectError('引脚或焊盘编号只能含字母、数字、横线或下划线（最长 24 位）')
+    return value
+
+
+def validate_pin(item):
+    mapping(item, '库引脚', ('number', 'at'), ('name', 'rotation', 'length', 'electrical'))
+    identity = validate_terminal_id(item['number'])
+    electrical = item.get('electrical', 'passive')
+    lookup(electrical, PIN_TYPES, '引脚电气类型')
+    return {'number': identity, 'name': title(item.get('name', identity), '引脚名称', 48), 'at': point(item['at'], '引脚坐标'),
+            'rotation': angle(item.get('rotation', 0)), 'length': round(number(item.get('length', 20), '引脚长度', 1, 1000), 6),
+            'electrical': electrical}
+
+
+def validate_pad(item):
+    mapping(item, '库焊盘', ('number', 'at', 'size'), ('shape', 'drill', 'side'))
+    size = [round(number(span, '焊盘尺寸', 0.1, 60), 6) for span in array(item['size'], '焊盘尺寸', 2)]
+    shape, side = item.get('shape', 'circle'), item.get('side', 'F.Cu')
+    lookup(shape, PAD_SHAPES, '焊盘形状')
+    lookup(side, PAD_SIDES, '贴片焊盘铜层')
+    if shape == 'circle' and size[0] != size[1]:
+        raise ProjectError('圆形焊盘的宽和高必须相同')
+    drill = round(number(item.get('drill', 0), '焊盘孔径', 0, 30), 6)
+    if drill and (drill < 0.05 or min(size) - drill < 0.02 - 1e-8):
+        raise ProjectError('焊盘孔径至少 0.05 mm，且须比焊盘的较短边小至少 0.02 mm')
+    return {'number': validate_terminal_id(item['number']), 'at': point(item['at'], '焊盘坐标'), 'size': size,
+            'shape': shape, 'drill': drill, 'side': 'F.Cu' if drill else side}
+
+
+def validate_graphic(item, index, kind):
+    if not isinstance(item, dict):
+        raise ProjectError('库图形必须是对象')
+    shape = item.get('type')
+    lookup(shape, GRAPHICS, '库图形类型')
+    coordinates = ('center', 'radius') if shape == 'circle' else ('start', 'end')
+    mapping(item, '库图形', ('type', *coordinates), ('id', 'width'))
+    pcb = kind == 'footprint'
+    width = number(item.get('width', 0.15 if pcb else 1.25), '图形线宽', 0.01 if pcb else 0.05, 20)
+    result = {'id': identifier(item.get('id', f'G{index}'), '图形 ID'), 'type': shape, 'width': round(width, 6)}
+    if shape == 'circle':
+        result.update(center=point(item['center'], '圆心'), radius=round(number(item['radius'], '半径', 0.05, 10000), 6))
+    else:
+        start, end = (point(item[key], '图形坐标') for key in coordinates)
+        if start == end or (shape == 'rect' and (start[0] == end[0] or start[1] == end[1])):
+            raise ProjectError('图形需要两个不同的点，矩形宽和高都不能为零')
+        result.update(start=start, end=end)
+    return result
+
+
+def bounded_items(items, field, maximum=512):
+    result = array(items, field)
+    if len(result) > maximum:
+        raise ProjectError(f'{field}最多 {maximum} 项')
+    return result
+
+
+def normalized(kind, item):
+    required, optional = FIELDS[kind]
+    mapping(item, KINDS[kind], ('id', *required), optional)
+    result = {'id': identifier(item['id'], f'{KINDS[kind]} ID'), 'name': title(item['name'], f'{KINDS[kind]}名称')}
+    if kind == 'device':
+        def footprint_key(value):
+            return value if isinstance(value, str) and value in FOOTPRINTS else identifier(value, '封装 ID')
+
+        references = {'symbol': identifier(item['symbol'], '符号 ID'), 'footprint': footprint_key(item['footprint'])}
+        alternates = [footprint_key(value) for value in bounded_items(item.get('alternates', []), '兼容封装', 30)]
+        unique([references['footprint'], *alternates], '器件封装')
+        return {**result, **references, 'alternates': alternates,
+                'category': title(item.get('category', '工程器件'), '器件分类', 48),
+                'value': title(item.get('value', result['name']), '默认元件值')}
+    terminal, label, normalize = ('pins', '引脚', validate_pin) if kind == 'symbol' else ('pads', '焊盘', validate_pad)
+    result[terminal] = [normalize(entry) for entry in bounded_items(item.get(terminal, []), label)]
+    unique([entry['number'] for entry in result[terminal]], f'{label}编号')
+    result['graphics'] = [validate_graphic(entry, index, kind) for index, entry in enumerate(bounded_items(item.get('graphics', []), '库图形'), 1)]
+    unique([entry['id'] for entry in result['graphics']], '库图形 ID')
+    if kind == 'symbol':
+        result['prefix'] = identifier(item.get('prefix', 'U'), '位号前缀')
+        if len(result['prefix']) > 16:
+            raise ProjectError('位号前缀最长 16 位')
+        unique([tuple(pin['at']) for pin in result['pins']], '引脚电气端坐标')
+    return result
+
+
+def validate(data):
+    mapping(data, '工程库', KINDS)
+    reserved = {'symbol': SYMBOLS, 'footprint': FOOTPRINTS, 'device': SYMBOLS}
+    for kind, label in KINDS.items():
+        identities = {key.casefold() for key in reserved[kind]}
+        for item in bounded_items(data[kind], f'工程{label}', 2000):
+            canonical = normalized(kind, item)
+            identity = canonical['id'].casefold()
+            if identity in identities:
+                raise ProjectError(f'{label} ID {canonical["id"]} 已存在或与内置库冲突')
+            if canonical != item:
+                raise ProjectError(f'{label} {canonical["id"]} 的工程库数据未规范化，请通过库编辑器或 library 操作保存')
+            identities.add(identity)
+    templates = {**{key: {pin.number for pin in symbol.pins} for key, symbol in SYMBOLS.items()},
+                 **{item['id']: {pin['number'] for pin in item['pins']} for item in data['symbol']}}
+    footprints = {**{key: {pad.number for pad in footprint.pads} for key, footprint in FOOTPRINTS.items()},
+                  **{item['id']: {pad['number'] for pad in item['pads']} for item in data['footprint']}}
+    for device in data['device']:
+        pins = lookup(device['symbol'], templates, '器件符号')
+        if not pins:
+            raise ProjectError(f'{device["name"]} 的符号至少需要一个引脚')
+        for key in (device['footprint'], *device['alternates']):
+            missing = pins - lookup(key, footprints, '器件封装')
+            if missing:
+                raise ProjectError(f'{device["name"]} 的封装 {key} 缺少焊盘：{"、".join(sorted(missing))}')
+    return Catalog(data) if any(data.values()) else BUILTIN
+
+
+def change(data, operation, fields):
+    _, kind, action = operation.split('.')
+    identity = identifier(fields['id'], '库对象 ID')
+    entries = data[kind]
+    existing = next((item for item in entries if item['id'] == identity), None)
+    if action == 'add':
+        entries.append(normalized(kind, fields))
+    elif existing is None:
+        raise ProjectError(f'找不到可编辑的{KINDS[kind]} {identity}')
+    elif action == 'remove':
+        entries.remove(existing)
+    else:
+        entries[entries.index(existing)] = normalized(kind, {**existing, **fields})
+
+
+def pin_record(pin):
+    return {'number': pin.number, 'name': pin.name, 'at': list(pin.at), 'rotation': pin.rotation,
+            'length': pin.length, 'electrical': pin.electrical}
+
+
+def catalog(index=BUILTIN):
+    return [
+        {
+            'id': key, 'name': symbol.name, 'category': symbol.category, 'prefix': symbol.prefix,
+            'value': symbol.value, 'footprint': symbol.footprint,
+            'footprints': list(index.choices[key]), 'project': key not in SYMBOLS,
+            'pins': [pin_record(pin) for pin in symbol.pins],
+        }
+        for key, symbol in index.symbols.items()
+    ]
