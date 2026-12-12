@@ -11,7 +11,7 @@ from gencircuit.validation import ProjectError
 
 class ToolbarConfigTests(unittest.TestCase):
     def test_portable_config_round_trip_and_validation(self):
-        orders = {'schematic': ['arrayButton', 'fileOpen', 'divider', 'editCopy'],
+        orders = {'schematic': ['arrayButton', 'similarButton', 'fileOpen', 'divider', 'editCopy'],
                   'pcb': ['pcbPreviewButton', 'divider', 'tool-measure', 'unitChoice', 'gerberButton']}
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'toolbar.json'
@@ -30,13 +30,16 @@ class ToolbarConfigTests(unittest.TestCase):
 
     def test_legacy_default_upgrades_and_custom_order_is_retained(self):
         with tempfile.TemporaryDirectory() as folder:
-            settings = QSettings(str(Path(folder) / 'toolbar.ini'), QSettings.Format.IniFormat)
-            legacy_default = [key for key in toolbar.DEFAULTS['schematic'] if key != 'arrayButton']
             custom_board = ['fileOpen', 'tool-route', 'pcbPreviewButton', 'tool-measure']
-            settings.setValue(toolbar.LEGACY_KEY, json.dumps({'schematic': legacy_default, 'pcb': custom_board}))
-            migrated = toolbar.ToolbarSettings(settings)
-            self.assertEqual(migrated.orders['schematic'], list(toolbar.DEFAULTS['schematic']))
-            self.assertEqual(migrated.orders['pcb'], custom_board)
-            migrated.save({'schematic': legacy_default, 'pcb': custom_board})
-            reopened = toolbar.ToolbarSettings(settings)
-            self.assertEqual(reopened.orders, {'schematic': legacy_default, 'pcb': custom_board})
+            older_defaults = {'editor-toolbar/v1': ('arrayButton', 'similarButton'), 'editor-toolbar/v2': ('similarButton',)}
+            for old_key, missing in older_defaults.items():
+                with self.subTest(key=old_key):
+                    settings = QSettings(str(Path(folder) / (old_key[-2:] + '.ini')), QSettings.Format.IniFormat)
+                    legacy_default = [key for key in toolbar.DEFAULTS['schematic'] if key not in missing]
+                    settings.setValue(old_key, json.dumps({'schematic': legacy_default, 'pcb': custom_board}))
+                    migrated = toolbar.ToolbarSettings(settings)
+                    self.assertEqual(migrated.orders['schematic'], list(toolbar.DEFAULTS['schematic']))
+                    self.assertEqual(migrated.orders['pcb'], custom_board)
+                    migrated.save({'schematic': legacy_default, 'pcb': custom_board})
+                    reopened = toolbar.ToolbarSettings(settings)
+                    self.assertEqual(reopened.orders, {'schematic': legacy_default, 'pcb': custom_board})

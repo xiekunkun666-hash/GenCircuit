@@ -6,6 +6,7 @@ Rectangle {
     property bool vertical: true
     signal started()
     signal moved(real delta)
+    signal finished(bool canceled)
     color: pointer.pressed || pointer.containsMouse ? tones.accentBorder : tones.stroke
     MouseArea {
         id: pointer
@@ -19,5 +20,7 @@ Rectangle {
         }
         onPressed: mouse => { start = axis(mouse); grip.started() }
         onPositionChanged: mouse => { if (pressed) grip.moved(axis(mouse) - start) }
+        onReleased: grip.finished(false)
+        onCanceled: grip.finished(true)
     }
 }

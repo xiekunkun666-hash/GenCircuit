@@ -38,6 +38,10 @@ Canvas {
         case "brand":
             trace([[16,5],[6,5],[4,7],[4,14],[6,16],[14,16],[16,14],[16,11],[10,11]], false)
             ring(16,5,1.2); ring(10,11,1.1); break
+        case "windowMinimize": trace([[4,10],[16,10]], false); break
+        case "windowMaximize": rectangle(4,4,12,12); break
+        case "windowRestore":
+            trace([[7,5],[7,2.5],[17.5,2.5],[17.5,13],[15,13]], false); rectangle(3,7,10.5,10.5); break
         case "new":
             trace([[13,17],[5,17],[5,3],[11,3],[15,7],[15,9]], false)
             trace([[11,3],[11,7],[15,7]], false)
@@ -153,6 +157,14 @@ Canvas {
             rectangle(3,3,5,4); rectangle(12,8,5,4); rectangle(12,14,5,4)
             trace([[5.5,7],[5.5,16],[12,16]], false); trace([[5.5,10],[12,10]], false); break
         case "search": ring(8.5,8.5,4.5); trace([[12,12],[17,17]], false); break
+        case "jump":
+            ring(10,10,5.2); ring(10,10,1); trace([[10,2],[10,5]], false); trace([[10,15],[10,18]], false)
+            trace([[2,10],[5,10]], false); trace([[15,10],[18,10]], false); break
+        case "previous": trace([[12.5,5],[7.5,10],[12.5,15]], false); break
+        case "next": trace([[7.5,5],[12.5,10],[7.5,15]], false); break
+        case "designators":
+            trace([[3,4],[3,12],[4.5,15],[7.5,15],[9,12],[9,4]], false)
+            trace([[12,7],[14,5],[17,5],[18,7],[18,9],[15,11],[15,12.5]], false); ring(15,15.6,0.5); break
         case "find":
             trace([[2,4],[17,4]], false); trace([[2,8],[10,8]], false); trace([[2,12],[7,12]], false); trace([[2,16],[7,16]], false)
             ring(12.5,12.5,3.4); trace([[15,15],[18,18]], false); break
@@ -226,6 +238,8 @@ Canvas {
         case "minus": trace([[4,10],[16,10]], false); break
         case "arrow": trace([[7,5],[12,10],[7,15]], false); break
         case "down": trace([[5,8],[10,13],[15,8]], false); break
+        case "tabPrev": trace([[12,5],[7,10],[12,15]], false); break
+        case "tabNext": trace([[8,5],[13,10],[8,15]], false); break
         case "up": trace([[5,12],[10,7],[15,12]], false); break
         default: rectangle(5,3,10,14); trace([[8,8],[12,8]], false); trace([[8,12],[12,12]], false)
         }

@@ -76,7 +76,7 @@ Rectangle {
                 id: row
                 required property int index
                 required property var modelData
-                readonly property bool chosen: navigator.editor.objectKey === modelData.group + ":" + modelData.id
+                readonly property bool chosen: navigator.editor.objectKeys.includes(modelData.group + ":" + modelData.id)
                 objectName: "library-object-" + modelData.group + "-" + modelData.id
                 width: ListView.view.width; height: 26
                 leftPadding: 8; rightPadding: 7; topPadding: 0; bottomPadding: 0

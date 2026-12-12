@@ -1,13 +1,25 @@
 from dataclasses import dataclass, replace
 import re
 
+from . import schematic_graphics
 from .geometry import transform
 from .validation import ProjectError, angle, array, identifier, lookup, mapping, number, point, title, unique
 
 KINDS = {'symbol': '符号', 'footprint': '封装', 'device': '器件'}
-GRAPHICS = {'line': '直线', 'rect': '矩形', 'circle': '圆形'}
-PAD_SHAPES = {'circle': '圆形', 'rect': '矩形', 'oval': '椭圆形'}
+DRAW_GRAPHICS = {'line': '直线', 'rect': '矩形', 'circle': '圆形'}
+GRAPHIC_TYPES = {'footprint': {**DRAW_GRAPHICS, 'polyline': '折线'},
+                 'symbol': {**DRAW_GRAPHICS, **{key: name for key, name in schematic_graphics.TYPES.items() if key != 'image'}}}
+GRAPHICS = GRAPHIC_TYPES['symbol']
+PATH_GRAPHICS = ('polyline', 'arc', 'bezier', 'ellipse')
+GRAPHIC_STYLE = ('color', 'style', 'fill')
+STROKE_RANGE = {'symbol': schematic_graphics.STROKE_RANGE, 'footprint': (0.01, 20)}
+SYMBOL_INK = '#ad342b'
+TERMINALS = {'symbol': 'pins', 'footprint': 'pads'}
+PAD_SHAPES = {'circle': '圆形', 'rect': '矩形', 'oval': '长圆形'}
 PAD_SIDES = {'F.Cu': '顶层', 'B.Cu': '底层'}
+PAD_LAYERS = {**PAD_SIDES, 'all': '多层'}
+PAD_EXTRAS = ('rotation', 'corner', 'slot', 'mask', 'paste')
+PAD_GEOMETRY = ('number', 'at', 'size', 'drill', 'shape', 'side')
 PIN_TYPES = {'passive': '无源', 'input': '输入', 'output': '输出', 'bidirectional': '双向',
              'power_in': '电源输入', 'power_out': '电源输出', 'open_drain': '开漏', 'no_connect': '不可连接'}
 TERMINAL_ID = re.compile(r'[A-Za-z0-9_-]{1,24}\Z')
@@ -58,6 +70,11 @@ class Pad:
     shape: str = 'circle'
     height: float | None = None
     side: str = 'F.Cu'
+    rotation: float = 0
+    corner: float = 0
+    slot: float = 0
+    mask: float | None = None
+    paste: float | None = None
 
     @property
     def size(self):
@@ -67,12 +84,29 @@ class Pad:
     def layers(self):
         return tuple(PAD_SIDES) if self.drill else (self.side,)
 
-    def oriented(self, rotation):
-        return replace(self, diameter=self.height, height=self.diameter) if rotation % 180 and self.height is not None else self
+    def oriented(self, rotation, mirrored=False):
+        return replace(self, rotation=(rotation + (-self.rotation if mirrored else self.rotation)) % 360)
+
+    @property
+    def radius(self):
+        return min(self.size) * (self.corner / 100 if self.shape == 'rect' else 0.5)
+
+    def core_points(self, at):
+        radius = self.radius
+        half_x, half_y = (max(0, span / 2 - radius) for span in self.size)
+        diagonal = ((-half_x, -half_y), (half_x, half_y))
+        local = ((-half_x, -half_y), (half_x, -half_y), (half_x, half_y), (-half_x, half_y)) if min(half_x, half_y) >= 0.000001 else diagonal
+        corners = tuple(dict.fromkeys(transform(item, at, self.rotation) for item in local))
+        return corners if len(corners) != 3 else (corners[0], corners[2])
+
+    def drill_points(self, at):
+        half_length = max(0, (self.slot - self.drill) / 2)
+        return (transform((-half_length, 0), at, self.rotation), transform((half_length, 0), at, self.rotation))
 
     def bounds(self, at):
-        half_width, half_height = (span / 2 for span in self.size)
-        return at[0] - half_width, at[1] - half_height, at[0] + half_width, at[1] + half_height
+        xs, ys = zip(*self.core_points(at))
+        radius = self.radius
+        return min(xs) - radius, min(ys) - radius, max(xs) + radius, max(ys) + radius
 
 
 @dataclass(frozen=True)
@@ -153,14 +187,32 @@ def extent(bounds, fallback):
     return left, top, right, bottom
 
 
-def graphic_bounds(graphic):
-    half = graphic['width'] / 2
+def graphic_points(graphic):
+    if 'points' in graphic:
+        return graphic['points']
     if graphic['type'] == 'circle':
         center_x, center_y = graphic['center']
-        radius = graphic['radius'] + half
-        return center_x - radius, center_y - radius, center_x + radius, center_y + radius
-    start, end = graphic['start'], graphic['end']
-    return min(start[0], end[0]) - half, min(start[1], end[1]) - half, max(start[0], end[0]) + half, max(start[1], end[1]) + half
+        radius = graphic['radius']
+        return [graphic['center'], [center_x + radius if center_x + radius <= 100000 else center_x - radius, center_y]]
+    return [graphic['start'], graphic['end']]
+
+
+def graphic_bounds(graphic):
+    half = graphic['width'] / 2
+    kind = graphic['type']
+    points = graphic_points(graphic)
+    if kind == 'circle':
+        center_x, center_y = graphic['center']
+        radius = graphic['radius']
+        points = [(center_x - radius, center_y - radius), (center_x + radius, center_y + radius)]
+    elif kind == 'arc':
+        (center_x, center_y), radius, start, sweep = schematic_graphics.arc_geometry(points)
+        points = [*points, *((at_x, at_y) for quadrant, (at_x, at_y) in enumerate((
+            (center_x + radius, center_y), (center_x, center_y - radius),
+            (center_x - radius, center_y), (center_x, center_y + radius)))
+            if ((quadrant * 90 - start) * (1 if sweep > 0 else -1)) % 360 <= abs(sweep))]
+    left, top, right, bottom = schematic_graphics.limits(points)
+    return left - half, top - half, right + half, bottom + half
 
 
 def make_symbol(item):
@@ -172,7 +224,8 @@ def make_symbol(item):
 
 
 def make_pad(item):
-    return Pad(item['number'], tuple(item['at']), item['size'][0], item['drill'], item['shape'], item['size'][1], item['side'])
+    return Pad(item['number'], tuple(item['at']), item['size'][0], item['drill'], item['shape'], item['size'][1], item['side'],
+               **{key: item[key] for key in PAD_EXTRAS if key in item})
 
 
 def make_footprint(item):
@@ -233,7 +286,7 @@ def validate_pin(item):
 
 
 def validate_pad(item):
-    mapping(item, '库焊盘', ('number', 'at', 'size'), ('shape', 'drill', 'side'))
+    mapping(item, '焊盘', ('number', 'at', 'size'), ('shape', 'drill', 'side', *PAD_EXTRAS))
     size = [round(number(span, '焊盘尺寸', 0.1, 60), 6) for span in array(item['size'], '焊盘尺寸', 2)]
     shape, side = item.get('shape', 'circle'), item.get('side', 'F.Cu')
     lookup(shape, PAD_SHAPES, '焊盘形状')
@@ -243,27 +296,81 @@ def validate_pad(item):
     drill = round(number(item.get('drill', 0), '焊盘孔径', 0, 30), 6)
     if drill and (drill < 0.05 or min(size) - drill < 0.02 - 1e-8):
         raise ProjectError('焊盘孔径至少 0.05 mm，且须比焊盘的较短边小至少 0.02 mm')
-    return {'number': validate_terminal_id(item['number']), 'at': point(item['at'], '焊盘坐标'), 'size': size,
-            'shape': shape, 'drill': drill, 'side': 'F.Cu' if drill else side}
+    result = {'number': validate_terminal_id(item['number']), 'at': point(item['at'], '焊盘坐标'), 'size': size,
+              'shape': shape, 'drill': drill, 'side': 'F.Cu' if drill else side}
+    rotation = round(number(item.get('rotation', 0), '焊盘角度', -360, 360), 6) % 360
+    corner = round(number(item.get('corner', 0), '圆角比例 (%)', 0, 50), 6)
+    slot = round(number(item.get('slot', 0), '槽孔总长 (mm)', 0, 60), 6)
+    if corner and shape != 'rect':
+        raise ProjectError('只有矩形焊盘可设置圆角')
+    if slot and (not drill or slot <= drill or size[0] - slot < 0.02 - 1e-8):
+        raise ProjectError('槽孔总长须大于孔宽，且比焊盘局部宽度小至少 0.02 mm')
+    result.update({key: value for key, value in (('rotation', rotation), ('corner', corner), ('slot', slot)) if value})
+    for key, label in (('mask', '阻焊扩展'), ('paste', '助焊扩展')):
+        if item.get(key) is not None:
+            result[key] = round(number(item[key], f'{label} (mm)', -30, 30), 6)
+    return result
+
+
+def edit_pad_geometry(item, key, value):
+    result = dict(item)
+    if key in ('size-x', 'size-y'):
+        result['size'] = list(item['size'])
+        result['size'][key == 'size-y'] = float(value)
+        if item['shape'] == 'circle':
+            result['size'] = [float(value)] * 2
+    elif key == 'side':
+        lookup(value, PAD_LAYERS, '焊盘层')
+        if value == 'all':
+            result['drill'] = item['drill'] or min(0.8, min(item['size']) * 0.6)
+        else:
+            result.update(side=value, drill=0, slot=0)
+    elif key == 'shape':
+        result['shape'] = value
+        if value == 'circle':
+            result['size'] = [item['size'][0]] * 2
+        if value != 'rect':
+            result.pop('corner', None)
+    elif key in PAD_EXTRAS or key == 'drill':
+        result[key] = None if key in ('mask', 'paste') and not value.strip() else float(value)
+        if key == 'drill' and not result[key]:
+            result.pop('slot', None)
+    elif key == 'number':
+        result[key] = value.strip()
+    else:
+        raise ProjectError(f'未知的焊盘属性：{key}')
+    return result
 
 
 def validate_graphic(item, index, kind):
     if not isinstance(item, dict):
         raise ProjectError('库图形必须是对象')
     shape = item.get('type')
-    lookup(shape, GRAPHICS, '库图形类型')
-    coordinates = ('center', 'radius') if shape == 'circle' else ('start', 'end')
-    mapping(item, '库图形', ('type', *coordinates), ('id', 'width'))
+    lookup(shape, GRAPHIC_TYPES[kind], '库图形类型')
+    coordinates = ('center', 'radius') if shape == 'circle' else ('points',) if shape in PATH_GRAPHICS else ('start', 'end')
     pcb = kind == 'footprint'
-    width = number(item.get('width', 0.15 if pcb else 1.25), '图形线宽', 0.01 if pcb else 0.05, 20)
-    result = {'id': identifier(item.get('id', f'G{index}'), '图形 ID'), 'type': shape, 'width': round(width, 6)}
+    mapping(item, '库图形', ('type', *coordinates), ('id', 'width', *(() if pcb else GRAPHIC_STYLE)))
+    width = number(item.get('width', 0.15 if pcb else 1.25), '图形线宽', *STROKE_RANGE[kind])
+    result = {'id': identifier(item.get('id', f'G{index}'), '图形 ID'), 'type': shape, 'width': round(width, 6) if pcb else width}
     if shape == 'circle':
-        result.update(center=point(item['center'], '圆心'), radius=round(number(item['radius'], '半径', 0.05, 10000), 6))
+        result.update(center=point(item['center'], '圆心'), radius=round(number(item['radius'], '半径', 0.000001, 100000), 6))
+    elif shape in PATH_GRAPHICS:
+        validated = schematic_graphics.normalized({'id': result['id'], 'type': shape, 'points': item['points']})
+        result['points'] = validated['points']
     else:
         start, end = (point(item[key], '图形坐标') for key in coordinates)
         if start == end or (shape == 'rect' and (start[0] == end[0] or start[1] == end[1])):
             raise ProjectError('图形需要两个不同的点，矩形宽和高都不能为零')
         result.update(start=start, end=end)
+    if 'color' in item:
+        result['color'] = schematic_graphics.color(item['color'])
+    if 'style' in item:
+        lookup(item['style'], schematic_graphics.STYLES, '线型')
+        result['style'] = item['style']
+    if 'fill' in item:
+        if item['fill'] is not None and shape not in schematic_graphics.CLOSED:
+            raise ProjectError('只可填充矩形、圆形或椭形')
+        result['fill'] = None if item['fill'] is None else schematic_graphics.color(item['fill'])
     return result
 
 

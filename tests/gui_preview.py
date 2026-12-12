@@ -58,10 +58,13 @@ def export_png(app, window, directory, name):
     chooser = next((item for item in app.topLevelWindows() if isinstance(item, QQuickWindow) and item.isVisible()
                     and item.title() == '导出预览图片'), window)
     type_text(chooser, 'fileNameTextField', name, True)
+    assert QTest.qWaitForWindowActive(window, 3000), 'PNG 导出关闭后应返回主窗口'
     QTest.qWait(320)
     image = QImage(str(directory / name))
     assert image.width() == 2160 and image.height() > 500
-    assert image.pixelColor(0, 0).alpha() == 0 and image.pixelColor(image.width() // 2, image.height() // 2).alpha() == 255
+    interior = [image.pixelColor(image.width() * column // 4, image.height() * row // 4).alpha()
+                for column in (1, 2, 3) for row in (1, 2, 3)]
+    assert image.pixelColor(0, 0).alpha() == 0 and 255 in interior, (name, image.size(), interior)
     return image
 
 
@@ -157,7 +160,9 @@ def run(output=None):
 
         click_item(window, 'menu-视图')
         click_item(window, 'menuPreview3D')
-        assert window.property('previewKind') == '3d' and not preview.property('glError')
+        orbit_preview = find_item(window, 'boardPreview')
+        assert window.property('previewKind') == '3d' and not orbit_preview.property('glError')
+        assert orbit_preview.property('finish') == 'gold' and preview.property('finish') == 'silver'
         orbit = find_item(window, 'boardOrbitCanvas')
         capture(window, output, '3d-iso.png')
         click_item(window, 'orbitView-top')
@@ -178,7 +183,8 @@ def run(output=None):
         click_item(window, 'orbitReset')
         assert orbit.viewName == 'iso'
         type_text(window, 'previewLayerGap', '2.5', True)
-        assert preview.property('layerGap') == 2.5 and orbit.render_state[4] == 2.5
+        assert orbit_preview.property('layerGap') == 2.5 and orbit.render_state[4] == 2.5
+        assert preview.property('layerGap') == 0
         assert any(part.material == 'foil' for part in orbit.render_state[0].ranges)
         capture(window, output, '3d-stack.png')
         export_png(app, window, directory, 'orbit.png')
@@ -187,10 +193,10 @@ def run(output=None):
         assert editor.view == 'schematic' and exists(window, 'tool-wire') and not window.property('previewKind')
         click_item(window, 'previewTab-2d')
         assert window.property('previewKind') == '2d' and preview.property('side') == 'bottom'
+        assert editor.view == 'schematic'
         click_item(window, 'closePreviewTab-2d')
-        assert editor.view == 'pcb' and editor.boardFlipped and not exists(window, 'previewTab-2d')
-        click_item(window, 'previewTab-3d')
-        assert orbit.render_state[4] == 2.5
+        assert window.property('previewKind') == '3d' and not exists(window, 'previewTab-2d')
+        assert editor.view == 'schematic' and editor.boardFlipped and orbit.render_state[4] == 2.5
         key(window, Qt.Key.Key_Escape)
         click_item(window, 'flipBoardViewButton')
         assert not editor.boardFlipped

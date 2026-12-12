@@ -152,6 +152,7 @@ def run(output=None):
         click_item(window, 'tool-noconnect')
         click_world(window, design, (100, 90))
         click_item(window, 'syncButton')
+        click_item(window, 'syncApply')
         assert editor.view == 'pcb' and {item['ref'] for item in editor.doc['pcb']['placements']} == {'TP1', 'TP2', 'TP3'}
         click_item(window, 'nav-tab-2')
         for identity, at in (('TP1', (8, 12)), ('TP2', (28, 12)), ('TP3', (28, 22))):

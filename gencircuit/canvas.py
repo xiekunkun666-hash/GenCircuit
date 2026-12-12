@@ -6,9 +6,10 @@ from PySide6.QtQuick import QQuickPaintedItem
 from shapely.geometry import Point
 
 from . import arrange, arraying, board, bus, fragments, measurement, paint, profile, project, region_layout, schematic, schematic_graphics, selection_area, silk
-from .editor import GRAPHIC_TOOLS, SHAPE_TOOLS, Workbench
+from .editor import GRAPHIC_TOOLS, MM_PER_MIL, PROFILE_OBJECTS, SHAPE_TOOLS, Workbench
 from .geometry import distance, point_segment_distance, project_point, snap, transform
 from .library import BUILTIN
+from .workspace import BOARD, SHEET
 
 
 SHIFT = Qt.KeyboardModifier.ShiftModifier.value
@@ -49,6 +50,49 @@ def bend(start, end, angle):
     return [[round(value, 6) for value in elbow]]
 
 
+def fit_bounds(bounds, width, height, padding, maximum):
+    left, top, right, bottom = bounds
+    scale = min(max(80, width - padding) / max(right - left, 0.001),
+                max(80, height - padding - 22) / max(bottom - top, 0.001), maximum)
+    return (scale, (left + right) / 2, (top + bottom) / 2)
+
+
+def fit_document(editor, key, width, height):
+    mode, identity = key
+    if mode == 'schematic':
+        bounds = paint.schematic_bounds(editor.pages[identity], editor.catalog, editor.pages)
+        return fit_bounds(bounds, width, height, 70, 2.4)
+    content = editor.doc['pcb']
+    left, top, right, bottom = profile.bounds(content['outline'])
+    positions = [at for at, _ in board.pad_positions(content, catalog=editor.catalog).values()]
+    positions.extend(point for track in content['tracks'] for point in track['points'])
+    positions.extend(via['at'] for via in content['vias'])
+    positions.extend(at for item in content['silk_lines'] for at in item['points'])
+    for item in content['silk_shapes']:
+        shape_left, shape_top, shape_right, shape_bottom = arrange.bounds(mode, 'silkshape', item, editor.catalog, editor.pages)
+        positions.extend(((shape_left, shape_top), (shape_right, shape_bottom)))
+    for item in content['silk_texts']:
+        rect = silk.text_path(item).boundingRect()
+        positions.extend(((rect.left(), rect.top()), (rect.right(), rect.bottom())))
+    if positions:
+        left = min(left, min(at[0] for at in positions))
+        top = min(top, min(at[1] for at in positions))
+        right = max(right, max(at[0] for at in positions))
+        bottom = max(bottom, max(at[1] for at in positions))
+    return fit_bounds((left, top, right, bottom), width, height, 86, 48)
+
+
+def drawing_origin(camera, width, height, direction):
+    scale, center_x, center_y = camera
+    return width / 2 - center_x * scale * direction, height / 2 - center_y * scale
+
+
+def ruler_for(editor, mode, scale, origin, direction):
+    unit = editor.units if mode == 'pcb' else ''
+    return {'scale': scale * MM_PER_MIL if unit == 'mil' else scale, 'x': origin[0], 'y': origin[1],
+            'unit': unit, 'xDirection': direction}
+
+
 class DesignCanvas(QQuickPaintedItem):
     workbenchChanged = Signal()
     rulerChanged = Signal()
@@ -59,6 +103,7 @@ class DesignCanvas(QQuickPaintedItem):
     arrayPointPicked = Signal(str, float, float)
     arraySourceInvalidated = Signal()
     regionChanged = Signal()
+    transferChanged = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -67,6 +112,8 @@ class DesignCanvas(QQuickPaintedItem):
         self.setOpaquePainting(True)
         self.setAntialiasing(True)
         self._viewports = {}
+        self._fit_sizes = {}
+        self._jump_target = None
         self._key = None
         self._cursor = None
         self._press = None
@@ -95,6 +142,7 @@ class DesignCanvas(QQuickPaintedItem):
         self._region_base = self._region_bounds = self._region_preview = None
         self._region_spacing = ''
         self._region_info = {}
+        self._transfer_info = {}
         self._ruler = {}
         self._direction = 1
         self.snapshot = None
@@ -127,6 +175,7 @@ class DesignCanvas(QQuickPaintedItem):
     def document_changed(self):
         valid = {('pcb', ''), *(('schematic', sheet['id']) for sheet in self._editor.sheets)}
         self._viewports = {key: frame for key, frame in self._viewports.items() if key in valid}
+        self._fit_sizes = {key: size for key, size in self._fit_sizes.items() if key in valid}
         self._check_array_source()
         self._check_region_source()
         self.redraw()
@@ -140,7 +189,9 @@ class DesignCanvas(QQuickPaintedItem):
         if not self._editor:
             return
         tool = self._editor.tool
-        option = self._editor.shape_kind if tool in SHAPE_TOOLS else self._editor.silk_layer if tool == 'silkline' else None
+        option = self._editor.active_shape_kind if tool in PROFILE_OBJECTS else None
+        if tool in ('silkline', 'silkshape'):
+            option = (option, self._editor.silk_layer)
         key = (self._editor.view_key(), tool, option, self._editor.selection_mode)
         if key != self._key or (self._route_layer and self._route_layer != self._editor.active_layer):
             if self._key and self._key[1] == 'measure' and tool != 'measure':
@@ -170,6 +221,8 @@ class DesignCanvas(QQuickPaintedItem):
         self._clear()
         self._measure.clear()
         self._viewports.clear()
+        self._fit_sizes.clear()
+        self._jump_target = None
         self.redraw()
 
     def viewport(self):
@@ -180,8 +233,7 @@ class DesignCanvas(QQuickPaintedItem):
         return self._ruler
 
     def offset(self):
-        scale, center_x, center_y = self.viewport()
-        return self.width() / 2 - center_x * scale * self._direction, self.height() / 2 - center_y * scale
+        return drawing_origin(self.viewport(), self.width(), self.height(), self._direction)
 
     def world(self, at):
         offset_x, offset_y = self.offset()
@@ -194,32 +246,23 @@ class DesignCanvas(QQuickPaintedItem):
         return offset_x + at[0] * scale * self._direction, offset_y + at[1] * scale
 
     def _calculate_fit(self):
-        mode = self._editor.view
-        content = self._editor.view_section()
-        if mode == 'pcb':
-            left, top, right, bottom = profile.bounds(content['outline'])
-            positions = [at for at, _ in board.pad_positions(content, catalog=self._editor.catalog).values()]
-            positions.extend(point for track in content['tracks'] for point in track['points'])
-            positions.extend(via['at'] for via in content['vias'])
-            positions.extend(at for item in content['silk_lines'] for at in item['points'])
-            for item in content['silk_texts']:
-                rect = silk.text_path(item).boundingRect()
-                positions.extend(((rect.left(), rect.top()), (rect.right(), rect.bottom())))
-        else:
-            left, top, right, bottom = paint.schematic_bounds(content, self._editor.catalog, self._editor.pages)
-            positions = []
-        if positions:
-            left = min(left, min(at[0] for at in positions))
-            top = min(top, min(at[1] for at in positions))
-            right = max(right, max(at[0] for at in positions))
-            bottom = max(bottom, max(at[1] for at in positions))
-        self._fit_bounds((left, top, right, bottom), 86 if mode == 'pcb' else 70, 48 if mode == 'pcb' else 2.4)
+        key = self._editor.view_key()
+        self._fit_sizes[key] = size = (self.width(), self.height())
+        self._viewports[key] = fit_document(self._editor, key, *size)
+
+    def camera_for(self, key, width, height):
+        size = width, height
+        if key not in self._viewports or self._fit_sizes.get(key, size) != size:
+            return fit_document(self._editor, key, width, height)
+        return self._viewports[key]
+
+    def _set_camera(self, camera):
+        key = self._editor.view_key()
+        self._viewports[key] = camera
+        self._fit_sizes.pop(key, None)
 
     def _fit_bounds(self, bounds, padding, maximum):
-        left, top, right, bottom = bounds
-        scale = min(max(80, self.width() - padding) / max(right - left, 0.001),
-                    max(80, self.height() - padding - 22) / max(bottom - top, 0.001), maximum)
-        self._viewports[self._editor.view_key()] = (scale, (left + right) / 2, (top + bottom) / 2)
+        self._set_camera(fit_bounds(bounds, self.width(), self.height(), padding, maximum))
 
     @Slot()
     def fitSelection(self):
@@ -239,10 +282,21 @@ class DesignCanvas(QQuickPaintedItem):
 
     @Slot(float, float)
     def center(self, x, y):
+        self.jumpTo(x, y, False)
+
+    @Slot(float, float, bool)
+    def jumpTo(self, x, y, mark):
+        self._jump_target = (self._editor.view_key(), (x, y)) if mark else None
         if self._editor.view_key() not in self._viewports:
             self._calculate_fit()
-        self._viewports[self._editor.view_key()] = (self.viewport()[0], x, y)
+        self._set_camera((self.viewport()[0], x, y))
         self.redraw()
+
+    @Slot()
+    def clearJumpMarker(self):
+        if self._jump_target is not None:
+            self._jump_target = None
+            self.redraw()
 
     def _snapped(self, at):
         return snap(at, self._editor.grids[self._editor.view])
@@ -730,6 +784,11 @@ class DesignCanvas(QQuickPaintedItem):
                         rect = silk.text_path(item).boundingRect().adjusted(-tolerance, -tolerance, tolerance, tolerance)
                         if rect.contains(QPointF(*at)):
                             return 'silktext', item['id']
+            if editor.can_pick('silkshape'):
+                for item in reversed(doc['silk_shapes']):
+                    if (item['layer'] == layer and profile.Boundary(item['shape']).boundary_distance(at)
+                            <= max(tolerance, item['width'] / 2)):
+                        return 'silkshape', item['id']
             if editor.can_pick('silkline'):
                 for item in reversed(doc['silk_lines']):
                     if item['layer'] == layer and hit_path(at, item['points'], max(tolerance, item['width'] / 2)):
@@ -905,7 +964,7 @@ class DesignCanvas(QQuickPaintedItem):
         self.redraw()
 
     def _make_shape(self, at=None):
-        kind = self._editor.shape_kind
+        kind = self._editor.active_shape_kind
         if kind == 'polygon':
             points = self._draft + ([at] if at is not None and at != self._draft[-1] else [])
             return {'type': 'polygon', 'points': points}
@@ -1023,8 +1082,8 @@ class DesignCanvas(QQuickPaintedItem):
             if len(self._draft) >= 4:
                 self._finish_graphic(self._draft[:1 + (len(self._draft) - 1) // 3 * 3])
             return
-        if kind in SHAPE_TOOLS:
-            if self._editor.shape_kind == 'polygon' and self._draft:
+        if kind in PROFILE_OBJECTS:
+            if self._editor.active_shape_kind == 'polygon' and self._draft:
                 self._finish_shape()
             return
         if len(self._draft) < 2 and not (kind == 'wire' and self._entry_draft):
@@ -1093,6 +1152,8 @@ class DesignCanvas(QQuickPaintedItem):
         elif tool == 'paste' and editor.paste_data:
             operation = editor.selection_operation('paste', fragment=editor.paste_data[0], offset=self._paste_offset(at))
             editor.select_added(operation, '已粘贴对象')
+        elif tool == 'transfer' and editor.transfer_data:
+            editor.finish_transfer(self._snapped(at))
         elif tool in GRAPHIC_TOOLS:
             point = self._snapped(at)
             kind = tool.removeprefix('graphic-')
@@ -1183,11 +1244,11 @@ class DesignCanvas(QQuickPaintedItem):
                 editor._announce('请点一个带网络的焊盘或走线，或在走线时按 V', True)
             else:
                 editor.commit([{'op': 'via.add', 'at': position, 'net': net, 'span': editor.new_via_span()}], '已放置过孔')
-        elif tool in SHAPE_TOOLS:
+        elif tool in PROFILE_OBJECTS:
             position = self._snapped(at)
             if not self._draft:
                 self._draft = [position]
-            elif editor.shape_kind != 'polygon':
+            elif editor.active_shape_kind != 'polygon':
                 self._finish_shape(position)
             elif len(self._draft) >= 3 and (position == self._draft[0] or distance(at, self._draft[0]) * self.viewport()[0] < 9):
                 self._finish_shape()
@@ -1288,7 +1349,7 @@ class DesignCanvas(QQuickPaintedItem):
                     self.redraw()
                     return
             editor.select(target)
-            if target[0] in ('graphic', 'track', 'cutout', 'pour', 'keepout') and not editor.profile_locked(target):
+            if target[0] in ('graphic', 'track', 'silkshape', 'cutout', 'pour', 'keepout') and not editor.profile_locked(target):
                 areas = [area for key, area in self._areas() if key == target]
                 self._press = ('group-move', self._cursor, target, (target,), areas)
             if target and target[0] in ('part', 'placement', 'via', 'text', 'silktext', 'silkline', 'block', 'port'):
@@ -1308,8 +1369,7 @@ class DesignCanvas(QQuickPaintedItem):
         self._cursor = (x, y)
         if self._press and self._press[0] == 'pan':
             _, start, (scale, center_x, center_y) = self._press
-            self._viewports[self._editor.view_key()] = (scale, center_x - (x - start[0]) / scale * self._direction,
-                                                        center_y - (y - start[1]) / scale)
+            self._set_camera((scale, center_x - (x - start[0]) / scale * self._direction, center_y - (y - start[1]) / scale))
         elif self._press and self._press[0] == 'drag':
             _, start, target, old_at, origin = self._press
             if self._drag or distance(start, self._cursor) > 3:
@@ -1431,8 +1491,7 @@ class DesignCanvas(QQuickPaintedItem):
         world_x, world_y = self.world((x, y))
         minimum, maximum = (0.4, 250) if self._editor.view == 'pcb' else (0.12, 10)
         zoomed = max(minimum, min(maximum, scale * (1.2 ** max(-8, min(8, delta / 120)))))
-        self._viewports[self._editor.view_key()] = (zoomed, world_x - (x - self.width() / 2) / zoomed * self._direction,
-                                                    world_y - (y - self.height() / 2) / zoomed)
+        self._set_camera((zoomed, world_x - (x - self.width() / 2) / zoomed * self._direction, world_y - (y - self.height() / 2) / zoomed))
         self.redraw()
 
     @Slot(float)
@@ -1461,18 +1520,36 @@ class DesignCanvas(QQuickPaintedItem):
             texts.append((item, silk.text_path(item)))
         return lines, texts
 
+    def document_scene(self, key, width, height, camera, direction):
+        editor = self._editor
+        mode, identity = key
+        sheet = identity or editor.sheet_id
+        if mode == 'pcb' and editor.fill is not self._fill:
+            self._fill = editor.fill
+            self._fill_paths = paint.pour_paths(editor.doc['pcb']['pours'], self._fill)
+        return {'doc': editor.doc, 'sheet': editor.pages[sheet], 'mode': mode, 'width': width, 'height': height,
+                'catalog': editor.catalog, 'pages': editor.pages, 'scale': camera[0], 'x_direction': direction,
+                'origin': drawing_origin(camera, width, height, direction), 'grid': editor.grids[mode], 'show_grid': editor.grid_visible,
+                'layers': dict(editor.shown_layers), 'copper': editor.copper, 'active_layer': editor.active_layer,
+                'airwires': editor.airwires, 'junctions': editor.junctions[sheet], 'highlighted_net': editor.highlighted_net,
+                'net_membership': editor.net_membership[sheet], 'net_pins': next((net['pins'] for net in editor.nets if net['name'] == editor.highlighted_net), ()),
+                'fill_paths': self._fill_paths, 'filled_ids': self._fill, 'silk_width': editor.silk_width, 'drawing_layer': editor.drawingLayer}
+
+    @Property('QVariantMap', notify=transferChanged)
+    def transferInfo(self):
+        return self._transfer_info
+
     @Slot()
     def redraw(self):
         editor = self._editor
         if editor is None or min(self.width(), self.height()) < 40:
             return
         mode, tool = editor.view, editor.tool
-        if editor.view_key() not in self._viewports:
+        key = editor.view_key()
+        size = self.width(), self.height()
+        if key not in self._viewports or self._fit_sizes.get(key, size) != size:
             self._calculate_fit()
-        scale = self.viewport()[0]
-        origin = self.offset()
-        ruler = {'scale': scale / editor.display_factor, 'x': origin[0], 'y': origin[1], 'unit': editor.displayUnit,
-                 'xDirection': self._direction}
+        ruler = ruler_for(editor, mode, self.viewport()[0], self.offset(), self._direction)
         if ruler != self._ruler:
             self._ruler = ruler
             self.rulerChanged.emit()
@@ -1492,9 +1569,16 @@ class DesignCanvas(QQuickPaintedItem):
             graphic_drag[target_key[1]] = changed
         marquee, moving, paste_preview, select_path = None, None, None, None
         region_overlay = None
+        floating, transfer_info = frozenset(), {}
         if tool == 'paste' and editor.paste_data and self._cursor is not None:
             fragment, catalog, pages, keys = editor.paste_data
             paste_preview = fragment, self._paste_offset(cursor), catalog, pages, keys
+        elif tool == 'transfer' and editor.transfer_data:
+            placements, error = editor.preview_transfer(snapped)
+            transfer_info = {'count': len(editor.transfer_data[1]), 'error': error}
+            if placements:
+                floating = frozenset(item['ref'] for item in placements)
+                paste_preview = {'view': 'pcb', 'objects': {'placement': placements}}, (0, 0), editor.catalog, {}, ()
         elif tool == 'array' and self._array_preview is not None:
             paste_preview = self._array_preview[1]
         elif tool == 'region':
@@ -1571,10 +1655,10 @@ class DesignCanvas(QQuickPaintedItem):
             target = position if terminal and net else None
             if tool == 'route' and draft:
                 draft = self._extend(list(position), position, True)
-        elif tool in SHAPE_TOOLS:
+        elif tool in PROFILE_OBJECTS:
             if draft and self._cursor is not None:
                 outline = self._make_shape(snapped)
-            elif draft and editor.shape_kind == 'polygon':
+            elif draft and editor.active_shape_kind == 'polygon':
                 outline = self._make_shape()
             draft = []
         drag_kind = self._press[2][0] if self._press and self._press[0] == 'drag' else None
@@ -1584,20 +1668,13 @@ class DesignCanvas(QQuickPaintedItem):
         elif drag_kind == 'block':
             pin_drag = {('block', identity): at for identity, at in self._drag.items()}
         silk_display = self._silk_preview(drag_kind) if mode == 'pcb' else ((), ())
-        if mode == 'pcb' and editor.fill is not self._fill:
-            self._fill = editor.fill
-            self._fill_paths = paint.pour_paths(editor.doc['pcb']['pours'], self._fill)
-        self.snapshot = {'doc': editor.doc, 'sheet': editor.get_sheet(), 'mode': mode, 'selection': editor.selected, 'width': self.width(), 'height': self.height(),
+        jump_point = self.screen(self._jump_target[1]) if self._jump_target and self._jump_target[0] == key else None
+        self.snapshot = {**self.document_scene(key, *size, self.viewport(), self._direction), 'selection': editor.selected,
                          'selections': frozenset(editor.selection), 'marquee': marquee, 'select_path': select_path, 'moving': moving,
-                         'paste_preview': paste_preview, 'graphic_ghost': graphic_ghost, 'graphic_guide': graphic_guide, 'graphic_drag': graphic_drag,
+                         'paste_preview': paste_preview, 'floating': floating,
+                         'graphic_ghost': graphic_ghost, 'graphic_guide': graphic_guide, 'graphic_drag': graphic_drag,
                          'array_overlay': self._array_overlay(cursor) if tool == 'array' else None,
-                         'region_overlay': region_overlay,
-                         'catalog': editor.catalog, 'pages': editor.pages,
-                         'scale': scale, 'x_direction': self._direction, 'origin': origin, 'grid': editor.grids[mode], 'show_grid': editor.grid_visible,
-                         'layers': dict(editor.shown_layers), 'copper': editor.copper, 'active_layer': editor.active_layer,
-                         'airwires': editor.airwires, 'junctions': editor.junctions[editor.sheet_id],
-                         'highlighted_net': editor.highlighted_net, 'net_membership': editor.net_membership[editor.sheet_id],
-                         'net_pins': next((net['pins'] for net in editor.nets if net['name'] == editor.highlighted_net), ()),
+                         'region_overlay': region_overlay, 'jump_point': jump_point,
                          'drag': pin_drag, 'port_drag': self._drag if drag_kind == 'port' else {},
                          'via_drag': self._drag if drag_kind == 'via' else {}, 'text_drag': self._drag if drag_kind == 'text' else {}, 'draft': draft,
                          'target': target, 'ghost': ghost, 'label': label, 'connector_ghost': connector, 'annotation_ghost': annotation,
@@ -1606,8 +1683,85 @@ class DesignCanvas(QQuickPaintedItem):
                          'nc_ghost': nc, 'outline': outline, 'measurements': measurements,
                          'shape_drag': self._shape_drag, 'route_width': editor.width_for(self._route_net),
                          'route_blocked': tool == 'route' and bool(self._route_block(draft)),
-                         'fill_paths': self._fill_paths, 'filled_ids': self._fill, 'shape_tool': tool,
-                         'silk': silk_display, 'silk_ghost': silk_ghost, 'silk_width': editor.silk_width, 'drawing_layer': editor.drawingLayer}
+                         'shape_tool': tool, 'silk': silk_display, 'silk_ghost': silk_ghost}
+        if transfer_info != self._transfer_info:
+            self._transfer_info = transfer_info
+            self.transferChanged.emit()
+        self.update()
+
+
+class ReferenceCanvas(QQuickPaintedItem):
+    sourceChanged = Signal()
+    documentChanged = Signal()
+    rulerChanged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setRenderTarget(QQuickPaintedItem.RenderTarget.FramebufferObject)
+        self.setAntialiasing(True)
+        self._source, self._document = None, ''
+        self._ruler = {}
+        self.snapshot = None
+        self.widthChanged.connect(self.redraw)
+        self.heightChanged.connect(self.redraw)
+        self.visibleChanged.connect(self.redraw)
+
+    @Property(DesignCanvas, notify=sourceChanged)
+    def source(self):
+        return self._source
+
+    @source.setter
+    def source(self, value):
+        self._source = value
+        self.sourceChanged.emit()
+        self.redraw()
+
+    @Property(str, notify=documentChanged)
+    def document(self):
+        return self._document
+
+    @document.setter
+    def document(self, value):
+        self._document = value
+        self.documentChanged.emit()
+        self.redraw()
+
+    @Property('QVariantMap', notify=rulerChanged)
+    def rulerViewport(self):
+        return self._ruler
+
+    def paint(self, painter):
+        if self.snapshot is not None:
+            paint.draw(painter, self.snapshot)
+
+    @Slot()
+    def redraw(self):
+        source = self._source
+        if source is None or not self.isVisible() or min(self.width(), self.height()) < 40:
+            return
+        editor = source.workbench
+        if editor is None or not self._document:
+            return
+        if self._document == BOARD:
+            key = 'pcb', ''
+            silk_data = editor.doc['pcb']['silk_lines'], [(item, silk.text_path(item)) for item in editor.doc['pcb']['silk_texts']]
+        elif self._document.startswith(SHEET) and self._document[len(SHEET):] in editor.pages:
+            key = 'schematic', self._document[len(SHEET):]
+            silk_data = (), ()
+        else:
+            self.snapshot = None
+            self.update()
+            return
+        direction = -1 if key[0] == 'pcb' and editor.boardFlipped else 1
+        size = self.width(), self.height()
+        camera = source.camera_for(key, *size)
+        scene = source.document_scene(key, *size, camera, direction)
+        self.snapshot = {**scene, 'selection': None, 'selections': (), 'target': None, 'shape_drag': None,
+                         'drag': {}, 'via_drag': {}, 'outline': None, 'shape_tool': 'select', 'silk': silk_data, 'silk_ghost': None}
+        ruler = ruler_for(editor, key[0], camera[0], scene['origin'], direction)
+        if ruler != self._ruler:
+            self._ruler = ruler
+            self.rulerChanged.emit()
         self.update()
 
 

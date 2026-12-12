@@ -94,7 +94,7 @@ class AssemblyTests(unittest.TestCase):
             self.assertEqual(loaded['schematic'], self.document['schematic'])
             self.assertEqual(loaded['pcb']['tracks'], self.layout['tracks'])
             self.assertTrue(all(place['side'] == 'top' for place in loaded['pcb']['placements']))
-            self.assertEqual([loaded['pcb'][field] for field in project.PCB_SILK_FIELDS], [[], []])
+            self.assertTrue(all(loaded['pcb'][field] == [] for field in project.PCB_SILK_FIELDS))
             saved, _ = storage.save(target, loaded, stamp)
             self.assertEqual(saved['revision'], 12)
             self.assertEqual(storage.load(target)[0], saved)

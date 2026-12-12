@@ -1,4 +1,4 @@
-from . import board, paint, profile, schematic, schematic_graphics, silk
+from . import board, library, paint, profile, schematic, schematic_graphics, silk
 from .geometry import snap, transform
 from .validation import ProjectError, array, number, title
 
@@ -19,7 +19,7 @@ DISTRIBUTE = {
 }
 KINDS = {
     'schematic': ('part', 'block', 'graphic', 'text'),
-    'pcb': ('placement', 'track', 'via', 'silkline', 'silktext', 'cutout', 'pour', 'keepout'),
+    'pcb': ('placement', 'track', 'via', 'pad', 'silkline', 'silktext', 'silkshape', 'cutout', 'pour', 'keepout'),
 }
 
 
@@ -53,10 +53,14 @@ def bounds(view, kind, item, catalog, pages):
         return board.footprint_bounds(item, catalog)
     if kind == 'via':
         return pad_limits((*item['at'], *item['at']), item['diameter'] / 2)
+    if kind == 'pad':
+        return library.make_pad(item).bounds(item['at'])
     if kind in ('track', 'silkline'):
         return pad_limits(schematic_graphics.limits(item['points']), item['width'] / 2)
     if kind == 'silktext':
         return silk.text_path(item).boundingRect().getCoords()
+    if kind == 'silkshape':
+        return pad_limits(profile.bounds(item['shape']), item['width'] / 2)
     if view == 'pcb':
         return profile.bounds(item['shape'])
     raise ProjectError(f'对象 {kind} 不支持此布局操作')
@@ -74,13 +78,13 @@ def offset(axis, shift):
     return (round(shift, 6), 0) if axis == 0 else (0, round(shift, 6))
 
 
-def grid_anchor(item, limits):
+def grid_anchor(item):
     if 'at' in item:
         return item['at']
     if 'points' in item:
         return item['points'][0]
     shape = item['shape']
-    return shape['center'] if shape['type'] == 'circle' else shape['points'][0] if shape['type'] == 'polygon' else limits[:2]
+    return shape['center'] if shape['type'] == 'circle' else shape['points'][0] if shape['type'] == 'polygon' else shape['bounds'][:2]
 
 
 def align(view, data, selected, reference, catalog, pages):
@@ -93,8 +97,7 @@ def align(view, data, selected, reference, catalog, pages):
         grid = number(data['grid'], '网格间距', 0.000001, 100000)
         shifts = {}
         for key, item in selected.items():
-            limits = bounds(view, key[0], item, catalog, pages)
-            at = grid_anchor(item, limits)
+            at = grid_anchor(item)
             shifts[key] = tuple(round(new - old, 6) for old, new in zip(at, snap(at, grid)))
         return shifts
     if 'grid' in data:
@@ -164,7 +167,7 @@ def verify_keepouts(layout, changed, catalog):
         for item in layout['placements']:
             if ('placement', item['ref']) in changed and (hits := keepouts.placement(item, layers)):
                 raise ProjectError(f'{item["ref"]} 进入禁止放置元件的区域 {hits[0]}')
-    if any(key[0] in ('track', 'via') for key in changed):
+    if any(key[0] in ('track', 'via', 'pad') for key in changed):
         for shape in board.copper_shapes(layout, catalog):
             if shape.key in changed and (identity := next(keepouts.copper(shape), None)):
                 raise ProjectError(f'{shape.key[1]} 进入禁止{board.KEEPOUT_BLOCKS[shape.key[0]]}的区域 {identity}')

@@ -8,11 +8,13 @@ from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType, qmlRegisterUnc
 from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
 from PySide6.QtQuickControls2 import QQuickStyle
 
-from .canvas import DesignCanvas, LibraryPreview
+from .canvas import DesignCanvas, LibraryPreview, ReferenceCanvas
 from .editor import Workbench
-from .library_canvas import LibraryCanvas
+from .library_canvas import LibraryCanvas, LibraryReferenceCanvas
 from .library_editor import LibraryEditor
+from .panel_layout import PanelLayout
 from .preview_canvas import BoardFace, BoardOrbit
+from .workspace import DocumentLayout
 
 UI = Path(__file__).with_name('ui')
 
@@ -20,16 +22,28 @@ UI = Path(__file__).with_name('ui')
 def create_window(startup=None, *, demo=False, settings=None):
     editor = Workbench(startup, demo=demo, settings=settings)
     qmlRegisterType(DesignCanvas, 'GenCircuit', 1, 0, 'DesignCanvas')
+    qmlRegisterType(ReferenceCanvas, 'GenCircuit', 1, 0, 'ReferenceCanvas')
     qmlRegisterType(LibraryPreview, 'GenCircuit', 1, 0, 'LibraryPreview')
     qmlRegisterType(LibraryCanvas, 'GenCircuit', 1, 0, 'LibraryCanvas')
+    qmlRegisterType(LibraryReferenceCanvas, 'GenCircuit', 1, 0, 'LibraryReferenceCanvas')
     qmlRegisterType(BoardFace, 'GenCircuit', 1, 0, 'BoardFace')
     qmlRegisterType(BoardOrbit, 'GenCircuit', 1, 0, 'BoardOrbit')
+    qmlRegisterUncreatableType(DocumentLayout, 'GenCircuit', 1, 0, 'DocumentLayout', 'Created by GenCircuit')
+    qmlRegisterUncreatableType(PanelLayout, 'GenCircuit', 1, 0, 'PanelLayout', 'Created by GenCircuit')
     qmlRegisterUncreatableType(LibraryEditor, 'GenCircuit', 1, 0, 'LibraryEditor', 'Created by GenCircuit')
     qmlRegisterUncreatableType(Workbench, 'GenCircuit', 1, 0, 'Workbench', 'Created by GenCircuit')
     engine = QQmlApplicationEngine()
     editor.setParent(engine)
-    engine.setInitialProperties({'backend': editor})
+    layout = PanelLayout(settings, engine)
+    engine.setInitialProperties({'backend': editor, 'panelLayout': layout})
     engine.load(QUrl.fromLocalFile(str(UI / 'Main.qml')))
+    if windows := engine.rootObjects():
+        window = windows[0]
+        if sys.platform == 'win32' and QGuiApplication.platformName() == 'windows':
+            from .winframe import NativeFrame
+
+            NativeFrame.install(window)
+        window.show()
     return engine, editor
 
 

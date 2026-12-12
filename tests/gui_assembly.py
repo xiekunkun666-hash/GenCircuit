@@ -91,6 +91,31 @@ def run(output=None):
         click_item(window, 'right-layers')
         click_item(window, 'layer-eye-B.SilkS')
 
+        click_item(window, 'menu-放置')
+        pick_menu_text(window, '线条')
+        click_item(window, 'placeSilkRectangle')
+        click_world(window, canvas, (51, 23))
+        click_world(window, canvas, (56, 26))
+        assert editor.item('silkshape', 'SS1')['shape'] == {'type': 'rect', 'bounds': [51, 23, 56, 26]}
+        click_item(window, 'menu-放置')
+        pick_menu_text(window, '线条')
+        click_item(window, 'placeSilkCircle')
+        click_world(window, canvas, (52, 31))
+        click_world(window, canvas, (54, 31))
+        key(window, Qt.Key.Key_Escape)
+        ring = editor.item('silkshape', 'SS2')
+        assert ring['shape'] == {'type': 'circle', 'center': [52, 31], 'radius': 2} and ring['layer'] == 'B.SilkS'
+        click_world(window, canvas, (52, 31))
+        assert editor.selected is None
+        click_world(window, canvas, (54, 31))
+        assert editor.selected == ('silkshape', 'SS2') and editor.canFlip
+        type_text(window, 'property-shapeRadius', '2.5', True)
+        assert editor.item('silkshape', 'SS2')['shape']['radius'] == 2.5
+        drag(window, canvas, (54.5, 31), (54.5, 33.5))
+        assert editor.item('silkshape', 'SS2')['shape'] == {'type': 'circle', 'center': [52, 33.5], 'radius': 2.5}
+        click_item(window, 'flipButton')
+        assert editor.item('silkshape', 'SS2')['layer'] == 'F.SilkS'
+
         click_item(window, 'menu-导出')
         click_item(window, 'cplMenuItem')
         choose(window, 'placementUnit', 1)

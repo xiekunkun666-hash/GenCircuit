@@ -13,6 +13,7 @@ TYPES = {'polyline': '折线', 'arc': '圆弧', 'bezier': '贝塞尔曲线', 'ci
 STYLES = {'solid': '实线', 'dash': '虚线', 'dot': '点线'}
 CLOSED = ('rect', 'circle', 'ellipse')
 DEFAULTS = {'width': 1.6, 'color': '#344a70', 'style': 'solid', 'fill': None}
+STROKE_RANGE = (0.05, 80)
 POINT_LIMIT = 512
 IMAGE_BYTE_LIMIT = 6 * 1024 * 1024
 IMAGE_SIDE_LIMIT = 4096
@@ -120,5 +121,5 @@ def normalized(graphic):
     fill = values['fill']
     if fill is not None and kind not in CLOSED:
         raise ProjectError('只可填充矩形、圆形或椭形')
-    return {**result, 'width': number(values['width'], '图形线宽', 0.1, 80), 'color': color(values['color']),
+    return {**result, 'width': number(values['width'], '图形线宽', *STROKE_RANGE), 'color': color(values['color']),
             'style': values['style'], 'fill': None if fill is None else color(fill)}

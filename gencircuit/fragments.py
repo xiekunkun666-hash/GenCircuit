@@ -1,6 +1,7 @@
 from copy import deepcopy
+from math import dist
 
-from . import arrange, arraying, board, library, profile, project, schematic
+from . import arrange, arraying, board, library, profile, project, references, schematic, schematic_graphics
 from .validation import ProjectError, angle, array, identifier, lookup, mapping, number, point, title
 
 
@@ -13,13 +14,18 @@ SHEET_OBJECTS = {'part': ('parts', 'ref', ''), 'wire': ('wires', 'id', 'W'), 'la
                  'bus': ('buses', 'id', 'Bus'), 'busentry': ('bus_entries', 'id', 'Entry'),
                  'block': ('blocks', 'id', 'Block'), 'graphic': ('graphics', 'id', 'Graphic')}
 BOARD_OBJECTS = {'placement': ('placements', 'ref', ''), 'track': ('tracks', 'id', 'T'), 'via': ('vias', 'id', 'V'),
+                 'pad': ('pads', 'id', 'Pad'),
                  'cutout': ('cutouts', 'id', 'Cut'), 'pour': ('pours', 'id', 'Pour'), 'keepout': ('keepouts', 'id', 'Keepout'),
                  **{kind: (field, 'id', prefix) for kind, (field, prefix, _, _) in project.SILK_FIELDS.items()}}
 BOARD_RECORDS = {'track': (('net', 'points', 'layer', 'width'), ()), 'via': (('net', 'at', 'diameter', 'drill', 'span'), ()),
+                 'pad': (('net', 'connection', *library.PAD_GEOMETRY), library.PAD_EXTRAS),
                  'cutout': (('shape',), ()), 'pour': (('name', 'shape', 'layer', *project.POUR_CORE_DEFAULTS), project.pours.FILL_DEFAULTS),
                  'keepout': (('name', 'shape', *project.KEEPOUT_DEFAULTS), ()),
                  **{kind: (('layer', *fields, *defaults), ()) for kind, (_, _, fields, defaults) in project.SILK_FIELDS.items()}}
 VIEWS = {'schematic': SHEET_OBJECTS, 'pcb': BOARD_OBJECTS}
+LIBRARY_OBJECTS = {kind: {'graphics': 'id', terminal: 'number'} for kind, terminal in library.TERMINALS.items()}
+CLIPBOARD_VIEWS = (*VIEWS, *LIBRARY_OBJECTS)
+DESIGN_LIBRARY_PAIRS = {'schematic': 'symbol', 'pcb': 'footprint'}
 
 
 def identity(kind, item, field):
@@ -81,7 +87,38 @@ def origin(points):
     return [min(at[axis] for at in coordinates) for axis in (0, 1)]
 
 
-def capture(document, view, objects, sheet_id=None, catalog=None):
+def library_entries(entry, view):
+    for group, field in LIBRARY_OBJECTS[view].items():
+        for item in entry[group]:
+            yield (group, item[field]), item
+
+
+def capture_library(document, view, objects, entry_id):
+    entry = project.find(document['library'][view], 'id', identifier(entry_id, '库条目 ID'))
+    keys = set()
+    for key in array(objects, '选中对象'):
+        group, identity = array(key, '对象类别和 ID', 2)
+        lookup(group, LIBRARY_OBJECTS[view], '库对象类别')
+        keys.add((group, title(identity, '对象 ID', 32)))
+    if not keys:
+        raise ProjectError('请先选择库对象')
+    selected = {key: item for key, item in library_entries(entry, view) if key in keys}
+    if missing := keys - selected.keys():
+        raise ProjectError(f'找不到库对象 {min(missing)[1]}')
+    content, points = {group: [] for group in LIBRARY_OBJECTS[view]}, []
+    for (group, _), item in selected.items():
+        content[group].append(item)
+        points.extend(library.graphic_points(item) if group == 'graphics' else [item['at']])
+    return deepcopy({'format': FORMAT, 'view': view, 'origin': origin(points), 'objects': content})
+
+
+def capture(document, view, objects, sheet_id=None, catalog=None, *, entry_id=None):
+    if view in LIBRARY_OBJECTS:
+        if sheet_id is not None:
+            raise ProjectError('库对象不指定原理图页')
+        return capture_library(document, view, objects, entry_id)
+    if entry_id is not None:
+        raise ProjectError('画布对象不指定库条目')
     section = section_for(document, view, sheet_id)
     selected = targets(section, view, objects)
     if not copyable(view, selected):
@@ -125,9 +162,13 @@ def capture(document, view, objects, sheet_id=None, catalog=None):
     geometry.extend(schematic.anchor_at(pins, mark['anchor']) for name in schematic.MARK_COLLECTIONS.values() for mark in copied[name])
     geometry.extend(item['at'] for field in ('parts', 'blocks', 'texts', 'bus_entries') for item in copied[field])
     geometry.extend(at for field in ('buses', 'graphics') for item in copied[field] for at in item['points'])
+    children = deepcopy(children)
+    for page in (copied, *children):
+        for part in page['parts']:
+            part.pop(references.UID, None)
     data = partial_library(document['library'], [copied, *children])
     return {'format': FORMAT, 'view': view, 'origin': origin(geometry), 'root': copied,
-            'sheets': deepcopy(children), 'library': deepcopy(data)}
+            'sheets': children, 'library': deepcopy(data)}
 
 
 def read(fragment):
@@ -135,21 +176,35 @@ def read(fragment):
     if type(fragment['format']) is not int or fragment['format'] != FORMAT:
         raise ProjectError('不支持的对象剪贴板格式')
     view = fragment['view']
-    lookup(view, VIEWS, '剪贴板类型')
+    lookup(view, dict.fromkeys(CLIPBOARD_VIEWS), '剪贴板类型')
     point(fragment['origin'], '粘贴基准点')
     base = ('format', 'view', 'origin')
+    if view in LIBRARY_OBJECTS:
+        mapping(fragment, '库对象剪贴板', (*base, 'objects'))
+        content = mapping(fragment['objects'], '库对象', LIBRARY_OBJECTS[view])
+        normalized = library.normalized(view, {'id': 'Fragment', 'name': 'Clipboard', **content})
+        if not any(content.values()) or any(content[key] != normalized[key] for key in content):
+            raise ProjectError('剪贴板需要一组规范的库对象')
+        return None, {}
     if view == 'pcb':
         mapping(fragment, 'PCB 剪贴板', (*base, 'objects'))
-        objects = mapping(fragment['objects'], 'PCB 对象', BOARD_RECORDS)
+        optional_kinds = ('silkshape', 'pad')
+        objects = mapping(fragment['objects'], 'PCB 对象', BOARD_RECORDS.keys() - set(optional_kinds), optional_kinds)
         layers = board.copper_layers({'stackup': board.preset_stackup(32)})
         for kind, items in objects.items():
             required, optional = BOARD_RECORDS[kind]
             for item in array(items, 'PCB 对象列表'):
                 mapping(item, 'PCB 对象', ('id', *required), optional)
                 identifier(item['id'], 'PCB 对象 ID')
+                if kind == 'pad':
+                    if project.normalize_pad(item) != item:
+                        raise ProjectError('剪贴板需要规范的焊盘属性')
+                    continue
                 if 'net' in item and (kind != 'pour' or item['net'] is not None):
                     title(item['net'], 'PCB 网络名')
-                if 'shape' in item:
+                if kind == 'silkshape':
+                    project.validate_silk_shape(item)
+                elif 'shape' in item:
                     if project.shape(item['shape'], '轮廓', 0.1) != item['shape']:
                         raise ProjectError('PCB 轮廓须使用规范坐标')
                 if 'at' in item:
@@ -187,11 +242,140 @@ def shift(at, delta):
     return point([at[0] + delta[0], at[1] + delta[1]], '对象坐标')
 
 
+def shift_library(item, delta):
+    if 'points' in item:
+        return {**item, 'points': [shift(at, delta) for at in item['points']]}
+    keys = ('at',) if 'at' in item else ('center',) if 'center' in item else ('start', 'end')
+    return {**item, **{key: shift(item[key], delta) for key in keys}}
+
+
+def translate_library(fragment, delta):
+    return {group: [shift_library(item, delta) for item in items] for group, items in fragment['objects'].items()}
+
+
+def _symbol_graphic(item, index):
+    kind = item['type']
+    points = item['points']
+    geometry = ({'center': points[0], 'radius': dist(*points)} if kind == 'circle' else
+                {'start': points[0], 'end': points[1]} if kind == 'rect' else {'points': points})
+    return library.validate_graphic({'id': item['id'], 'type': kind, 'width': item['width'], **geometry,
+                                     **{key: item[key] for key in library.GRAPHIC_STYLE}}, index, 'symbol')
+
+
+def _library_fragment(header, view, graphics, terminals=()):
+    return {**header, 'view': view, 'objects': {'graphics': graphics, library.TERMINALS[view]: list(terminals)}}
+
+
+def _convert(fragment, target, layer):
+    source = fragment['view']
+    header = {'format': FORMAT, 'origin': fragment['origin']}
+    if DESIGN_LIBRARY_PAIRS.get(source) != target and DESIGN_LIBRARY_PAIRS.get(target) != source:
+        raise ProjectError('请切到同类编辑器，或在原理图与符号、PCB 与封装之间粘贴')
+    if source == 'schematic':
+        root = fragment['root']
+        if fragment['sheets'] or any(root[key] for key in schematic.SHEET_CONTENTS if key != 'graphics'):
+            raise ProjectError('粘贴到符号时，请只复制非电气图形')
+        if any(item['type'] == 'image' for item in root['graphics']):
+            raise ProjectError('符号暂不支持粘贴图片')
+        return _library_fragment(header, target, [_symbol_graphic(item, index) for index, item in enumerate(root['graphics'], 1)])
+    if source == 'symbol':
+        if fragment['objects']['pins']:
+            raise ProjectError('粘贴到原理图时，请只复制图形；引脚可粘贴到另一个符号')
+        root = schematic.new_sheet('P1', '符号图形')
+        for item in fragment['objects']['graphics']:
+            root['graphics'].append(schematic_graphics.normalized({
+                'id': item['id'], 'type': 'polyline' if item['type'] == 'line' else item['type'], 'points': library.graphic_points(item),
+                'width': item['width'], 'color': item.get('color', library.SYMBOL_INK),
+                **{key: item[key] for key in ('style', 'fill') if key in item}}))
+        return {**header, 'view': target, 'root': root, 'sheets': [], 'library': library.empty()}
+    if source == 'pcb':
+        items = fragment['objects']
+        if any(rows for kind, rows in items.items() if kind not in ('silkline', 'silkshape', 'pad')):
+            raise ProjectError('粘贴到封装时，请只复制独立焊盘或丝印线条、矩形、圆形')
+        data = [*items['silkline'], *items.get('silkshape', ())]
+        if len({item['layer'] for item in data}) > 1:
+            raise ProjectError('封装丝印一次只能接收同一层的图形')
+        graphics = []
+        for index, item in enumerate(data, 1):
+            if 'points' in item:
+                geometry = {'type': 'polyline', 'points': item['points']}
+            elif item['shape']['type'] == 'circle':
+                geometry = dict(item['shape'])
+            else:
+                bounds = item['shape']['bounds']
+                geometry = {'type': 'rect', 'start': bounds[:2], 'end': bounds[2:]}
+            graphics.append(library.validate_graphic({'width': item['width'], **geometry}, index, 'footprint'))
+        pads = [library.validate_pad({key: value for key, value in item.items() if key not in ('id', 'net', 'connection')})
+                for item in items.get('pad', ())]
+        used = {pad['number'] for pad in pads}
+        assigned = set()
+        index = 1
+        for pad in pads:
+            if pad['number'] in assigned:
+                while str(index) in used:
+                    index += 1
+                pad['number'] = str(index)
+                used.add(pad['number'])
+            assigned.add(pad['number'])
+        return _library_fragment(header, target, graphics, pads)
+    content = {kind: [] for kind in BOARD_RECORDS}
+    content['pad'] = [project.normalize_pad({'id': f'Pad{index}', 'net': None, 'connection': 'inherit', **item})
+                      for index, item in enumerate(fragment['objects']['pads'], 1)]
+    for item in fragment['objects']['graphics']:
+        common = {'id': item['id'], 'layer': layer or 'F.SilkS', 'width': item['width']}
+        kind = item['type']
+        if kind in ('line', 'polyline'):
+            content['silkline'].append({**common, 'points': library.graphic_points(item)})
+        else:
+            shape = ({'type': kind, 'center': item['center'], 'radius': item['radius']} if kind == 'circle' else
+                     {'type': kind, 'bounds': list(profile.edge_bounds(item['start'], item['end']))})
+            content['silkshape'].append({**common, 'shape': project.silk_shape(shape)})
+    return {**header, 'view': target, 'objects': content}
+
+
+def prepare(fragment, target=None, layer=None):
+    catalog, pages = read(fragment)
+    source = fragment['view']
+    view = source if target is None else target
+    lookup(view, dict.fromkeys(CLIPBOARD_VIEWS), '目标编辑器')
+    if layer is not None and source == 'footprint' and view == 'pcb':
+        lookup(layer, board.SILK_LAYERS, '目标丝印层')
+    elif layer is not None:
+        raise ProjectError('只有从封装向 PCB 粘贴时才指定丝印层')
+    if view != source:
+        fragment = _convert(fragment, view, layer)
+        catalog, pages = read(fragment)
+    return fragment, catalog, pages
+
+
+def insert_library(document, fragment, entry_id, delta):
+    view = fragment['view']
+    entry = project.find(document['library'][view], 'id', identifier(entry_id, '目标库条目 ID'))
+    groups = translate_library(fragment, delta)
+    for group, items in groups.items():
+        destination = entry[group]
+        if group == 'graphics':
+            for item in items:
+                destination.append({**item, 'id': project.next_id(destination, 'G')})
+        else:
+            taken = {item['number'] for item in destination}
+            reserved = taken.union(item['number'] for item in items)
+            next_number = 1
+            for item in items:
+                if item['number'] in taken:
+                    while str(next_number) in reserved:
+                        next_number += 1
+                    item['number'] = str(next_number)
+                    next_number += 1
+                destination.append(item)
+    return library.validate(document['library'])
+
+
 def map_board(item, map_at, turn=0):
     if 'at' in item:
         item['at'] = map_at(item['at'])
-        if turn and 'rotation' in item:
-            item['rotation'] = (item['rotation'] + turn) % 360
+        if turn and ('rotation' in item or 'number' in item):
+            item['rotation'] = round((item.get('rotation', 0) + turn) % 360, 6)
     elif 'points' in item:
         item['points'] = [map_at(at) for at in item['points']]
     else:
@@ -238,10 +422,14 @@ def merge_library(existing, added):
     return library.validate(existing)
 
 
-def insert_fragment(document, destination, fragment, catalog, pages, map_at, turn=0):
+def insert_fragment(document, destination, fragment, catalog, pages, map_at, turn=0, *, inherit_net=False):
     view = fragment['view']
     if view == 'pcb':
-        nets = {net['name'] for net in destination['nets']}
+        nets = board.net_names(destination)
+        infer = inherit_net and nets and any(item['net'] is None for item in fragment['objects'].get('pad', ()))
+        source_board = {**destination, 'pours': tuple(destination['pours'])} if infer else None
+        conductors = tuple(board.copper_shapes(source_board, catalog)) if infer else None
+        fills = board.fill_pours(source_board, conductors, catalog) if infer and source_board['pours'] else {}
         for kind, items in fragment['objects'].items():
             collection, _, prefix = BOARD_OBJECTS[kind]
             for source in items:
@@ -250,6 +438,14 @@ def insert_fragment(document, destination, fragment, catalog, pages, map_at, tur
                     raise ProjectError(f'目标 PCB 没有网络 {item["net"]}')
                 map_board(item, map_at, turn)
                 item['id'] = project.next_id(destination[collection], prefix)
+                if kind == 'pad':
+                    item = project.normalize_pad(item)
+                    if infer and item['net'] is None:
+                        pad = library.make_pad(item)
+                        layers = board.pad_layers(pad, board.copper_layers(destination))
+                        hits = board.nets_at(source_board, pad.at, layers, catalog, conductors, fills)
+                        if len(hits) == 1:
+                            item['net'] = next(iter(hits))
                 destination[collection].append(item)
         return catalog
 
@@ -274,6 +470,8 @@ def insert_fragment(document, destination, fragment, catalog, pages, map_at, tur
             item = deepcopy(source)
             if kind == 'part':
                 item['ref'] = project.next_id(reserved_parts, catalog.symbols[item['symbol']].prefix, 'ref')
+                item[references.UID] = references.new_uid(diagram)
+                item.pop(references.PENDING, None)
                 reserved_parts.append(item)
                 object_ids[kind, original] = item['ref']
             elif kind == 'noconnect':
@@ -294,13 +492,19 @@ def insert_fragment(document, destination, fragment, catalog, pages, map_at, tur
     return catalog
 
 
-def paste(document, fragment, delta, sheet_id, catalog):
-    _, pages = read(fragment)
+def paste(document, fragment, delta, sheet_id, catalog, *, target=None, entry_id=None, layer=None):
+    fragment, _, pages = prepare(fragment, target, layer)
     view = fragment['view']
+    if view in LIBRARY_OBJECTS:
+        if sheet_id is not None:
+            raise ProjectError('库对象不指定原理图页')
+        return insert_library(document, fragment, entry_id, delta)
+    if entry_id is not None:
+        raise ProjectError('画布对象不指定库条目')
     destination = section_for(document, view, sheet_id)
     if view == 'schematic':
         catalog = merge_library(document['library'], fragment['library'])
-    return insert_fragment(document, destination, fragment, catalog, pages, lambda at: shift(at, delta))
+    return insert_fragment(document, destination, fragment, catalog, pages, lambda at: shift(at, delta), inherit_net=True)
 
 
 def array_source(document, view, objects, sheet_id, catalog):
@@ -343,13 +547,13 @@ def array_size(fragment, placements, repetitions):
 def linked_copies(document, layout, placements, replicas, catalog):
     diagram = document['schematic']
     sheets = diagram['sheets']
-    originals = {part['ref']: part for part in schematic.all_parts(diagram)}
-    reserved = {*originals, *(place['ref'] for place in layout['placements']), *(ref for net in layout['nets'] for ref, _ in net['pins'])}
+    originals = {part[references.UID]: part for part in schematic.all_parts(diagram)}
+    reserved = references.occupied(diagram, layout)
     sources = []
     for place in placements:
-        part = originals.get(place['ref'])
-        if part is None or part['footprint'] != place['footprint']:
-            raise ProjectError(f'{place["ref"]} 的封装与原理图不同，请先更新 PCB')
+        part = originals.get(place[references.UID])
+        if part is None or any(part[field] != place.get(field) for field in references.COMPONENT_FIELDS):
+            raise ProjectError(f'{place["ref"]} 的器件与原理图不同，请先同步变更')
         sources.append((place, part))
     identity = project.next_id(sheets, 'P')
     page = schematic.new_sheet(identity, f'PCB 阵列 · {identity}')
@@ -367,8 +571,12 @@ def linked_copies(document, layout, placements, replicas, catalog):
             reserved.add(ref)
             row, column = divmod(cell * len(sources) + index, 12)
             at = point((column * pitch[0], row * pitch[1]), '阵列原理图坐标')
-            page['parts'].append({**part, 'ref': ref, 'at': at})
-            clone = {**place, 'ref': ref}
+            uid = references.new_uid(diagram)
+            copied_part = {**part, 'ref': ref, 'at': at, references.UID: uid}
+            copied_part.pop(references.PENDING, None)
+            page['parts'].append(copied_part)
+            clone = {**place, 'ref': ref, references.UID: uid}
+            clone.pop(references.PENDING, None)
             map_board(clone, replica.map, replica.rotation)
             layout['placements'].append(clone)
     sheets.append(page)
@@ -453,7 +661,8 @@ def change(document, operation, data, catalog):
     sheet_id = data.get('sheet')
     delta = point(data['offset'], '坐标偏移') if 'offset' in data else None
     if operation == 'selection.paste':
-        return paste(document, data['fragment'], delta, sheet_id, catalog)
+        return paste(document, data['fragment'], delta, sheet_id, catalog,
+                     target=data.get('view'), entry_id=data.get('entry'), layer=data.get('layer'))
     view = data.get('view', 'schematic')
     if operation == 'selection.duplicate':
         fragment = capture(document, view, data['objects'], data.get('source', sheet_id), catalog)

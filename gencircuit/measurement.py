@@ -1,10 +1,11 @@
 from dataclasses import dataclass
 import math
 
-from shapely.geometry import box
+from shapely.geometry import Point, box
+from shapely.ops import nearest_points
 from shapely.strtree import STRtree
 
-from . import board, profile
+from . import board, pours, profile
 from .geometry import distance, project_point
 from .placement import UNITS
 from .validation import ProjectError
@@ -54,11 +55,6 @@ def radial(center, at, radius, fallback=(1, 0)):
     return center[0] + radius * direction[0], center[1] + radius * direction[1]
 
 
-def rect_edge(limits, at):
-    return min((project_point(at, start, end) for start, end in profile.edges(profile.vertices(profile.rectangle(limits)))),
-               key=lambda candidate: distance(at, candidate))
-
-
 def profile_targets(layout):
     for kind, identity, shape in [('outline', '', layout['outline']),
                                   *(('cutout', item['id'], item['shape']) for item in layout['cutouts'])]:
@@ -91,10 +87,11 @@ def target_options(shape, at, margin):
                     options.insert(0, ('顶点', endpoint))
             options[:-1] = sorted(options[:-1], key=lambda entry: distance(at, entry[1]))
         return distance(at, edge), options
-    if shape.rectangle is not None:
-        left, top, right, bottom = shape.limits
-        gap = distance(at, (max(left, min(right, at[0])), max(top, min(bottom, at[1]))))
-        edge = rect_edge(shape.limits, at)
+    if shape.corners:
+        copper = pours.copper_area(shape)
+        point = Point(at)
+        gap = copper.distance(point)
+        edge = tuple(nearest_points(copper.boundary, point)[0].coords[0])
     else:
         gap = max(0, gap - shape.radius)
         length = distance(shape.start, shape.end)
@@ -107,7 +104,8 @@ def target_options(shape, at, margin):
         vertices = sorted({shape.start, shape.end}, key=lambda candidate: (distance(at, candidate), candidate))
         options[:0] = [('端点', candidate) for candidate in vertices if distance(at, candidate) <= margin / 2]
     if shape.drill:
-        options.append(('孔边', radial(shape.center, at, shape.drill / 2)))
+        hole_axis = project_point(at, *shape.drill_path) if shape.drill_path else shape.center
+        options.append(('孔边', radial(hole_axis, at, shape.drill / 2)))
     return gap, options
 
 

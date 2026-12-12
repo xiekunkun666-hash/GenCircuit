@@ -1,16 +1,23 @@
 from copy import deepcopy
 
-from . import board, bus, library, pours, profile, region_layout, schematic, schematic_graphics
+from . import annotation, board, bus, layout_transfer, library, pours, profile, references, region_layout, schematic, schematic_graphics
 from .geometry import distance, point_segment_distance
 from .validation import ProjectError, angle, array, identifier, lookup, mapping, number, point, title, unique
 
-FORMAT = 8
+FORMAT = 12
 READABLE_FORMATS = tuple(range(1, FORMAT + 1))
 PCB_V2_FIELDS = ('outline', 'cutouts', 'stackup', 'placements', 'nets', 'tracks', 'vias', 'rules')
 PCB_REGION_FIELDS = ('pours', 'keepouts', 'net_classes')
+PCB_PAD_FIELDS = ('pads', 'local_nets')
+PAD_DEFAULTS = {'size': (1.8, 1.8), 'shape': 'circle', 'side': 'F.Cu', 'drill': 0.8, 'number': '1',
+                'net': None, 'connection': 'inherit'}
+PAD_CONNECTIONS = {'inherit': '跟随铺铜', 'solid': '直连', 'thermal': '热焊', 'none': '不连接'}
 SILK_FIELDS = {'silkline': ('silk_lines', 'SL', ('points',), {'width': 0.2}),
-               'silktext': ('silk_texts', 'ST', ('at', 'text'), {'size': 1.5, 'rotation': 0})}
+               'silktext': ('silk_texts', 'ST', ('at', 'text'), {'size': 1.5, 'rotation': 0}),
+               'silkshape': ('silk_shapes', 'SS', ('shape',), {'width': 0.2})}
 PCB_SILK_FIELDS = tuple(config[0] for config in SILK_FIELDS.values())
+PCB_V6_SILK_FIELDS = ('silk_lines', 'silk_texts')
+SILK_SHAPE_TYPES = ('rect', 'circle')
 POUR_CORE_DEFAULTS = {'net': None, 'priority': 0, 'keep_islands': False, 'connection': 'solid', 'thermal_gap': 0.3, 'spoke_width': 0.3}
 POUR_DEFAULTS = {**POUR_CORE_DEFAULTS, **pours.FILL_DEFAULTS}
 POUR_CONNECTIONS = {'solid': '直连', 'thermal': '热焊盘'}
@@ -22,10 +29,10 @@ PORT_SLOT_LIMIT = 3000
 def blank(name='未命名工程'):
     return {'format': FORMAT, 'name': title(name, '工程名称'), 'revision': 0,
             'library': library.empty(),
-            'schematic': {'sheets': [schematic.new_sheet()], 'global_labels': True},
+            'schematic': {'sheets': [schematic.new_sheet()], 'global_labels': True, references.COUNTER: 1},
             'pcb': {'outline': profile.rectangle([0, 0, 50, 35]), 'cutouts': [], 'stackup': board.preset_stackup(),
                     'placements': [], 'nets': [], 'tracks': [], 'vias': [], 'rules': dict(board.DEFAULT_RULES),
-                    **{field: [] for field in (*PCB_REGION_FIELDS, *PCB_SILK_FIELDS)}}}
+                    **{field: [] for field in (*PCB_REGION_FIELDS, *PCB_SILK_FIELDS, *PCB_PAD_FIELDS)}}}
 
 
 def label_name(value):
@@ -96,6 +103,19 @@ def shape(value, field, minimum, legacy=False):
     return contour
 
 
+def silk_shape(value):
+    if not isinstance(value, dict) or value.get('type') not in SILK_SHAPE_TYPES:
+        raise ProjectError('丝印图形须为矩形或圆形')
+    minimum = 0.000002 if value['type'] == 'circle' else 0.000001
+    return shape(value, '丝印图形', minimum)
+
+
+def validate_silk_shape(item):
+    if silk_shape(item['shape']) != item['shape']:
+        raise ProjectError('丝印图形须使用规范坐标')
+    number(item['width'], '丝印线宽 (mm)', 0.01, 20)
+
+
 def stackup(value):
     mapping(value, '物理叠层', ('copper', 'dielectric'))
     count = len(array(value['copper'], '铜厚列表'))
@@ -155,7 +175,7 @@ def region_layers(value, layers, field):
 def region_blocks(value):
     choices = array(value, '禁止项')
     if not choices or any(not isinstance(item, str) or item not in board.KEEPOUT_BLOCKS for item in choices):
-        raise ProjectError('请选择至少一项禁止对象：走线、过孔、铺铜或元件')
+        raise ProjectError('请选择至少一项禁止对象：走线、过孔、铺铜、元件或焊盘')
     unique(choices, '禁止项')
     return [kind for kind in board.KEEPOUT_BLOCKS if kind in choices]
 
@@ -232,8 +252,9 @@ def migrate(document):
         saved_sheet = mapping(root['schematic'], '旧版原理图', ('parts', 'wires', 'labels'))
         root['schematic'] = {'sheets': [{**schematic.new_sheet(), **saved_sheet}], 'global_labels': True}
     else:
-        diagram = mapping(root['schematic'], '旧版原理图', ('sheets', 'global_labels'))
-        sheet_fields = ('next_port_slot', *schematic.HIERARCHY_CONTENTS) if version == 7 else schematic.LEGACY_CONTENTS
+        diagram = mapping(root['schematic'], '旧版原理图', ('sheets', 'global_labels'), (references.COUNTER,))
+        sheet_fields = (('next_port_slot', *schematic.SHEET_CONTENTS) if version >= 8 else
+                        ('next_port_slot', *schematic.HIERARCHY_CONTENTS) if version == 7 else schematic.LEGACY_CONTENTS)
         root['schematic'] = {**diagram, 'sheets': [
             {**schematic.new_sheet(), **mapping(sheet, '旧版图页', ('id', 'name', *sheet_fields))}
             for sheet in array(diagram['sheets'], '图页列表')]}
@@ -241,7 +262,7 @@ def migrate(document):
     if version >= 3:
         pcb_fields = (*pcb_fields, *PCB_REGION_FIELDS)
     if version >= 6:
-        pcb_fields = (*pcb_fields, *PCB_SILK_FIELDS)
+        pcb_fields = (*pcb_fields, *(PCB_SILK_FIELDS if version >= 11 else PCB_V6_SILK_FIELDS))
     layout = dict(mapping(root['pcb'], '旧版 PCB', pcb_fields))
     if version == 1:
         array(layout['outline'], '旧版板框', 4)
@@ -251,9 +272,34 @@ def migrate(document):
     if version < 3:
         layout.update({field: [] for field in PCB_REGION_FIELDS})
     if version < 6:
-        layout['placements'] = [{**mapping(place, '旧版封装', ('ref', 'footprint', 'at', 'rotation')), 'side': 'top'}
+        layout['placements'] = [{**mapping(place, '旧版封装', ('ref', 'footprint', 'at', 'rotation'),
+                                          (references.UID, references.PENDING, 'symbol', 'value')), 'side': 'top'}
                                 for place in array(layout['placements'], '封装列表')]
-        layout.update({field: [] for field in PCB_SILK_FIELDS})
+        layout.update({field: [] for field in PCB_V6_SILK_FIELDS})
+    layout.setdefault('silk_shapes', [])
+    layout.update({field: [] for field in PCB_PAD_FIELDS})
+    if version >= 10:
+        return {**root, 'format': FORMAT, 'pcb': layout}
+    migrated_parts = {}
+    for sheet in root['schematic']['sheets']:
+        migrated = []
+        for part in array(sheet['parts'], '旧版元件列表'):
+            mapping(part, '旧版元件', ('ref', 'symbol', 'footprint', 'value', 'at', 'rotation'), (references.PENDING, references.UID))
+            ref = identifier(part['ref'], '位号')
+            updated = {references.UID: references.legacy_uid(ref), **part}
+            migrated.append(updated)
+            migrated_parts[ref] = updated
+        sheet['parts'] = migrated
+    migrated_places = []
+    for place in array(layout['placements'], '旧版封装列表'):
+        mapping(place, '旧版封装', ('ref', 'footprint', 'at', 'rotation', 'side'), (references.UID, references.PENDING, 'symbol', 'value'))
+        ref = identifier(place['ref'], '位号')
+        source = migrated_parts.get(ref, {})
+        migrated_places.append({references.UID: source.get(references.UID, references.legacy_uid(ref)),
+                                **{key: source[key] for key in ('symbol', 'value') if key in source}, **place})
+    layout['placements'] = migrated_places
+    root['schematic'].setdefault(references.COUNTER, references.next_serial(
+        item[references.UID] for item in (*migrated_parts.values(), *migrated_places)))
     return {**root, 'format': FORMAT, 'pcb': layout}
 
 
@@ -330,13 +376,13 @@ def validate_buses(sheet):
 
 def validate_sheet(sheet, catalog, pages):
     for part in array(sheet['parts'], '元件列表'):
-        mapping(part, '元件', ('ref', 'symbol', 'footprint', 'value', 'at', 'rotation'))
+        mapping(part, '元件', ('ref', 'symbol', 'footprint', 'value', 'at', 'rotation'), (references.PENDING, references.UID))
         identifier(part['ref'], '位号')
+        references.validate_pending(part)
         lookup(part['symbol'], catalog.symbols, '器件')
         if part['footprint'] not in catalog.choices[part['symbol']]:
             raise ProjectError(f'{part["ref"]} 的封装与符号不匹配')
-        if not isinstance(part['value'], str) or len(part['value']) > 120 or any(not char.isprintable() for char in part['value']):
-            raise ProjectError('元件值必须是最长 120 字符的单行文字')
+        component_value(part['value'])
         point(part['at'], '元件坐标')
         angle(part['rotation'])
     unique([part['ref'] for part in sheet['parts']], '元件位号')
@@ -382,7 +428,7 @@ def validate_sheet(sheet, catalog, pages):
 
 
 def validate_diagram(diagram, catalog):
-    mapping(diagram, '原理图', ('sheets', 'global_labels'))
+    mapping(diagram, '原理图', ('sheets', 'global_labels'), (references.COUNTER,))
     if type(diagram['global_labels']) is not bool:
         raise ProjectError('global_labels 必须是布尔值')
     sheets = array(diagram['sheets'], '图页列表')
@@ -396,6 +442,20 @@ def validate_diagram(diagram, catalog):
     return pages
 
 
+def component_value(value):
+    if not isinstance(value, str) or len(value) > 120 or any(not char.isprintable() for char in value):
+        raise ProjectError('元件值必须是最长 120 字符的单行文字')
+    return value
+
+
+def normalize_pad(item):
+    mapping(item, '独立焊盘', ('id', 'net', 'connection', *library.PAD_GEOMETRY), library.PAD_EXTRAS)
+    geometry = library.validate_pad({key: item[key] for key in (*library.PAD_GEOMETRY, *library.PAD_EXTRAS) if key in item})
+    net = None if item['net'] is None else title(item['net'], '网络名')
+    return {'id': identifier(item['id'], '焊盘 ID'), 'net': net,
+            'connection': lookup(item['connection'], PAD_CONNECTIONS, '焊盘连接方式'), **geometry}
+
+
 def validate(project, catalog=None):
     mapping(project, '工程', ('format', 'name', 'revision', 'schematic', 'pcb', 'library'))
     if type(project['format']) is not int or project['format'] != FORMAT:
@@ -405,7 +465,9 @@ def validate(project, catalog=None):
     title(project['name'], '工程名称')
     catalog = library.validate(project['library']) if catalog is None else catalog
     validate_diagram(project['schematic'], catalog)
-    layout = mapping(project['pcb'], 'PCB', (*PCB_V2_FIELDS, *PCB_REGION_FIELDS, *PCB_SILK_FIELDS))
+    part_ids = [identifier(item.get(references.UID), '原理图元件 ID') for item in schematic.all_parts(project['schematic'])]
+    unique(part_ids, '原理图元件 ID')
+    layout = mapping(project['pcb'], 'PCB', (*PCB_V2_FIELDS, *PCB_REGION_FIELDS, *PCB_SILK_FIELDS, *PCB_PAD_FIELDS))
     outline = profile.Boundary(shape(layout['outline'], '板框', 1))
     stackup(layout['stackup'])
     layers = board.copper_layers(layout)
@@ -423,13 +485,24 @@ def validate(project, catalog=None):
     for rule, value in rules.items():
         number(value, rule, 0.01, 20)
     for place in array(layout['placements'], '封装列表'):
-        mapping(place, '封装', ('ref', 'footprint', 'at', 'rotation', 'side'))
+        mapping(place, '封装', ('ref', 'footprint', 'at', 'rotation', 'side', references.UID), (references.PENDING, 'symbol', 'value'))
         identifier(place['ref'], '位号')
+        identifier(place[references.UID], 'PCB 元件 ID')
+        references.validate_pending(place)
         lookup(place['footprint'], catalog.footprints, '封装')
+        if 'symbol' in place:
+            lookup(place['symbol'], catalog.symbols, '器件')
+        if 'value' in place:
+            component_value(place['value'])
         point(place['at'], '封装坐标')
         angle(place['rotation'])
         lookup(place['side'], board.PLACEMENT_SIDES, '封装面别')
     unique([place['ref'] for place in layout['placements']], '封装位号')
+    place_ids = [place[references.UID] for place in layout['placements']]
+    unique(place_ids, 'PCB 元件 ID')
+    counter = project['schematic'].get(references.COUNTER)
+    if type(counter) is not int or not references.next_serial((*part_ids, *place_ids)) <= counter <= 10**12:
+        raise ProjectError('下一个元件 ID 的编号无效')
     for kind, (collection, _, fields, defaults) in SILK_FIELDS.items():
         for item in array(layout[collection], '丝印列表'):
             mapping(item, '丝印', ('id', 'layer', *fields, *defaults))
@@ -438,6 +511,8 @@ def validate(project, catalog=None):
             if kind == 'silkline':
                 track_points(item['points'], '丝印折线', 512)
                 number(item['width'], '丝印线宽 (mm)', 0.01, 20)
+            elif kind == 'silkshape':
+                validate_silk_shape(item)
             else:
                 point(item['at'], '丝印文本坐标')
                 if title(item['text'], '丝印文本') != item['text']:
@@ -456,7 +531,14 @@ def validate(project, catalog=None):
                 raise ProjectError(f'{ref}.{pad} 不能属于多个 PCB 网络')
             all_pins.add((ref, pad))
     unique([net['name'] for net in layout['nets']], 'PCB 网络名')
-    validate_regions(layout, layers, {net['name'] for net in layout['nets']})
+    local = array(layout['local_nets'], 'PCB 本地网络列表')
+    if any(label_name(name) != name for name in local):
+        raise ProjectError('PCB 本地网络名首尾不能有空格')
+    unique(local, 'PCB 本地网络名')
+    validate_regions(layout, layers, board.net_names(layout))
+    for pad in array(layout['pads'], '独立焊盘列表'):
+        if normalize_pad(pad) != pad:
+            raise ProjectError('独立焊盘须使用规范的尺寸、坐标和开口设置')
     for track in array(layout['tracks'], '走线列表'):
         mapping(track, '走线', ('id', 'net', 'layer', 'width', 'points'))
         identifier(track['id'], '走线 ID')
@@ -476,7 +558,7 @@ def validate(project, catalog=None):
             raise ProjectError(f'过孔 {via["id"]}：{error}') from error
         if number(via['drill'], '过孔孔径', 0.05, 10) >= number(via['diameter'], '过孔外径', 0.1, 20):
             raise ProjectError('过孔外径必须大于孔径')
-    for items in (layout['tracks'], layout['vias'], layout['cutouts'],
+    for items in (layout['tracks'], layout['vias'], layout['cutouts'], layout['pads'],
                   *(layout[field] for field in (*PCB_REGION_FIELDS, *PCB_SILK_FIELDS))):
         unique([item['id'] for item in items], '对象 ID')
     return project
@@ -528,49 +610,66 @@ def arrange(footprint, layout, occupied, outer, cutouts, keepouts, catalog):
     return [round(outer_x, 6), round(start_y, 6)]
 
 
-def sync(diagram, layout, catalog=library.BUILTIN):
-    nets, issues, _ = schematic.analyze(diagram, catalog=catalog)
-    for issue in issues:
-        if issue['severity'] == 'error':
-            raise ProjectError(f'{issue["sheet"]}：{issue["message"]}')
-    parts = schematic.all_parts(diagram)
-    existing = {place['ref']: place for place in layout['placements']}
-    occupied = [board.footprint_bounds({**place, 'footprint': part['footprint']}, catalog)
-                for part in parts if (place := existing.get(part['ref'])) is not None]
-    outer = profile.Boundary(layout['outline'])
-    cutouts = [profile.Boundary(cutout['shape']) for cutout in layout['cutouts']]
-    keepouts = board.Keepouts(layout, catalog)
-    placements = []
-    for part in parts:
-        place = existing.get(part['ref'])
-        if place is None:
-            at = arrange(part['footprint'], layout, occupied, outer, cutouts, keepouts, catalog)
-            place = {'ref': part['ref'], 'at': at, 'rotation': 0, 'side': 'top', 'footprint': part['footprint']}
-            occupied.append(board.footprint_bounds(place, catalog))
-        placements.append({**place, 'footprint': part['footprint']})
-    old_names = {tuple(sorted(map(tuple, net['pins']))): net['name'] for net in layout['nets']}
-    renames = {old_names[key]: net['name'] for net in nets if (key := tuple(map(tuple, net['pins']))) in old_names}
-    reassign_net_references(layout, renames, nets)
-    layout['placements'], layout['nets'] = placements, nets
-
-
-def reassign_net_references(layout, renames, nets):
-    for conductor in (*layout['tracks'], *layout['vias'], *layout['pours']):
-        conductor['net'] = renames.get(conductor['net'], conductor['net'])
+def reassign_net_references(layout, renames, nets, *, update_copper=True):
+    renames = {old: new for old, new in renames.items() if old not in layout['local_nets']}
+    if update_copper and renames:
+        conductors = copper_records(layout)
+        unaffected = {item['net'] for item in conductors} - renames.keys()
+        if collisions := unaffected & set(renames.values()):
+            raise ProjectError(f'PCB 有旧铜对象使用网络 {min(collisions)}，请先处理旧走线、过孔、铺铜或焊盘')
+        for conductor in conductors:
+            conductor['net'] = renames.get(conductor['net'], conductor['net'])
     owners = {net: group['id'] for group in layout['net_classes'] for net in group['nets']}
     claimed = {new: owners[old] for old, new in renames.items() if old in owners}
     for old, group in owners.items():
         if old not in renames:
             claimed.setdefault(old, group)
+    names = dict.fromkeys([*(net['name'] for net in nets), *layout['local_nets']])
     for group in layout['net_classes']:
-        group['nets'] = [net['name'] for net in nets if claimed.get(net['name']) == group['id']]
+        group['nets'] = [name for name in names if claimed.get(name) == group['id']]
+
+
+def copper_records(layout):
+    return (*layout['tracks'], *layout['vias'], *layout['pours'], *layout['pads'])
+
+
+def change_local_net(layout, action, data):
+    name = label_name(data['name'])
+    local = layout['local_nets']
+    if action == 'add':
+        if name in board.net_names(layout):
+            raise ProjectError(f'网络 {name} 已存在')
+        local.append(name)
+        return
+    if name not in local:
+        raise ProjectError(f'PCB 本地网络 {name} 不存在')
+    synced = any(net['name'] == name for net in layout['nets'])
+    conductors = [item for item in copper_records(layout) if item['net'] == name]
+    groups = [group for group in layout['net_classes'] if name in group['nets']]
+    if action == 'remove':
+        if not synced and (conductors or groups):
+            raise ProjectError(f'网络 {name} 仍在使用，请先更改铜对象和网络类')
+        local.remove(name)
+        return
+    target = label_name(data['new_name'])
+    if target == name:
+        return
+    if synced:
+        raise ProjectError(f'网络 {name} 已和同名原理图网络相连，请在原理图改名')
+    if target in board.net_names(layout) or any(item['net'] == target for item in copper_records(layout)):
+        raise ProjectError(f'PCB 里已有铜对象或网络使用名称 {target}')
+    local[local.index(name)] = target
+    for item in conductors:
+        item['net'] = target
+    for group in groups:
+        group['nets'] = [target if net == name else net for net in group['nets']]
 
 
 def change_copper_region(layout, kind, action, data):
     if kind == 'pour':
         collection, field, prefix = layout['pours'], '铺铜', 'Pour'
         defaults = {**POUR_DEFAULTS, 'layer': 'F.Cu'}
-        if data.get('net') is not None and not any(net['name'] == data['net'] for net in layout['nets']):
+        if data.get('net') is not None and title(data['net'], '网络名') not in board.net_names(layout):
             raise ProjectError(f'PCB 中找不到网络 {data["net"]}，请更新 PCB')
     else:
         collection, field, prefix = layout['keepouts'], '禁区', 'Keepout'
@@ -603,7 +702,7 @@ def change_copper_region(layout, kind, action, data):
 
 
 SHEET_OPERATIONS = {
-    'part.add': (('symbol', 'at'), ('ref', 'value', 'footprint', 'rotation')),
+    'part.add': (('symbol', 'at'), ('ref', 'value', 'footprint', 'rotation', references.PENDING)),
     'part.update': (('ref',), ('at', 'value', 'footprint', 'rotation')),
     'part.remove': (('ref',), ()),
     'wire.add': (('points',), ('id',)), 'wire.remove': (('id',), ()),
@@ -631,7 +730,7 @@ OPERATIONS = {
     'schematic.settings': (('global_labels',), ()),
     **library.OPERATIONS,
     **{op: (required, (*optional, 'sheet')) for op, (required, optional) in SHEET_OPERATIONS.items()},
-    'selection.paste': (('fragment', 'offset'), ('sheet',)),
+    'selection.paste': (('fragment', 'offset'), ('sheet', 'view', 'entry', 'layer')),
     'selection.duplicate': (('objects', 'offset'), ('view', 'source', 'sheet')),
     'selection.array': (('objects', 'pattern'), ('view', 'sheet')),
     'selection.move': (('objects', 'offset'), ('view', 'sheet')),
@@ -639,9 +738,13 @@ OPERATIONS = {
     'selection.distribute': (('objects', 'mode'), ('view', 'sheet', 'spacing')),
     'selection.properties': (('objects', 'fields'), ('view', 'sheet')),
     'selection.remove': (('objects',), ('view', 'sheet')),
-    'search.replace': (('query', 'replacement'), ('target',)),
+    'search.replace': (('query', 'replacement'), ('target', 'local')),
+    'designator.assign': (annotation.REQUIRED, annotation.OPTIONAL),
+    'designator.rename': (('ref', 'new_ref'), ('view',)),
+    'sync.apply': (('target', 'preview', 'changes'), ('update_track_nets',)),
     'pcb.sync': ((), ()), 'pcb.outline': (('outline',), ()), 'pcb.rules': (('rules',), ()),
     'pcb.stackup': ((), ('count', 'thickness', 'stackup')),
+    'pcb.net.add': (('name',), ()), 'pcb.net.rename': (('name', 'new_name'), ()), 'pcb.net.remove': (('name',), ()),
     'cutout.add': (('shape',), ('id',)), 'cutout.update': (('id', 'shape'), ()), 'cutout.remove': (('id',), ()),
     'pour.add': (('shape',), ('id', 'name', 'layer', *POUR_DEFAULTS)),
     'pour.update': (('id',), ('name', 'shape', 'layer', *POUR_DEFAULTS)), 'pour.remove': (('id',), ()),
@@ -650,12 +753,16 @@ OPERATIONS = {
     'netclass.add': (('name',), ('id', *NET_CLASS_FIELDS[1:])),
     'netclass.update': (('id',), NET_CLASS_FIELDS), 'netclass.remove': (('id',), ()),
     'pcb.place': (('ref',), ('at', 'rotation', 'side')), 'pcb.remove': (('ref',), ()),
+    'pcb.component.update': (('ref',), references.COMPONENT_FIELDS),
     'pcb.place_region': (('refs', 'bounds'), ('spacing', 'grid')),
+    'pcb.transfer_layout': (layout_transfer.REQUIRED, layout_transfer.OPTIONAL),
     'pcb.flip': (('kind', 'id'), ()),
     **{f'{kind}.{action}': (required, optional)
        for kind, (_, _, fields, defaults) in SILK_FIELDS.items()
        for action, required, optional in (('add', fields, ('id', 'layer', *defaults)),
                                           ('update', ('id',), ('layer', *fields, *defaults)), ('remove', ('id',), ()))},
+    'pad.add': (('at',), ('id', *PAD_DEFAULTS, *library.PAD_EXTRAS)),
+    'pad.update': (('id',), ('at', *PAD_DEFAULTS, *library.PAD_EXTRAS)), 'pad.remove': (('id',), ()),
     'track.add': (('net', 'layer', 'points'), ('id', 'width')),
     'track.update': (('id',), ('width', 'layer', 'net', 'points')), 'track.remove': (('id',), ()),
     'via.add': (('net', 'at'), ('id', 'diameter', 'drill', 'span')),
@@ -669,6 +776,108 @@ def remap_anchors(sheet, replace):
     for collection in schematic.MARK_COLLECTIONS.values():
         for mark in sheet[collection]:
             mark['anchor'] = replace(mark['anchor'])
+
+
+def board_rename_plan(layout, names):
+    occupied = {*(item['ref'] for item in layout['placements']), *(ref for net in layout['nets'] for ref, _ in net['pins'])}
+    unique([names.get(ref, ref) for ref in occupied], '修改后的 PCB 位号')
+    nets, renames = [], {}
+    for net in layout['nets']:
+        name, pins = net['name'], net['pins']
+        if not any(ref in names for ref, _ in pins):
+            nets.append(net)
+            continue
+        updated = sorted([names.get(ref, ref), pad] for ref, pad in pins)
+        new_name = 'N$' + '.'.join(updated[0]) if name.startswith('N$') and '/' not in name else name
+        if new_name != name:
+            renames[name] = new_name
+        nets.append({'name': new_name, 'pins': updated})
+    unique([net['name'] for net in nets], '修改后的 PCB 网络名')
+    current = {net['name'] for net in layout['nets']}
+    stale = {item['net'] for field in ('tracks', 'vias', 'pours') for item in layout[field]} - current
+    if collisions := stale & set(renames.values()):
+        raise ProjectError(f'PCB 有旧铜对象使用网络 {min(collisions)}，请先处理旧走线、过孔或铺铜')
+    return sorted(nets, key=lambda net: net['name']) if renames else nets, renames
+
+
+def designator_changes(document, changes, view, local):
+    parts = schematic.all_parts(document['schematic'])
+    places = document['pcb']['placements']
+    sides = {'schematic': parts, 'pcb': places}
+    source = lookup(view, sides, '编辑器')
+    primary = {item['ref']: item[references.UID] for item in source}
+    others = {item['ref']: item[references.UID] for side, items in sides.items() if side != view for item in items}
+    targets = {}
+    for ref, (new, pending) in changes.items():
+        identity = primary.get(ref) or (others.get(ref) if not local else None)
+        if identity is None:
+            raise ProjectError(f'找不到元件 {ref}')
+        if identity in targets:
+            raise ProjectError('同一元件不能同时分配两个位号')
+        targets[identity] = identifier(new, '新位号'), pending
+    return tuple({item['ref']: targets[item[references.UID]] for item in items if item[references.UID] in targets}
+                 if not local or side == view else {} for side, items in sides.items())
+
+
+def changed_refs(changes):
+    return {old: new for old, (new, _) in changes.items() if old != new}
+
+
+def designator_plan(document, data, catalog=None):
+    result = annotation.plan(document, data, catalog)
+    changes = {row['ref']: (row['new_ref'], row['pending_prefix']) for row in result['rows'] if row['changed']}
+    part_changes, place_changes = designator_changes(document, changes, result['view'], data.get('local', False))
+    check_schematic_refs(document['schematic'], changed_refs(part_changes))
+    if place_names := changed_refs(place_changes):
+        board_rename_plan(document['pcb'], place_names)
+    return result
+
+
+def check_schematic_refs(diagram, names):
+    if names:
+        unique([names.get(part['ref'], part['ref']) for part in schematic.all_parts(diagram)], '修改后的原理图位号')
+
+
+def reassign_schematic(diagram, changes):
+    if not changes:
+        return
+    names = changed_refs(changes)
+    check_schematic_refs(diagram, names)
+    if names:
+        def anchor_ref(at):
+            if isinstance(at, dict) and 'pin' in at:
+                old, pin = at['pin']
+                return {'pin': [names.get(old, old), pin]}
+            return at
+
+        for sheet in diagram['sheets']:
+            if any(part['ref'] in names for part in sheet['parts']):
+                remap_anchors(sheet, anchor_ref)
+                for mark in sheet['no_connects']:
+                    mark['ref'] = names.get(mark['ref'], mark['ref'])
+    change_designator_fields(schematic.all_parts(diagram), changes)
+
+
+def change_designator_fields(objects, changes):
+    for item in objects:
+        if change := changes.get(item['ref']):
+            item['ref'], pending = change
+            if pending is None:
+                item.pop(references.PENDING, None)
+            else:
+                item[references.PENDING] = pending
+
+
+def reassign_designators(document, changes, view='schematic', *, local=False):
+    part_changes, place_changes = designator_changes(document, changes, view, local)
+    reassign_schematic(document['schematic'], part_changes)
+    layout = document['pcb']
+    if names := changed_refs(place_changes):
+        nets, renames = board_rename_plan(layout, names)
+        if renames:
+            reassign_net_references(layout, renames, nets)
+        layout['nets'] = nets
+    change_designator_fields(layout['placements'], place_changes)
 
 
 def detach_anchors(sheet, pins, matches):
@@ -697,6 +906,8 @@ def copy_block_tree(diagram, source, pages, catalog):
         for part in new['parts']:
             ref = next_id(reserved_parts, catalog.symbols[part['symbol']].prefix, 'ref')
             reference_map[part['ref']] = part['ref'] = ref
+            part[references.UID] = references.new_uid(diagram)
+            part.pop(references.PENDING, None)
             reserved_parts.append(part)
         remap_anchors(new, lambda target: {'pin': [reference_map[target['pin'][0]], target['pin'][1]]}
                       if isinstance(target, dict) and 'pin' in target else target)
@@ -788,6 +999,7 @@ def change_sheet(diagram, kind, data, catalog):
             sheet['parts'].append({
                 'ref': next_id(schematic.all_parts(diagram), symbol.prefix, 'ref'), 'value': symbol.value,
                 'footprint': symbol.footprint, 'rotation': 0, **data, 'at': point(data['at'], '元件坐标'),
+                references.UID: references.new_uid(diagram),
             })
             return
         ref = data['ref']
@@ -853,6 +1065,8 @@ def change_silk(layout, kind, action, data):
         data['at'] = point(data['at'], '丝印文本坐标')
     if 'text' in data:
         data['text'] = title(data['text'], '丝印文本')
+    if 'shape' in data:
+        data['shape'] = silk_shape(data['shape'])
     if action == 'add':
         items.append({'id': next_id(items, prefix), 'layer': 'F.SilkS', **defaults, **data})
     else:
@@ -863,10 +1077,40 @@ def change_silk(layout, kind, action, data):
             items.remove(item)
 
 
+def change_pad(layout, action, data, catalog):
+    items = layout['pads']
+    if action == 'add':
+        item = normalize_pad({'id': next_id(items, 'Pad'), **PAD_DEFAULTS, **data})
+        if 'net' not in data:
+            pad = library.make_pad(item)
+            nets = board.nets_at(layout, pad.at, board.pad_layers(pad, board.copper_layers(layout)), catalog)
+            if len(nets) == 1:
+                item['net'] = next(iter(nets))
+    else:
+        previous = find(items, 'id', data['id'])
+        if action == 'remove':
+            items.remove(previous)
+            return
+        item = normalize_pad({**previous, **data})
+    if 'net' in data and item['net'] is not None and item['net'] not in board.net_names(layout):
+        raise ProjectError(f'PCB 中找不到网络 {item["net"]}')
+    if action == 'add':
+        items.append(item)
+    else:
+        items[items.index(previous)] = item
+
+
 def flip(layout, kind, identity):
     if kind == 'placement':
         place = find(layout['placements'], 'ref', identity)
         place['side'] = 'bottom' if place['side'] == 'top' else 'top'
+        return
+    if kind == 'pad':
+        item = find(layout['pads'], 'id', identity)
+        if not item['drill']:
+            item['side'] = board.opposite(item['side'])
+        if item.get('rotation'):
+            item['rotation'] = round(360 - item['rotation'], 6)
         return
     collection, _, _, _ = lookup(kind, SILK_FIELDS, '可翻面对象类型')
     item = find(layout[collection], 'id', identity)
@@ -877,7 +1121,7 @@ def flip(layout, kind, identity):
 
 
 def apply(project, operations):
-    from . import fragments, search
+    from . import exchange, fragments, search
 
     result = deepcopy(project)
     diagram, layout = result['schematic'], result['pcb']
@@ -921,16 +1165,28 @@ def apply(project, operations):
                 change_sheet(diagram, kind, data, catalog)
             elif kind == 'search.replace':
                 search.replace(result, data, catalog)
+            elif kind == 'designator.assign':
+                report = annotation.plan(result, data, catalog)
+                changes = {row['ref']: (row['new_ref'], row['pending_prefix']) for row in report['rows'] if row['changed']}
+                reassign_designators(result, changes, report['view'], local=data.get('local', False))
+            elif kind == 'designator.rename':
+                ref = identifier(data['ref'], '原位号')
+                new_ref = identifier(data['new_ref'], '新位号')
+                reassign_designators(result, {ref: (new_ref, None)}, data.get('view', 'schematic'), local='view' in data)
             elif kind == 'selection.properties':
                 search.batch_edit(result, data, catalog)
             elif kind.startswith('selection.'):
                 catalog = fragments.change(result, kind, data, catalog)
             elif kind == 'pcb.sync':
-                sync(diagram, layout, catalog)
+                exchange.Transfer(result, 'pcb', catalog).apply()
+            elif kind == 'sync.apply':
+                exchange.apply(result, data, catalog)
             elif kind == 'pcb.outline':
                 layout['outline'] = shape(data['outline'], '板框', 1, legacy=True)
             elif kind == 'pcb.stackup':
                 layout['stackup'] = set_stackup(layout, data)
+            elif kind.startswith('pcb.net.'):
+                change_local_net(layout, kind.rsplit('.', 1)[-1], data)
             elif kind in ('cutout.add', 'cutout.update'):
                 outline = shape(data['shape'], '挖槽', 0.1)
                 if kind == 'cutout.add':
@@ -956,18 +1212,24 @@ def apply(project, operations):
                 if 'at' in data:
                     data['at'] = point(data['at'], '封装坐标')
                 find(layout['placements'], 'ref', data['ref']).update(data)
+            elif kind == 'pcb.component.update':
+                exchange.update_component(result, data, catalog)
             elif kind == 'pcb.place_region':
                 moves = region_layout.plan(layout, data, catalog)
                 for place in layout['placements']:
                     if place['ref'] in moves:
                         place['at'] = moves[place['ref']]
+            elif kind == 'pcb.transfer_layout':
+                layout_transfer.apply(result, data, catalog)
             elif kind == 'pcb.flip':
                 flip(layout, data['kind'], data['id'])
             elif kind.split('.')[0] in SILK_FIELDS:
                 change_silk(layout, *kind.split('.'), data)
+            elif kind.startswith('pad.'):
+                change_pad(layout, kind.split('.')[-1], data, catalog)
             elif kind in ('track.add', 'track.update', 'via.add', 'via.update'):
                 collection, prefix = (layout['tracks'], 'T') if kind.startswith('track') else (layout['vias'], 'V')
-                if 'net' in data and not any(net['name'] == data['net'] for net in layout['nets']):
+                if 'net' in data and title(data['net'], '网络名') not in board.net_names(layout):
                     raise ProjectError(f'PCB 中找不到网络 {data["net"]}，请更新 PCB')
                 if 'points' in data:
                     data['points'] = track_points(data['points'])
@@ -1013,10 +1275,11 @@ def check(project, view, fills=None, catalog=None):
 def check_layout(project, nets, fills=None, sheet_issues=(), catalog=None):
     catalog = library.Catalog(project['library']) if catalog is None else catalog
     issues, airwires = board.analyze(project['pcb'], nets, fills, catalog)
-    expected = {part['ref']: part['footprint'] for part in schematic.all_parts(project['schematic'])}
-    actual = {place['ref']: place['footprint'] for place in project['pcb']['placements']}
-    if expected != actual:
-        issues.insert(0, {'severity': 'error', 'code': 'placements-outdated', 'message': '原理图元件或封装有变化，请先更新 PCB'})
+    if not references.synchronized(schematic.all_parts(project['schematic']), project['pcb']['placements']):
+        issues.insert(0, {'severity': 'error', 'code': 'placements-outdated', 'message': '原理图与 PCB 的元件不一致，请在「设计」里同步变更'})
     if any(issue['severity'] == 'error' for issue in sheet_issues):
         issues.insert(0, {'severity': 'error', 'code': 'schematic-errors', 'message': '原理图存在电气错误，请先修正后更新 PCB'})
+    issues.extend({'severity': 'warning', 'code': 'reference-unassigned', 'message': f'{references.display(place)} 尚未分配位号',
+                   'object': ['placement', place['ref']], 'at': place['at']}
+                  for place in project['pcb']['placements'] if references.PENDING in place)
     return issues, airwires

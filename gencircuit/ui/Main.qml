@@ -9,29 +9,44 @@ ApplicationWindow {
     id: root
     objectName: "mainWindow"
     required property Workbench backend
+    required property PanelLayout panelLayout
     readonly property LibraryEditor libraryEditor: backend.libraryEditor
+    readonly property string activeDocument: backend.documentLayout.active
+    readonly property string previewKind: activeDocument.startsWith("preview:") ? activeDocument.slice(8) : ""
     readonly property bool homeMode: startSelected || !backend.hasProject
-    readonly property bool libraryMode: !homeMode && libraryEditor.visible
+    readonly property bool emptyMode: !homeMode && !activeDocument
+    readonly property bool libraryMode: !homeMode && (activeDocument.startsWith("symbol:") || activeDocument.startsWith("footprint:"))
     readonly property bool previewMode: !homeMode && previewKind !== ""
-    readonly property bool boardMode: !homeMode && !libraryMode && !previewMode && backend.mode === "pcb"
-    readonly property bool designMode: !homeMode && !libraryMode && !previewMode
+    readonly property bool boardMode: designMode && backend.mode === "pcb"
+    readonly property bool designMode: !homeMode && !emptyMode && !libraryMode && !previewMode
+    readonly property bool splitMode: !homeMode && backend.documentLayout.multiple
     readonly property bool measureMode: boardMode && backend.activeTool === "measure"
     readonly property bool arrayMode: designMode && backend.activeTool === "array"
     readonly property bool regionMode: boardMode && backend.activeTool === "region"
     readonly property Theme colors: theme
+    readonly property BoardPreview boardPreview: previewKind === "3d" ? orbitPreview : facePreview
+    readonly property bool canvasFocused: designMode && surface.activeFocus || libraryMode && librarySurface.activeFocus || previewMode && boardPreview.canvasFocused
     property bool startSelected: false
-    property string previewKind: ""
-    property var openPreviews: []
+    property int arrangementStage: 0
+    property string arrangementTool: ""
+    property bool showToolbar: true
     property bool showRulers: true
-    property bool leftOpen: true
-    property bool rightOpen: true
-    property real leftSize: 227
-    property real rightSize: 241
-    readonly property real leftMax: width * (width < 1120 && !homeMode ? 0.21 : 0.30)
-    readonly property real rightMax: width * (width < 1120 ? 0.225 : 0.30)
-    property real bottomSize: 222
-    property string rightPage: boardMode ? "layers" : "properties"
-    property string bottomPage: ""
+    readonly property string panelContext: homeMode ? "home" : libraryMode ? "library" : previewMode ? "preview" : backend.mode
+    readonly property var navigationPanels: ["sheets", "nets", "parts", "objects"]
+    readonly property var availablePanels: {
+        const bottom = ["library", "projectLibrary", "log", "checks"]
+        if (homeMode) return ["homeProjects"]
+        if (emptyMode) return ["sheets", "projectLibrary", "log"]
+        if (libraryMode) return ["libraryNavigator", "libraryProperties", ...bottom]
+        if (previewMode) return [...navigationPanels, "previewProperties"]
+        return [...navigationPanels, ...(boardMode ? ["layers"] : []), "filters", "properties", ...bottom,
+            ...(backend.findResult.view === backend.mode ? ["search"] : [])]
+    }
+    readonly property bool leftOpen: !!docks.shownIn("left")
+    readonly property bool rightOpen: !!docks.shownIn("right")
+    readonly property string rightPage: docks.panelSelected("right")
+    readonly property string bottomPage: docks.shownIn("bottom")
+    readonly property bool checksVisible: docks.shown("checks")
     property string observedMode: ""
     property string observedTool: ""
     property string observedSelection: ""
@@ -40,13 +55,20 @@ ApplicationWindow {
     property bool centerReference: false
     property var deferredAction: null
     property bool allowClose: false
+    property bool customCaption: false
+    property bool captionMaxHovered: false
+    property bool captionMaxPressed: false
+    signal captionMinimizeRequested()
+    signal captionMaximizeRequested()
+    signal captionCloseRequested()
     property string exportKind: "gerber"
+    property var bomGrouping: backend.designatorChoices.bomFields.map(field => field.key)
+    property var bomExportFields: []
     property var placementOptions: ({file_type: "csv"})
     width: 1420
     height: 900
     minimumWidth: 1000
     minimumHeight: 660
-    visible: true
     title: backend.hasProject ? backend.projectName + (backend.dirty ? " *" : "") + " — GenCircuit" : "GenCircuit"
     color: theme.app
 
@@ -80,7 +102,7 @@ ApplicationWindow {
     }
     component ModeItem: MenuItem {
         property bool boardOnly: false
-        visible: !root.homeMode && !root.libraryMode && !root.previewMode && root.boardMode === boardOnly
+        visible: root.designMode && root.boardMode === boardOnly
         height: visible ? implicitHeight : 0
         enabled: visible
     }
@@ -90,20 +112,98 @@ ApplicationWindow {
         height: visible ? implicitHeight : 0
         enabled: visible
     }
+    component ArrangementItem: MenuItem {
+        id: entry
+        required property string chord
+        contentItem: RowLayout {
+            spacing: 14
+            SmallText { text: entry.text; color: entry.enabled ? theme.text : theme.soft }
+            Item { Layout.fillWidth: true }
+            SmallText { text: entry.chord; font.family: "monospace"; color: entry.enabled ? theme.accent : theme.soft }
+        }
+        background: Rectangle { color: entry.highlighted ? theme.selected : "transparent"; radius: 4 }
+    }
+    component PreviewPane: BoardPreview {
+        readonly property var frame: root.homeMode ? null : workspaceArea.frameFor("preview:" + kind)
+        objectName: root.previewKind === kind ? "boardPreview" : "boardPreview-" + kind
+        x: frame ? frame.x : 0; y: frame ? frame.y : 0
+        width: frame ? frame.width : 0; height: frame ? frame.height : 0
+        visible: frame !== null
+        backend: root.backend
+        theme: root.colors
+        showRulers: root.showRulers
+        onActivationRequested: root.openDocument("preview:" + kind)
+    }
 
     function switchView(view) {
-        startSelected = false
-        previewKind = ""
-        libraryEditor.hide()
-        backend.setView(view)
-        surface.forceActiveFocus()
+        openDocument(view === "pcb" ? "pcb" : "sheet:" + backend.currentSheet)
     }
     function switchSheet(sheet) {
+        openDocument("sheet:" + sheet)
+    }
+    function openDocument(document) {
+        if (document !== activeDocument && designMode) {
+            jumpPanel.dismiss(false)
+            stopCanvasTool()
+            surface.leave()
+            surface.releaseGrab()
+        }
+        if (!backend.openDocument(document)) return
         startSelected = false
-        previewKind = ""
-        libraryEditor.hide()
-        backend.setSheet(sheet)
-        surface.forceActiveFocus()
+        focusCanvas()
+    }
+    function closeTabs(document, mode) {
+        const closesActive = mode === "all" || (mode === "one" && document === activeDocument) || (mode === "others" && document !== activeDocument)
+        if (designMode && closesActive) stopCanvasTool()
+        if (backend.documentLayout.closeTabs(document, mode)) {
+            if (emptyMode) docks.reveal("sheets")
+            focusCanvas()
+        }
+    }
+    function arrangeWindows(mode) {
+        resetArrangementKeys()
+        backend.documentLayout.arrange(mode)
+        focusCanvas()
+    }
+    function resetArrangementKeys() {
+        const waiting = arrangementStage !== 0
+        arrangementStage = 0
+        if (arrangementTimer) arrangementTimer.stop()
+        return waiting
+    }
+    function startArrangementKeys() {
+        if (boardMode && backend.activeTool === "route") { surface.insertVia(); return }
+        arrangementStage = 1
+        arrangementTool = backend.activeTool
+        arrangementTimer.restart()
+    }
+    function finishArrangementKeys(allowVia) {
+        const via = allowVia && arrangementStage === 1 && surface.activeFocus && boardMode && backend.activeTool === arrangementTool
+        resetArrangementKeys()
+        if (via) surface.insertVia()
+    }
+    function activateSplitCanvas(document, position, modifiers, delta) {
+        openDocument(document)
+        Qt.callLater(function() {
+            if (!root.splitMode || root.activeDocument !== document) return
+            const canvas = root.libraryMode ? librarySurface : surface
+            const ruler = canvas.rulerViewport
+            if (!ruler.scale || Math.min(canvas.width, canvas.height) < 40) return
+            const x = ruler.x + position.x * ruler.scale * (ruler.xDirection || 1)
+            const y = ruler.y + position.y * ruler.scale
+            if (x < 0 || y < 0 || x >= canvas.width || y >= canvas.height) return
+            if (delta) canvas.wheelZoom(x, y, delta)
+            else {
+                canvas.press(x, y, Qt.LeftButton, modifiers)
+                if (root.libraryMode) canvas.release(x, y, Qt.LeftButton)
+                else canvas.release(x, y, Qt.LeftButton, modifiers)
+            }
+        })
+    }
+    function showTabContext(document, anchor, x, y) {
+        windowTabMenu.document = document
+        windowTabMenu.splittable = backend.documentLayout.canSplit(document)
+        windowTabMenu.popup(anchor, x, y)
     }
     function newLibrary(kind) {
         if (!backend.hasProject) {
@@ -114,49 +214,38 @@ ApplicationWindow {
         libraryEntry.begin(kind, "")
     }
     function openLibrary(kind, identity) {
-        stopCanvasTool()
-        startSelected = false
-        previewKind = ""
-        if (kind === "device") {
-            libraryEntry.begin(kind, identity)
-        } else if (libraryEditor.open(kind, identity)) {
-            leftOpen = true
-            rightOpen = true
-            showBottom("", false)
-            librarySurface.forceActiveFocus()
-        }
+        if (kind === "device") libraryEntry.begin(kind, identity)
+        else openDocument(kind + ":" + identity)
     }
     function pickLibraryTool(tool) {
         libraryEditor.setTool(tool)
-        rightOpen = true
+        docks.reveal("libraryProperties")
         librarySurface.forceActiveFocus()
+    }
+    function showLibraryWizard() {
+        docks.reveal("libraryNavigator")
+        libraryNavigator.showWizard()
     }
     function focusCanvas() {
         if (homeMode) startPage.forceActiveFocus()
         else if (previewMode) boardPreview.focusView()
         else if (libraryMode) librarySurface.forceActiveFocus()
+        else if (emptyMode) emptyWorkspace.forceActiveFocus()
         else surface.forceActiveFocus()
     }
-    function openPreview(kind) {
-        stopCanvasTool()
-        startSelected = false
-        libraryEditor.hide()
-        surface.leave()
-        surface.releaseGrab()
-        showBottom("", false)
-        backend.setView("pcb")
-        if (!openPreviews.includes(kind)) openPreviews = [...openPreviews, kind]
-        previewKind = kind
-        rightOpen = true
-        focusCanvas()
+    function resumeCanvas() {
+        Qt.callLater(function() {
+            if (!root.visible) return
+            root.requestActivate()
+            root.focusCanvas()
+        })
     }
-    function closePreview(kind) {
-        openPreviews = openPreviews.filter(entry => entry !== kind)
-        if (previewKind === kind) switchView("pcb")
+    function openPreview(kind) {
+        openDocument("preview:" + kind)
     }
     function newSheet() {
-        navigator.reset()
-        leftOpen = true
+        resetNavigation()
+        docks.reveal("sheets")
         sheetNameDialog.begin("")
     }
     function pickTool(tool) {
@@ -166,14 +255,14 @@ ApplicationWindow {
         backend.setTool(tool)
         if (tool === "select") backend.setSelectionMode("rect")
         if (tool === "part") showBottom("library", false)
-        else if (bottomPage === "library") showBottom("", false)
+        else if (bottomPage === "library") docks.dismiss("library")
         if (!["select", "pan", "wire"].includes(tool)) showRight("properties")
         if (tool === "array") arrayInspector.begin()
         if (tool === "region") regionInspector.begin()
         surface.forceActiveFocus()
     }
     function stopCanvasTool() {
-        if (["measure", "array", "region"].includes(backend.activeTool)) backend.setTool("select")
+        if (["measure", "array", "region", "transfer"].includes(backend.activeTool)) backend.setTool("select")
     }
     function finishCanvasTool() {
         if (arrayMode) arrayInspector.apply()
@@ -186,8 +275,7 @@ ApplicationWindow {
         surface.forceActiveFocus()
     }
     function showRight(page) {
-        rightPage = page
-        rightOpen = true
+        docks.reveal(page)
     }
     function setAlignmentReference(center, enabled) {
         if (center) centerReference = enabled
@@ -210,19 +298,50 @@ ApplicationWindow {
         else backend.distributeSelection(mode, "")
     }
     function showBottom(page, toggle) {
-        bottomPage = toggle && page === bottomPage ? "" : page
-        if (bottomPage === "checks") backend.runChecks()
-        else if (backend.drawerOpen) backend.closeChecks()
+        if (!page) panelLayout.setExpanded("bottom", panelContext, false)
+        else if (toggle && docks.shown(page)) docks.dismiss(page)
+        else {
+            const alreadyChecking = page === "checks" && checksVisible
+            docks.reveal(page)
+            if (alreadyChecking) backend.runChecks()
+        }
+    }
+    function syncCheckPanel() {
+        if (checksVisible && !backend.drawerOpen) backend.runChecks()
+        else if (!checksVisible && backend.drawerOpen) backend.closeChecks()
+    }
+    function resetNavigation() {
+        for (let index = 0; index < navigationViews.count; ++index) navigationViews.itemAt(index)?.navigator.reset()
     }
     function locate() {
-        leftOpen = true
-        Qt.callLater(function() { if (root.homeMode) homeProjects.search(); else if (root.libraryMode) libraryNavigator.showSearch(); else navigator.showSearch() })
+        const panel = homeMode ? "homeProjects" : libraryMode ? "libraryNavigator" : emptyMode ? "sheets" : "objects"
+        docks.reveal(panel)
+        Qt.callLater(function() {
+            if (root.homeMode) homeProjects.search()
+            else if (root.libraryMode) libraryNavigator.showSearch()
+            else navigationViews.itemAt(root.emptyMode ? 0 : 3)?.navigator.showSearch()
+        })
     }
     function findDesign(replace, fromResults) {
         if (!designMode) { locate(); return }
+        jumpPanel.dismiss(false)
         if (boardMode || (fromResults && backend.findResult.type === "similar"))
             similarDialog.begin(fromResults ? similarDialog.sampleMode : false, fromResults)
         else findDialog.begin(replace)
+    }
+    function revealJump(row) {
+        if (!row) { surface.clearJumpMarker(); return }
+        if (row.sheet) backend.setSheet(row.sheet)
+        if (row.at) surface.jumpTo(row.at[0], row.at[1], row.kind === "part" || row.kind === "net")
+    }
+    function openJump(kind, sheet) {
+        if (!designMode) return
+        if (kind === "part" || kind === "net") { jumpPanel.begin(kind === "net" ? "net" : "ref"); return }
+        jumpPanel.dismiss(false)
+        if (kind === "point") { jumpCoordinateDialog.begin(); return }
+        const report = backend.jumpTargets(kind === "sheet" ? {kind: kind, sheet: sheet} : {kind: kind})
+        if (report.count) revealJump(report.rows[0])
+        Qt.callLater(root.focusCanvas)
     }
     function guarded(action) {
         if (backend.dirty) {
@@ -232,11 +351,9 @@ ApplicationWindow {
     }
     function resetProjectView() {
         startSelected = false
-        navigator.reset()
-        findDialog.reset()
+        resetNavigation()
+        findDialog.clearQuery()
         similarDialog.viewKey = ""
-        showBottom("", false)
-        rightPage = boardMode ? "layers" : "properties"
         focusCanvas()
     }
     function newDocument(sample) {
@@ -273,6 +390,7 @@ ApplicationWindow {
     }
     function openExport(kind) {
         if (kind === "cpl") placementExport.open()
+        else if (kind === "bom") bomDialog.begin(false, bomGrouping, bomExportFields.length > 0)
         else {
             exportKind = kind
             exportDialog.open()
@@ -298,26 +416,34 @@ ApplicationWindow {
             guarded(function() { allowClose = true; root.close() })
         }
     }
-    onDesignModeChanged: if (!designMode) pendingAlignment = ""
+    onDesignModeChanged: if (!designMode) {
+        pendingAlignment = ""
+        if (jumpPanel) jumpPanel.dismiss(false)
+    }
+    onActiveDocumentChanged: resetArrangementKeys()
+    onCanvasFocusedChanged: if (!canvasFocused) resetArrangementKeys()
+    onChecksVisibleChanged: Qt.callLater(root.syncCheckPanel)
     Component.onCompleted: {
         observedMode = backend.mode
         observedTool = backend.activeTool
         observedSelection = backend.selectionTitle
+        Qt.callLater(root.syncCheckPanel)
     }
     Connections {
         target: root.backend
         function onResetViewport() {
-            root.previewKind = ""
-            root.openPreviews = []
-            boardPreview.resetAppearance()
+            jumpPanel.dismiss(false)
+            facePreview.resetAppearance()
+            orbitPreview.resetAppearance()
+            librarySurface.reset()
             root.startSelected = false
+            Qt.callLater(root.syncCheckPanel)
         }
         function onSettingsChanged() {
             if (root.observedMode !== root.backend.mode) {
+                jumpPanel.dismiss(false)
                 root.observedMode = root.backend.mode
                 root.pendingAlignment = ""
-                root.rightPage = root.backend.mode === "pcb" ? "layers" : "properties"
-                if (root.bottomPage === "search") root.showBottom("", false)
             }
             if (root.observedTool !== root.backend.activeTool) {
                 root.observedTool = root.backend.activeTool
@@ -330,11 +456,8 @@ ApplicationWindow {
             const selected = root.backend.selectionTitle
             if (selected !== root.observedSelection) {
                 root.observedSelection = selected
-                if (selected) root.showRight("properties")
+                if (selected && !root.panelLayout.state.hidden.includes("properties")) root.showRight("properties")
             }
-        }
-        function onDiagnosticsChanged() {
-            if (!root.backend.drawerOpen && root.bottomPage === "checks") root.bottomPage = ""
         }
     }
 
@@ -345,11 +468,23 @@ ApplicationWindow {
     Action { id: saveAsAction; text: "另存为…"; enabled: backend.hasProject; shortcut: "Ctrl+Shift+S"; onTriggered: root.saveDocument(true) }
     Action { id: undoAction; text: "撤销"; enabled: !root.homeMode && backend.canUndo; shortcut: StandardKey.Undo; onTriggered: backend.undo() }
     Action { id: redoAction; text: "重做"; enabled: !root.homeMode && backend.canRedo; shortcut: StandardKey.Redo; onTriggered: backend.redo() }
-    Action { id: copyAction; text: "复制"; enabled: root.designMode && backend.canCopy; onTriggered: { backend.copySelection(); surface.forceActiveFocus() } }
-    Action { id: cutAction; text: "剪切"; enabled: root.designMode && backend.canCut; onTriggered: { backend.cutSelection(); surface.forceActiveFocus() } }
-    Action { id: pasteAction; text: "粘贴"; enabled: root.designMode && backend.canPaste; onTriggered: { surface.paste(); surface.forceActiveFocus() } }
+    Action { id: copyAction; text: "复制"; enabled: root.libraryMode ? root.libraryEditor.canCopy : root.designMode && backend.canCopy; onTriggered: { if (root.libraryMode) root.libraryEditor.copySelection(); else backend.copySelection(); root.focusCanvas() } }
+    Action { id: cutAction; text: "剪切"; enabled: root.libraryMode ? root.libraryEditor.canCopy : root.designMode && backend.canCut; onTriggered: { if (root.libraryMode) root.libraryEditor.cutSelection(); else backend.cutSelection(); root.focusCanvas() } }
+    Action { id: pasteAction; text: "粘贴"; enabled: root.libraryMode ? root.libraryEditor.canPaste : root.designMode && backend.canPaste; onTriggered: { if (root.libraryMode) librarySurface.paste(); else surface.paste(); root.focusCanvas() } }
     Action { id: arrayAction; text: "阵列对象…"; enabled: root.designMode && backend.canArray; onTriggered: root.pickTool("array") }
-    Action { id: selectAllAction; text: "全部"; enabled: root.designMode; onTriggered: { surface.selectAll(); surface.forceActiveFocus() } }
+    Action {
+        id: transferLayoutAction
+        text: "布局传递"
+        enabled: root.designMode && !root.boardMode && backend.canTransferLayout
+        onTriggered: {
+            root.resetArrangementKeys()
+            root.pendingAlignment = ""
+            jumpPanel.dismiss(false)
+            backend.beginLayoutTransfer()
+            root.focusCanvas()
+        }
+    }
+    Action { id: selectAllAction; text: "全部"; enabled: root.designMode || root.libraryMode; onTriggered: { if (root.libraryMode) root.libraryEditor.selectAll(); else surface.selectAll(); root.focusCanvas() } }
     Action {
         id: findAction
         text: root.designMode ? (root.boardMode ? "查找…" : "查找替换…") : "查找对象"
@@ -359,41 +494,69 @@ ApplicationWindow {
     Action {
         id: similarAction
         text: "查找相似对象…"; enabled: root.designMode
-        shortcut: "Ctrl+Shift+F"; onTriggered: similarDialog.begin(true, false)
+        shortcut: "Ctrl+Shift+F"; onTriggered: { jumpPanel.dismiss(false); similarDialog.begin(true, false) }
     }
     Action { id: fitAction; text: "适应全部"; onTriggered: if (root.previewMode) boardPreview.fit(); else if (root.libraryMode) librarySurface.fit(); else backend.fit() }
     Action { id: preview2dAction; text: "2D 预览"; onTriggered: root.openPreview("2d") }
     Action { id: preview3dAction; text: "3D 预览"; onTriggered: root.openPreview("3d") }
-    Action { id: previewPngAction; text: "导出图片…"; enabled: root.previewMode && (root.previewKind === "2d" || !boardPreview.glError); onTriggered: previewPngDialog.open() }
-    Action { id: syncAction; enabled: !root.homeMode && !root.libraryMode && !root.previewMode; text: "从原理图更新 PCB"; onTriggered: { root.showBottom("", false); surface.forceActiveFocus(); backend.syncBoard() } }
+    Action { id: previewPngAction; text: "导出图片…"; enabled: root.previewMode && !root.boardPreview.glError; onTriggered: { previewPngDialog.sourcePreview = root.boardPreview; previewPngDialog.open() } }
+    Action {
+        id: syncAction
+        enabled: root.designMode && !syncDialog.visible
+        text: root.boardMode ? "从原理图导入变更" : "更新/转换原理图到PCB"
+        shortcut: "Alt+I"
+        onTriggered: { jumpPanel.dismiss(false); syncDialog.begin("pcb") }
+    }
+    Action {
+        id: syncBackAction
+        enabled: root.designMode && !syncDialog.visible
+        text: root.boardMode ? "更新PCB到原理图" : "从PCB导入变更"
+        onTriggered: { jumpPanel.dismiss(false); syncDialog.begin("schematic") }
+    }
     Action {
         id: checkAction
         text: root.libraryMode ? "检查" + (root.libraryEditor.kind === "symbol" ? "符号" : "封装") : root.boardMode ? "运行 PCB 设计规则检查" : "运行原理图电气检查"
         shortcut: "F8"
-        enabled: !root.homeMode && !root.previewMode
+        enabled: root.designMode || root.libraryMode
         onTriggered: if (root.libraryMode) root.libraryEditor.check(); else root.showBottom("checks", false)
     }
     Action { id: gerberAction; text: "导出 Gerber ZIP…"; onTriggered: root.openExport("gerber") }
-    Action { id: bomAction; text: "导出 BOM CSV…"; onTriggered: root.openExport("bom") }
+    Action { id: bomAction; text: "导出 BOM…"; enabled: backend.hasProject; onTriggered: root.openExport("bom") }
     Action { id: cplAction; text: "坐标文件…"; enabled: root.boardMode; onTriggered: root.openExport("cpl") }
     Action { id: rebuildPoursAction; text: "重建全部铺铜"; enabled: root.boardMode; onTriggered: backend.rebuildPours() }
     Action { id: measureAction; text: "测量距离"; enabled: root.boardMode; shortcut: "Alt+M"; onTriggered: root.pickTool("measure") }
 
     Shortcut { sequence: "F"; enabled: surface.activeFocus || librarySurface.activeFocus; onActivated: if (root.boardMode) backend.flipBoardView(); else fitAction.trigger() }
     Shortcut { sequence: "Home"; enabled: surface.activeFocus && root.boardMode; onActivated: fitAction.trigger() }
-    Shortcut { sequence: "Home"; enabled: boardPreview.canvasFocused; onActivated: fitAction.trigger() }
-    Shortcut { sequence: "Shift+F"; enabled: boardPreview.canvasFocused && root.previewKind === "2d"; onActivated: boardPreview.flipSide() }
-    Shortcut { sequence: "Escape"; enabled: boardPreview.canvasFocused; onActivated: root.switchView("pcb") }
+    Shortcut { sequence: "Home"; enabled: root.previewMode && boardPreview.canvasFocused; onActivated: fitAction.trigger() }
+    Shortcut { sequence: "Shift+F"; enabled: root.previewMode && boardPreview.canvasFocused && root.previewKind === "2d"; onActivated: boardPreview.flipSide() }
+    Shortcut { sequence: "Escape"; enabled: root.previewMode && boardPreview.canvasFocused; onActivated: if (!root.resetArrangementKeys()) root.switchView("pcb") }
     Shortcut { sequence: "R"; enabled: surface.activeFocus; onActivated: backend.rotate() }
     Shortcut { sequence: "Delete"; enabled: surface.activeFocus; onActivated: backend.remove() }
-    Shortcut { sequences: [StandardKey.Copy]; enabled: surface.activeFocus && copyAction.enabled; onActivated: copyAction.trigger() }
-    Shortcut { sequences: [StandardKey.Cut]; enabled: surface.activeFocus && cutAction.enabled; onActivated: cutAction.trigger() }
-    Shortcut { sequences: [StandardKey.Paste]; enabled: surface.activeFocus && pasteAction.enabled; onActivated: pasteAction.trigger() }
-    Shortcut { sequences: [StandardKey.SelectAll]; enabled: surface.activeFocus && selectAllAction.enabled; onActivated: selectAllAction.trigger() }
-    Shortcut { sequence: "Escape"; enabled: surface.activeFocus; onActivated: if (root.pendingAlignment) root.pendingAlignment = ""; else surface.cancel() }
+    Shortcut { sequences: [StandardKey.Copy]; enabled: root.canvasFocused && copyAction.enabled; onActivated: copyAction.trigger() }
+    Shortcut { sequences: [StandardKey.Cut]; enabled: root.canvasFocused && cutAction.enabled; onActivated: cutAction.trigger() }
+    Shortcut { sequences: [StandardKey.Paste]; enabled: root.canvasFocused && pasteAction.enabled; onActivated: pasteAction.trigger() }
+    Shortcut { sequences: [StandardKey.SelectAll]; enabled: root.canvasFocused && selectAllAction.enabled; onActivated: selectAllAction.trigger() }
+    Shortcut {
+        sequence: "Escape"; enabled: surface.activeFocus
+        onActivated: {
+            if (root.resetArrangementKeys()) return
+            if (jumpPanel.visible) jumpPanel.dismiss(true)
+            else if (root.pendingAlignment) root.pendingAlignment = ""
+            else surface.cancel()
+        }
+    }
     Shortcut { sequences: ["Return", "Enter"]; enabled: surface.activeFocus; onActivated: root.finishCanvasTool() }
     Shortcut { sequence: "Backspace"; enabled: surface.activeFocus; onActivated: surface.backPoint() }
-    Shortcut { sequence: "W"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("wire") }
+    Shortcut { sequence: "S"; enabled: (surface.activeFocus || librarySurface.activeFocus) && !root.homeMode; onActivated: docks.toggleZone("bottom") }
+    Shortcut {
+        sequence: "W"
+        enabled: root.canvasFocused && (root.arrangementStage === 1 || (root.arrangementStage === 0 && surface.activeFocus && !root.boardMode))
+        onActivated: {
+            if (root.arrangementStage === 1) { root.arrangementStage = 2; arrangementTimer.restart() }
+            else root.pickTool("wire")
+        }
+    }
     Shortcut { sequence: "Alt+B"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("bus") }
     Shortcut { sequence: "Alt+L"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("graphic-polyline") }
     Shortcut { sequence: "Alt+A"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("graphic-arc") }
@@ -401,12 +564,28 @@ ApplicationWindow {
     Shortcut { sequence: "Alt+R"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("graphic-rect") }
     Shortcut { sequence: "L"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("label") }
     Shortcut { sequence: "Shift+L"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("connector") }
-    Shortcut { sequence: "N"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("noconnect") }
-    Shortcut { sequence: "T"; enabled: surface.activeFocus; onActivated: root.pickTool(root.boardMode ? "silktext" : "text") }
+    Shortcut { sequence: "J"; enabled: surface.activeFocus && root.designMode; onActivated: quickJumpMenu.popup(surface, 12, 12) }
+    Shortcut { sequence: "P"; enabled: surface.activeFocus && jumpPanel.visible; onActivated: jumpPanel.step(-1) }
+    Shortcut { sequence: "N"; enabled: surface.activeFocus && (!root.boardMode || jumpPanel.visible); onActivated: if (jumpPanel.visible) jumpPanel.step(1); else root.pickTool("noconnect") }
+    Shortcut {
+        sequence: "T"; enabled: root.canvasFocused && (root.arrangementStage === 2 || surface.activeFocus)
+        onActivated: if (root.arrangementStage === 2) root.arrangeWindows("grid"); else { root.resetArrangementKeys(); root.pickTool(root.boardMode ? "silktext" : "text") }
+    }
     Shortcut { sequence: "F2"; enabled: surface.activeFocus && !root.boardMode; onActivated: sheetNameDialog.begin(backend.currentSheet) }
     Shortcut { sequence: "X"; enabled: surface.activeFocus && root.boardMode; onActivated: root.pickTool("route") }
+    Shortcut { sequence: "Ctrl+Shift+X"; enabled: surface.activeFocus && transferLayoutAction.enabled; onActivated: transferLayoutAction.trigger() }
     Shortcut { sequence: "Shift+P"; enabled: surface.activeFocus && root.boardMode && backend.canPlaceInRegion; onActivated: root.pickTool("region") }
-    Shortcut { sequence: "V"; enabled: surface.activeFocus && root.boardMode; onActivated: surface.insertVia() }
+    Shortcut {
+        sequence: "V"; enabled: root.canvasFocused; autoRepeat: false
+        onActivated: if (root.arrangementStage === 2) root.arrangeWindows("vertical"); else root.startArrangementKeys()
+    }
+    Shortcut { sequence: "H"; enabled: root.canvasFocused && root.arrangementStage === 2; onActivated: root.arrangeWindows("horizontal") }
+    Shortcut { sequence: "M"; enabled: root.canvasFocused && root.arrangementStage === 2; onActivated: root.arrangeWindows("merge") }
+    Timer {
+        id: arrangementTimer
+        interval: 1400
+        onTriggered: root.finishArrangementKeys(true)
+    }
     Shortcut { sequence: "E"; enabled: surface.activeFocus && root.boardMode; onActivated: root.pickTool("pour") }
     Shortcut { sequence: "Ctrl+M"; enabled: surface.activeFocus && root.boardMode; onActivated: measureAction.trigger() }
     Shortcut { sequence: "Shift+C"; enabled: surface.activeFocus && root.boardMode && (root.measureMode || surface.measurementInfo.count > 0); onActivated: surface.clearMeasurements() }
@@ -421,11 +600,13 @@ ApplicationWindow {
     Shortcut { sequence: "R"; enabled: librarySurface.activeFocus; onActivated: root.libraryEditor.rotate() }
     Shortcut { sequence: "P"; enabled: librarySurface.activeFocus; onActivated: root.pickLibraryTool(root.libraryEditor.kind === "symbol" ? "pin" : "pad") }
     Shortcut { sequence: "Delete"; enabled: librarySurface.activeFocus; onActivated: root.libraryEditor.remove() }
-    Shortcut { sequence: "Escape"; enabled: librarySurface.activeFocus; onActivated: librarySurface.cancel() }
+    Shortcut { sequence: "Escape"; enabled: librarySurface.activeFocus; onActivated: if (!root.resetArrangementKeys()) librarySurface.cancel() }
 
     menuBar: MenuBar {
+        id: menuStrip
         implicitHeight: 40
         leftPadding: 153
+        rightPadding: root.customCaption ? captionControls.width : 0
         topPadding: 0; bottomPadding: 0
         spacing: 2
         background: Rectangle {
@@ -434,32 +615,63 @@ ApplicationWindow {
                 GradientStop { position: 0; color: theme.menu }
                 GradientStop { position: 1; color: theme.menuEnd }
             }
-            Row {
-                x: 13; anchors.verticalCenter: parent.verticalCenter; spacing: 8
-                Rectangle {
-                    width: 27; height: 27; radius: 8; color: "#25ffffff"; border.color: "#40ffffff"
-                    Mark { width: 18; height: 18; glyph: "brand"; ink: "white"; anchors.centerIn: parent }
+            Item {
+                objectName: "captionDragBrand"
+                width: menuStrip.leftPadding; height: parent.height
+                Row {
+                    x: 13; anchors.verticalCenter: parent.verticalCenter; spacing: 8
+                    Rectangle {
+                        width: 27; height: 27; radius: 8; color: "#25ffffff"; border.color: "#40ffffff"
+                        Mark { width: 18; height: 18; glyph: "brand"; ink: "white"; anchors.centerIn: parent }
+                    }
+                    Text { text: "GenCircuit"; color: "white"; font.pixelSize: 16; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter }
+                    Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 1; height: 18; color: "#48ffffff" }
                 }
-                Text { text: "GenCircuit"; color: "white"; font.pixelSize: 16; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter }
-                Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 1; height: 18; color: "#48ffffff" }
             }
-            Rectangle {
-                visible: parent.width >= 1140
-                anchors.right: parent.right; anchors.rightMargin: 13; anchors.verticalCenter: parent.verticalCenter
-                height: 22; width: workspaceLabel.implicitWidth + 16; radius: 6
-                color: "#1effffff"; border.color: "#40ffffff"
-                Text {
-                    id: workspaceLabel
-                    anchors.centerIn: parent
-                    text: root.homeMode ? "本地工作区" : root.previewMode ? "PCB 预览" : root.libraryMode ? "工程库" : root.boardMode ? "PCB 编辑器" : "原理图编辑器"
-                    color: "#fbfdff"; font.pixelSize: 11
+            Item {
+                id: captionGap
+                objectName: "captionDragGap"
+                x: menuStrip.contentItem.x + menuStrip.contentItem.implicitWidth
+                width: Math.max(0, (root.customCaption ? captionControls.x : parent.width) - x)
+                height: parent.height
+                RowLayout {
+                    anchors.fill: parent; anchors.leftMargin: 9; anchors.rightMargin: 13; spacing: 9
+                    Item { Layout.fillWidth: true }
+                    SmallText {
+                        objectName: "captionProject"
+                        visible: root.backend.hasProject && captionGap.width >= 110
+                        Layout.maximumWidth: Math.min(350, captionGap.width - 40 - (workspaceBadge.visible ? workspaceBadge.width : 0))
+                        text: root.backend.projectName + (root.backend.dirty ? " *" : "")
+                        font.pixelSize: 12; color: "#d5e6ff"
+                    }
+                    Rectangle {
+                        id: workspaceBadge
+                        visible: captionGap.width >= (root.backend.hasProject ? 290 : 118)
+                        Layout.preferredHeight: 22; Layout.preferredWidth: workspaceLabel.implicitWidth + 16; radius: 6
+                        color: "#1effffff"; border.color: "#40ffffff"
+                        Text {
+                            id: workspaceLabel
+                            anchors.centerIn: parent
+                            text: root.homeMode ? "本地工作区" : root.emptyMode ? "工程工作区" : root.previewMode ? "PCB 预览" :
+                                  root.libraryMode ? "工程库" : root.boardMode ? "PCB 编辑器" : "原理图编辑器"
+                            color: "#fbfdff"; font.pixelSize: 11
+                        }
+                    }
                 }
+            }
+            CaptionControls {
+                id: captionControls
+                visible: root.customCaption
+                anchors.right: parent.right
+                height: parent.height
+                host: root
             }
         }
         delegate: MenuBarItem {
             id: menuLabel
             objectName: "menu-" + menuLabel.text
             visible: root.homeMode ? [fileMenu, viewMenu, settingsMenu, helpMenu].includes(menuLabel.menu) :
+                root.emptyMode ? [fileMenu, editMenu, viewMenu, toolsMenu, settingsMenu, helpMenu].includes(menuLabel.menu) :
                 (root.boardMode || menuLabel.menu !== routingMenu) && (!root.previewMode || [fileMenu, viewMenu, exportMenu, settingsMenu, helpMenu].includes(menuLabel.menu))
             implicitHeight: 40
             leftPadding: 10; rightPadding: 10
@@ -525,10 +737,11 @@ ApplicationWindow {
             MenuItem { action: undoAction }
             MenuItem { action: redoAction }
             MenuSeparator {}
-            MenuItem { objectName: "copyObjectsMenu"; action: copyAction; visible: root.designMode; height: visible ? implicitHeight : 0 }
-            MenuItem { objectName: "pasteObjectsMenu"; action: pasteAction; visible: root.designMode; height: visible ? implicitHeight : 0 }
-            MenuItem { objectName: "cutObjectsMenu"; action: cutAction; visible: root.designMode; height: visible ? implicitHeight : 0 }
-            MenuItem { text: "删除选中对象"; enabled: root.libraryMode ? !!root.libraryEditor.objectKey : backend.canRemove; onTriggered: if (root.libraryMode) root.libraryEditor.remove(); else backend.remove() }
+            MenuItem { objectName: "copyObjectsMenu"; action: copyAction; visible: root.designMode || root.libraryMode; height: visible ? implicitHeight : 0 }
+            MenuItem { objectName: "pasteObjectsMenu"; action: pasteAction; visible: root.designMode || root.libraryMode; height: visible ? implicitHeight : 0 }
+            MenuItem { objectName: "cutObjectsMenu"; action: cutAction; visible: root.designMode || root.libraryMode; height: visible ? implicitHeight : 0 }
+            MenuItem { text: "删除选中对象"; enabled: root.libraryMode ? root.libraryEditor.canCopy : root.designMode && backend.canRemove; onTriggered: if (root.libraryMode) root.libraryEditor.remove(); else backend.remove() }
+            MenuItem { action: selectAllAction; text: "全选"; visible: root.libraryMode; height: visible ? implicitHeight : 0 }
             Instantiator {
                 model: root.designMode ? 1 : 0
                 delegate: Menu {
@@ -552,13 +765,23 @@ ApplicationWindow {
             MenuItem { id: arrayMenuItem; objectName: "arrayObjectsMenu"; action: arrayAction; visible: root.designMode; height: visible ? implicitHeight : 0 }
             MenuItem { objectName: "editFindMenu"; action: findAction }
             MenuItem { objectName: "editSimilarMenu"; action: similarAction; visible: root.designMode; height: visible ? implicitHeight : 0 }
-            MenuItem { objectName: "editLocateMenu"; text: "定位对象"; visible: root.designMode; height: visible ? implicitHeight : 0; onTriggered: root.locate() }
+            Instantiator {
+                model: root.designMode ? 1 : 0
+                delegate: JumpMenu { objectName: "editJump"; backend: root.backend; onRequested: (kind, sheet) => root.openJump(kind, sheet) }
+                onObjectAdded: (index, item) => {
+                    let position = 0
+                    while (position < editMenu.count && editMenu.itemAt(position) !== editLocateItem) ++position
+                    editMenu.insertMenu(position, item)
+                }
+                onObjectRemoved: (index, item) => editMenu.removeMenu(item)
+            }
+            MenuItem { id: editLocateItem; objectName: "editLocateMenu"; text: "定位对象"; visible: root.designMode; height: visible ? implicitHeight : 0; onTriggered: root.locate() }
         }
         Menu {
             id: viewMenu
             title: "视图"
             MenuItem { text: "开始页"; visible: !root.homeMode; height: visible ? implicitHeight : 0; onTriggered: root.showStartPage() }
-            MenuItem { text: "工程列表"; visible: root.homeMode; height: visible ? implicitHeight : 0; checkable: true; checked: root.leftOpen; onTriggered: root.leftOpen = !root.leftOpen }
+            MenuItem { text: "工程列表"; visible: root.homeMode; height: visible ? implicitHeight : 0; checkable: true; checked: docks.shown("homeProjects"); onTriggered: docks.toggleZone("left") }
             MenuItem { text: "返回编辑"; visible: root.homeMode; height: visible ? implicitHeight : 0; enabled: backend.hasProject; onTriggered: root.resumeEditor() }
             MenuItem { objectName: "menuPreview2D"; action: preview2dAction; visible: root.boardMode || root.previewMode; height: visible ? implicitHeight : 0 }
             MenuItem { objectName: "menuPreview3D"; action: preview3dAction; visible: root.boardMode || root.previewMode; height: visible ? implicitHeight : 0 }
@@ -574,6 +797,42 @@ ApplicationWindow {
             MenuItem { text: "显示网格"; visible: !root.homeMode && !root.previewMode; height: visible ? implicitHeight : 0; checkable: true; checked: root.libraryMode ? root.libraryEditor.showGrid : backend.showGrid; onTriggered: if (root.libraryMode) root.libraryEditor.toggleGrid(); else backend.toggleGrid() }
             MenuItem { text: "切换网格间距"; visible: !root.homeMode && !root.previewMode; height: visible ? implicitHeight : 0; onTriggered: if (root.libraryMode) root.libraryEditor.setGrid((root.libraryEditor.gridChoice + 1) % root.libraryEditor.gridLabels.length); else backend.cycleGrid() }
             MenuItem { text: "选择过滤"; visible: !root.homeMode && !root.previewMode; height: visible ? implicitHeight : 0; enabled: !root.libraryMode; onTriggered: root.showRight("filters") }
+            MenuSeparator { visible: !root.homeMode; height: visible ? implicitHeight : 0 }
+            MenuItem { text: "顶部工具栏"; visible: !root.homeMode; height: visible ? implicitHeight : 0; checkable: true; checked: root.showToolbar; onTriggered: root.showToolbar = !root.showToolbar }
+            MenuItem { text: "左侧面板"; visible: !root.homeMode; height: visible ? implicitHeight : 0; checkable: true; checked: root.leftOpen; enabled: docks.hasPanels("left"); onTriggered: docks.toggleZone("left") }
+            MenuItem { text: "右侧面板"; visible: !root.homeMode; height: visible ? implicitHeight : 0; checkable: true; checked: root.rightOpen; enabled: docks.hasPanels("right"); onTriggered: docks.toggleZone("right") }
+            MenuItem { text: "底部面板"; visible: !root.homeMode; height: visible ? implicitHeight : 0; checkable: true; checked: root.bottomPage !== ""; enabled: docks.hasPanels("bottom"); onTriggered: docks.toggleZone("bottom") }
+            Menu {
+                id: panelVisibilityMenu
+                title: "面板"
+                objectName: "panelVisibilityMenu"
+                Instantiator {
+                    model: root.availablePanels
+                    delegate: MenuItem {
+                        required property string modelData
+                        objectName: "view-panel-" + modelData
+                        text: docks.titleFor(modelData)
+                        checkable: true
+                        checked: !root.panelLayout.state.hidden.includes(modelData)
+                        onTriggered: {
+                            if (root.panelLayout.state.hidden.includes(modelData)) docks.reveal(modelData)
+                            else root.panelLayout.hidePanel(modelData)
+                        }
+                    }
+                    onObjectAdded: (index, item) => panelVisibilityMenu.insertItem(index, item)
+                    onObjectRemoved: (index, item) => panelVisibilityMenu.removeItem(item)
+                }
+            }
+            MenuItem { objectName: "resetPanelLayout"; text: "恢复默认面板布局"; onTriggered: root.panelLayout.reset() }
+            Menu {
+                objectName: "windowArrangementMenu"
+                title: "窗口排列"
+                enabled: !root.homeMode && !root.emptyMode
+                ArrangementItem { objectName: "tileHorizontal"; text: "水平平铺"; chord: "V W H"; enabled: backend.documentLayout.count > 1; onTriggered: root.arrangeWindows("horizontal") }
+                ArrangementItem { objectName: "tileVertical"; text: "垂直平铺"; chord: "V W V"; enabled: backend.documentLayout.count > 1; onTriggered: root.arrangeWindows("vertical") }
+                ArrangementItem { objectName: "tileAll"; text: "平铺所有"; chord: "V W T"; enabled: backend.documentLayout.count > 1; onTriggered: root.arrangeWindows("grid") }
+                ArrangementItem { objectName: "mergeWindows"; text: "合并所有"; chord: "V W M"; enabled: backend.documentLayout.multiple; onTriggered: root.arrangeWindows("merge") }
+            }
         }
         Menu {
             id: placementMenu
@@ -605,6 +864,8 @@ ApplicationWindow {
                 delegate: Menu {
                     title: "线条"
                     MenuItem { objectName: "placeSilkLine"; text: "折线"; onTriggered: root.pickTool("silkline") }
+                    MenuItem { objectName: "placeSilkRectangle"; text: "矩形"; onTriggered: { backend.setSilkShapeKind("rect"); root.pickTool("silkshape") } }
+                    MenuItem { objectName: "placeSilkCircle"; text: "圆形"; onTriggered: { backend.setSilkShapeKind("circle"); root.pickTool("silkshape") } }
                 }
                 onObjectAdded: (index, item) => {
                     for (let menuIndex = 0; menuIndex < placementMenu.count; ++menuIndex) {
@@ -623,7 +884,7 @@ ApplicationWindow {
                 delegate: Menu {
                     title: "焊盘"
                     MenuItem { objectName: "placeLibraryPad"; text: "单焊盘"; onTriggered: root.pickLibraryTool("pad") }
-                    MenuItem { text: "焊盘阵列…"; onTriggered: { root.leftOpen = true; libraryNavigator.showWizard() } }
+                    MenuItem { text: "焊盘阵列…"; onTriggered: root.showLibraryWizard() }
                 }
                 onObjectAdded: (index, item) => placementMenu.insertMenu(0, item)
                 onObjectRemoved: (index, item) => placementMenu.removeMenu(item)
@@ -634,10 +895,14 @@ ApplicationWindow {
         }
         Menu {
             title: "设计"
-            MenuItem { action: syncAction }
-            MenuItem { action: checkAction }
+            MenuItem { objectName: "syncForwardMenu"; action: syncAction; visible: root.designMode; height: visible ? implicitHeight : 0 }
+            MenuItem { objectName: "syncReverseMenu"; action: syncBackAction; visible: root.designMode; height: visible ? implicitHeight : 0 }
+            MenuSeparator { visible: root.designMode; height: visible ? implicitHeight : 0 }
             ModeItem { objectName: "schematicSettingsMenu"; text: "工程设置…"; onTriggered: sheetScopeDialog.open() }
-            MenuItem { text: "交叉定位"; enabled: !root.libraryMode && backend.probeLabel !== ""; onTriggered: { backend.crossProbe(); surface.forceActiveFocus() } }
+            MenuItem { objectName: "checkDesignMenu"; action: checkAction }
+            MenuItem { objectName: "designatorMenu"; text: "分配位号…"; visible: root.designMode; height: visible ? implicitHeight : 0; onTriggered: designatorDialog.begin(root.bomGrouping) }
+            MenuItem { objectName: "crossProbeMenu"; text: "交叉定位"; enabled: !root.libraryMode && backend.probeLabel !== ""; onTriggered: { backend.crossProbe(); surface.forceActiveFocus() } }
+            ArrangementItem { objectName: "transferLayoutMenu"; action: transferLayoutAction; chord: "Ctrl+Shift+X"; visible: root.designMode && !root.boardMode; height: visible ? implicitHeight : 0 }
             ModeItem { text: "图层管理器…"; boardOnly: true; onTriggered: root.openStackup() }
             ModeItem { text: "网络类管理器 / 设计规则…"; boardOnly: true; onTriggered: root.openRules() }
         }
@@ -670,12 +935,13 @@ ApplicationWindow {
             MenuItem { text: "切到底层铜"; onTriggered: backend.setLayer("B.Cu") }
         }
         Menu {
+            id: toolsMenu
             title: "工具"
             ModeItem { objectName: "measureMenuItem"; boardOnly: true; action: measureAction }
-            MenuItem { text: "元件库"; onTriggered: root.showBottom("library", true) }
+            MenuItem { text: "元件库"; visible: !root.emptyMode; height: visible ? implicitHeight : 0; onTriggered: root.showBottom("library", true) }
             MenuItem { objectName: "toolsProjectLibrary"; text: "工程库"; onTriggered: root.showBottom("projectLibrary", true) }
             MenuItem { text: "操作日志"; onTriggered: root.showBottom("log", true) }
-            LibraryItem { kindOnly: "footprint"; text: "封装向导…"; onTriggered: { root.leftOpen = true; libraryNavigator.showWizard() } }
+            LibraryItem { kindOnly: "footprint"; text: "封装向导…"; onTriggered: root.showLibraryWizard() }
             ModeItem { text: "铺铜管理器…"; boardOnly: true; onTriggered: root.openPours() }
             ModeItem { action: rebuildPoursAction; boardOnly: true }
         }
@@ -683,7 +949,7 @@ ApplicationWindow {
             id: exportMenu
             title: "导出"
             MenuItem { objectName: "previewExportPngMenu"; action: previewPngAction; visible: root.previewMode; height: visible ? implicitHeight : 0 }
-            MenuItem { action: bomAction; visible: !root.previewMode; height: visible ? implicitHeight : 0 }
+            MenuItem { objectName: "exportBomMenu"; action: bomAction; visible: !root.previewMode; height: visible ? implicitHeight : 0 }
             MenuItem { action: gerberAction; visible: !root.previewMode; height: visible ? implicitHeight : 0 }
             ModeItem { objectName: "cplMenuItem"; boardOnly: true; action: cplAction }
             ModeItem { text: "导出整份原理图 PDF…"; onTriggered: root.openExport("pdf") }
@@ -695,8 +961,8 @@ ApplicationWindow {
             MenuItem { objectName: "toolbarSettingsMenu"; text: "顶部工具栏…"; onTriggered: toolbarPreferences.begin(backend.mode) }
             MenuSeparator {}
             MenuItem {
-                text: "恢复默认面板大小"
-                onTriggered: { root.leftSize = 227; root.rightSize = 241; root.bottomSize = 222; root.leftOpen = true; root.rightOpen = true }
+                text: "恢复默认面板布局"
+                onTriggered: root.panelLayout.reset()
             }
         }
         Menu {
@@ -707,16 +973,17 @@ ApplicationWindow {
     }
 
     header: Item {
+        visible: root.showToolbar && !root.emptyMode
         implicitHeight: 42
         EditorToolbar {
             id: toolbar
             objectName: "editorToolbar"
             anchors.fill: parent
-            visible: !root.homeMode && !root.libraryMode && !root.previewMode
+            visible: root.designMode
             backend: root.backend
             design: surface
             showRulers: root.showRulers
-            filtering: root.rightOpen && root.rightPage === "filters"
+            filtering: docks.shown("filters")
             onNewRequested: newAction.trigger()
             onNewSheetRequested: newSheetAction.trigger()
             onNewLibraryRequested: kind => root.newLibrary(kind)
@@ -752,7 +1019,7 @@ ApplicationWindow {
             onSaveRequested: saveAction.trigger()
             onRulersRequested: root.showRulers = !root.showRulers
             onCheckRequested: checkAction.trigger()
-            onWizardRequested: { root.leftOpen = true; libraryNavigator.showWizard() }
+            onWizardRequested: root.showLibraryWizard()
         }
         Rectangle {
             objectName: "previewToolbar"
@@ -769,7 +1036,10 @@ ApplicationWindow {
                 ActionButton { glyph: "fit"; visible: root.previewKind === "2d"; tip: "适应全部 (Home)"; inset: 5; onClicked: boardPreview.fit() }
                 ActionButton { objectName: "flipPreviewButton"; glyph: "flip"; visible: root.previewKind === "2d"; active: boardPreview.side === "bottom"; tip: "翻转板子 (Shift+F)"; inset: 5; onClicked: { boardPreview.flipSide(); root.focusCanvas() } }
                 ActionButton { objectName: "previewExportPng"; glyph: "image"; tip: "导出图片"; inset: 5; enabled: previewPngAction.enabled; onClicked: previewPngAction.trigger() }
-                ActionButton { objectName: "previewSettings"; glyph: "layers"; tip: "预览属性"; inset: 5; onClicked: root.rightOpen = !root.rightOpen }
+                ActionButton {
+                    objectName: "previewSettings"; glyph: "layers"; tip: "预览属性"; inset: 5
+                    onClicked: if (docks.shown("previewProperties")) docks.dismiss("previewProperties"); else docks.reveal("previewProperties")
+                }
             }
             Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: theme.stroke }
         }
@@ -781,121 +1051,81 @@ ApplicationWindow {
             Row {
                 x: 5; anchors.verticalCenter: parent.verticalCenter; spacing: 3
                 ActionButton { objectName: "startToolbarOpen"; glyph: "open"; tip: "打开工程 (Ctrl+O)"; inset: 5; onClicked: openAction.trigger() }
-                ActionButton { objectName: "startToolbarProjects"; glyph: "tree"; active: root.leftOpen; tip: "本地工程列表"; inset: 5; onClicked: root.leftOpen = !root.leftOpen }
+                ActionButton { objectName: "startToolbarProjects"; glyph: "tree"; active: root.leftOpen; tip: "本地工程列表"; inset: 5; onClicked: docks.toggleZone("left") }
                 ActionButton { glyph: "new"; tip: "新建工程 (Ctrl+N)"; inset: 5; onClicked: newAction.trigger() }
             }
             Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: theme.stroke }
         }
     }
 
-    ColumnLayout {
+    DockWorkspace {
+        id: docks
+        objectName: "dockWorkspace"
         anchors.fill: parent
-        spacing: 0
-        RowLayout {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            spacing: 0
-            Rectangle {
-                Layout.fillHeight: true
-                Layout.preferredWidth: 26
-                color: theme.title
-                Column {
-                    width: parent.width
-                    ActionButton { width: parent.width; implicitHeight: 29; glyph: "pin"; iconSize: 14; active: root.leftOpen; tip: "展开 / 收起工程面板"; onClicked: root.leftOpen = !root.leftOpen }
-                    WorkspaceTab { objectName: "rail-library"; visible: !root.homeMode && !root.libraryMode && !root.previewMode; text: "常用库"; vertical: true; active: root.bottomPage === "library"; onClicked: root.showBottom("library", true) }
-                    WorkspaceTab { objectName: "rail-project"; text: root.homeMode ? "所有工程" : root.libraryMode ? (root.libraryEditor.kind === "symbol" ? "引脚编辑器" : "焊盘列表") : "工程设计"; vertical: true; active: root.leftOpen; onClicked: root.leftOpen = !root.leftOpen }
-                }
-            }
-            HomeProjects {
-                id: homeProjects
-                objectName: "homeProjects"
-                visible: root.homeMode && root.leftOpen
-                Layout.fillHeight: true
-                Layout.preferredWidth: Math.min(root.leftSize, root.leftMax)
-                backend: root.backend
-                theme: root.colors
-                onOpenRequested: path => root.openRecent(path)
-                onOpenFileRequested: openAction.trigger()
-            }
-            ProjectNavigator {
-                id: navigator
-                objectName: "projectNavigator"
-                visible: root.leftOpen && !root.libraryMode && !root.homeMode
-                Layout.fillHeight: true
-                Layout.preferredWidth: Math.min(root.leftSize, root.leftMax)
-                backend: root.backend
-                onViewRequested: view => root.switchView(view)
-                onSheetRequested: sheet => root.switchSheet(sheet)
-                onNameRequested: sheet => sheet ? sheetNameDialog.begin(sheet) : root.newSheet()
-                onRemoveRequested: sheet => { removeSheetDialog.entry = sheet; removeSheetDialog.open() }
-                onBlockRequested: sheet => { backend.useBlock(sheet); surface.forceActiveFocus() }
-                onFocusRequested: { if (root.previewMode) root.switchView(backend.mode); else surface.forceActiveFocus() }
-            }
-            LibraryNavigator {
-                id: libraryNavigator
-                objectName: "libraryNavigator"
-                visible: root.leftOpen && root.libraryMode
-                Layout.fillHeight: true
-                Layout.preferredWidth: Math.min(root.leftSize, root.leftMax)
-                backend: root.backend
-                onRootPropertiesRequested: root.pickLibraryTool("select")
-                onFocusRequested: { root.rightOpen = true; librarySurface.forceActiveFocus() }
-            }
-            PaneGrip {
-                objectName: "leftGrip"
-                visible: root.leftOpen
-                Layout.fillHeight: true; Layout.preferredWidth: 3
-                property real startWidth: 0
-                onStarted: startWidth = root.homeMode ? homeProjects.width : root.libraryMode ? libraryNavigator.width : navigator.width
-                onMoved: delta => root.leftSize = Math.max(176, Math.min(root.leftMax, startWidth + delta))
-            }
-
+        layout: root.panelLayout
+        context: root.panelContext
+        available: root.availablePanels
+        leftCaption: root.homeMode ? "所有工程" : root.libraryMode ? (root.libraryEditor.kind === "symbol" ? "引脚编辑器" : "焊盘列表") : "工程设计"
+        Item {
+            anchors.fill: parent
             ColumnLayout {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
+                anchors.fill: parent
                 spacing: 0
                 DocumentTabs {
                     objectName: "documentTabs"
+                    visible: !root.splitMode
                     Layout.fillWidth: true; Layout.preferredHeight: 31
                     backend: root.backend
                     startSelected: root.homeMode
-                    activePreview: root.previewKind
-                    previewTabs: root.openPreviews
+                    keys: backend.documentLayout.tabKeys
+                    selectedKey: root.activeDocument
+                    displayedKey: root.activeDocument
+                    showOpen: true
                     onOpenRequested: openAction.trigger()
                     onStartRequested: root.showStartPage()
-                    onBoardRequested: root.switchView("pcb")
-                    onSheetRequested: sheet => root.switchSheet(sheet)
-                    onLibraryRequested: (kind, identity) => root.openLibrary(kind, identity)
-                    onCloseLibraryRequested: (kind, identity) => { root.libraryEditor.close(kind, identity); root.focusCanvas() }
-                    onPreviewRequested: kind => root.openPreview(kind)
-                    onClosePreviewRequested: kind => root.closePreview(kind)
+                    onDocumentRequested: document => root.openDocument(document)
+                    onCloseRequested: (document, mode) => root.closeTabs(document, mode)
+                    onTabContextRequested: (document, anchor, x, y) => root.showTabContext(document, anchor, x, y)
                 }
-                Item {
+                SplitWorkspace {
+                    id: workspaceArea
+                    objectName: "workspaceArea"
                     Layout.fillWidth: true; Layout.fillHeight: true
                     clip: true
+                    backend: root.backend
+                    design: surface
+                    libraryDrawing: librarySurface
+                    split: root.splitMode
+                    showRulers: root.showRulers
+                    previews: [PreviewPane { id: facePreview; kind: "2d" }, PreviewPane { id: orbitPreview; kind: "3d" }]
+                    onDocumentRequested: document => root.openDocument(document)
+                    onCanvasRequested: (document, position, modifiers, delta) => root.activateSplitCanvas(document, position, modifiers, delta)
+                    onCloseRequested: (document, mode) => root.closeTabs(document, mode)
+                    onStartRequested: root.showStartPage()
+                    onTabContextRequested: (document, anchor, x, y) => root.showTabContext(document, anchor, x, y)
                     Rectangle {
-                        visible: root.showRulers && !root.previewMode && !root.homeMode
+                        visible: root.showRulers && (root.designMode || root.libraryMode)
                         width: 19; height: 19
                         color: theme.title
                         SmallText { anchors.centerIn: parent; text: root.libraryMode ? (librarySurface.rulerViewport.unit || "") : backend.displayUnit; font.pixelSize: 8 }
                     }
                     ScaleRuler {
                         objectName: "horizontalRuler"
-                        visible: root.showRulers && !root.previewMode && !root.homeMode
-                        x: 19; width: parent.width - x; height: 19
+                        visible: root.showRulers && (root.designMode || root.libraryMode)
+                        x: 19; width: Math.max(0, parent.width - x); height: 19
                         viewport: root.libraryMode ? librarySurface.rulerViewport : surface.rulerViewport
                     }
                     ScaleRuler {
                         objectName: "verticalRuler"
-                        visible: root.showRulers && !root.previewMode && !root.homeMode
-                        y: 19; width: 19; height: parent.height - y
+                        visible: root.showRulers && (root.designMode || root.libraryMode)
+                        y: 19; width: 19; height: Math.max(0, parent.height - y)
                         vertical: true
                         viewport: root.libraryMode ? librarySurface.rulerViewport : surface.rulerViewport
                     }
                     DesignCanvas {
                         id: surface
                         objectName: "designCanvas"
-                        visible: !root.libraryMode && !root.previewMode && !root.homeMode
+                        visible: root.designMode
                         anchors.fill: parent
                         anchors.leftMargin: root.showRulers ? 19 : 0
                         anchors.topMargin: root.showRulers ? 19 : 0
@@ -914,6 +1144,7 @@ ApplicationWindow {
                                          backend.activeTool === "select" && ["rect", "toggle"].includes(backend.selectionMode) ? Qt.ArrowCursor : Qt.CrossCursor
                             onPressed: mouse => {
                                 surface.forceActiveFocus()
+                                if (root.arrangementStage) root.finishArrangementKeys(mouse.button === Qt.LeftButton)
                                 if (root.pendingAlignment && mouse.button !== Qt.MiddleButton) {
                                     if (mouse.button === Qt.RightButton || surface.alignToAt(root.pendingAlignment, mouse.x, mouse.y)) root.pendingAlignment = ""
                                     return
@@ -940,6 +1171,50 @@ ApplicationWindow {
                             }
                             onWheel: event => { surface.wheelZoom(event.x, event.y, event.angleDelta.y); event.accepted = true }
                         }
+                        Rectangle {
+                            id: transferBanner
+                            objectName: "layoutTransferBanner"
+                            readonly property var info: surface.transferInfo
+                            readonly property bool blocked: !!info.error
+                            visible: backend.activeTool === "transfer" && !!info.count
+                            anchors.top: parent.top; anchors.horizontalCenter: parent.horizontalCenter; anchors.topMargin: 12
+                            width: Math.max(0, Math.min(parent.width - 20, 420))
+                            height: transferRow.implicitHeight + 16
+                            radius: 9; color: theme.panel; border.color: blocked ? "#e3959e" : theme.accentBorder
+                            RowLayout {
+                                id: transferRow
+                                anchors.fill: parent; anchors.leftMargin: 11; anchors.rightMargin: 9
+                                spacing: 9
+                                Rectangle {
+                                    Layout.preferredWidth: 30; Layout.preferredHeight: 30; radius: 7
+                                    color: theme.selected; visible: transferBanner.width >= 205
+                                    Mark { glyph: "jump"; ink: theme.accent; width: 18; height: 18; anchors.centerIn: parent }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 2
+                                    Label {
+                                        Layout.fillWidth: true; elide: Text.ElideRight; color: theme.text; font.weight: Font.DemiBold
+                                        text: "布局传递 · " + (transferBanner.info.count || 0) + " 个元件"
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11
+                                        color: transferBanner.blocked ? "#a92e47" : theme.muted
+                                        text: transferBanner.info.error || "移动鼠标预览 · 点击放置 · Esc 取消"
+                                    }
+                                }
+                                ActionButton {
+                                    visible: transferBanner.width >= 160; outlined: true; text: "取消"
+                                    onClicked: { surface.cancel(); root.focusCanvas() }
+                                }
+                            }
+                        }
+                        JumpPanel {
+                            id: jumpPanel
+                            anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 10
+                            backend: root.backend; boardMode: root.boardMode
+                            onTargetRequested: row => root.revealJump(row)
+                            onDismissed: restoreFocus => { surface.clearJumpMarker(); if (restoreFocus) root.focusCanvas() }
+                        }
                     }
                     LibraryCanvas {
                         id: librarySurface
@@ -955,7 +1230,12 @@ ApplicationWindow {
                             hoverEnabled: true
                             cursorShape: root.libraryEditor.activeTool === "pan" || (pressedButtons & Qt.MiddleButton) ? Qt.ClosedHandCursor :
                                 root.libraryEditor.activeTool === "select" ? Qt.ArrowCursor : Qt.CrossCursor
-                            onPressed: mouse => { librarySurface.forceActiveFocus(); librarySurface.press(mouse.x, mouse.y, mouse.button) }
+                            onPressed: mouse => {
+                                librarySurface.forceActiveFocus()
+                                if (mouse.button === Qt.RightButton && librarySurface.editContext(mouse.x, mouse.y))
+                                    libraryEditMenu.popup(librarySurface, mouse.x, mouse.y)
+                                else librarySurface.press(mouse.x, mouse.y, mouse.button, mouse.modifiers)
+                            }
                             onPositionChanged: mouse => librarySurface.move(mouse.x, mouse.y)
                             onReleased: mouse => librarySurface.release(mouse.x, mouse.y, mouse.button)
                             onExited: librarySurface.leave()
@@ -963,14 +1243,29 @@ ApplicationWindow {
                             onWheel: event => { librarySurface.wheelZoom(event.x, event.y, event.angleDelta.y); event.accepted = true }
                         }
                     }
-                    BoardPreview {
-                        id: boardPreview
-                        objectName: "boardPreview"
+                    Rectangle {
+                        id: emptyWorkspace
+                        objectName: "emptyWorkspace"
+                        visible: root.emptyMode
                         anchors.fill: parent
-                        backend: root.backend
-                        theme: root.colors
-                        kind: root.previewMode ? root.previewKind : ""
-                        showRulers: root.showRulers
+                        color: theme.app
+                        ColumnLayout {
+                            anchors.centerIn: parent
+                            spacing: 10
+                            Rectangle {
+                                Layout.alignment: Qt.AlignHCenter
+                                width: 48; height: 48; radius: 13; color: theme.selected; border.color: theme.accentBorder
+                                Mark { anchors.centerIn: parent; width: 24; height: 24; glyph: "schematic"; ink: theme.accent }
+                            }
+                            Label { Layout.alignment: Qt.AlignHCenter; text: "没有打开的文档"; font.pixelSize: 18; font.weight: Font.DemiBold; color: theme.text }
+                            Label { Layout.alignment: Qt.AlignHCenter; text: "在左侧工程树中打开 PCB 或图页。"; color: theme.muted }
+                            RowLayout {
+                                Layout.alignment: Qt.AlignHCenter
+                                spacing: 8
+                                ActionButton { glyph: "schematic"; text: "打开原理图"; primary: true; onClicked: root.switchView("schematic") }
+                                ActionButton { glyph: "pcb"; text: "打开 PCB1"; outlined: true; onClicked: root.switchView("pcb") }
+                            }
+                        }
                     }
                     StartPage {
                         id: startPage
@@ -991,113 +1286,140 @@ ApplicationWindow {
                 }
             }
 
-            PaneGrip {
-                objectName: "rightGrip"
-                visible: !root.homeMode && root.rightOpen
-                Layout.fillHeight: true; Layout.preferredWidth: 3
-                property real startWidth: 0
-                onStarted: startWidth = sidebar.width
-                onMoved: delta => root.rightSize = Math.max(197, Math.min(root.rightMax, startWidth - delta))
+        }
+
+        DockPanel {
+            workspace: docks; panelKey: "homeProjects"
+            HomeProjects {
+                id: homeProjects
+                objectName: "homeProjects"
+                anchors.fill: parent
+                backend: root.backend
+                theme: root.colors
+                onOpenRequested: path => root.openRecent(path)
+                onOpenFileRequested: openAction.trigger()
             }
-            Rectangle {
-                id: sidebar
-                objectName: "inspectorDock"
-                visible: !root.homeMode && root.rightOpen
-                Layout.fillHeight: true
-                Layout.preferredWidth: Math.min(root.rightSize, root.rightMax)
-                color: theme.panel
-                PropertyInspector {
-                    anchors.fill: parent
-                    visible: root.designMode && !root.measureMode && !root.arrayMode && !root.regionMode && root.rightPage === "properties"
-                    backend: root.backend
-                    onScopeRequested: keepoutLayersDialog.open()
-                    onFocusRequested: surface.forceActiveFocus()
+        }
+        Repeater {
+            id: navigationViews
+            model: root.navigationPanels
+            Item {
+                required property string modelData
+                required property int index
+                readonly property ProjectNavigator navigator: projectNavigator
+                id: navigationEntry
+                DockPanel {
+                    workspace: docks; panelKey: navigationEntry.modelData
+                    ProjectNavigator {
+                        id: projectNavigator
+                        objectName: "projectNavigator"
+                        anchors.fill: parent
+                        page: navigationEntry.index
+                        backend: root.backend
+                        onViewRequested: view => root.switchView(view)
+                        onSheetRequested: sheet => root.switchSheet(sheet)
+                        onNameRequested: sheet => sheet ? sheetNameDialog.begin(sheet) : root.newSheet()
+                        onRemoveRequested: sheet => { removeSheetDialog.entry = sheet; removeSheetDialog.open() }
+                        onBlockRequested: sheet => { root.switchView("schematic"); backend.useBlock(sheet); surface.forceActiveFocus() }
+                        onFocusRequested: { if (!root.designMode) root.switchView(backend.mode); else surface.forceActiveFocus() }
+                    }
                 }
-                MeasurementInspector {
-                    objectName: "measurementInspector"
-                    anchors.fill: parent
-                    visible: root.measureMode && root.rightPage === "properties"
-                    design: surface
-                    unit: backend.displayUnit
-                    onExitRequested: { root.stopCanvasTool(); surface.forceActiveFocus() }
-                    onFocusRequested: surface.forceActiveFocus()
-                }
-                ArrayInspector {
-                    id: arrayInspector
-                    anchors.fill: parent
-                    visible: root.arrayMode && root.rightPage === "properties"
-                    design: surface
-                    boardMode: root.boardMode
-                    onExitRequested: { root.stopCanvasTool(); surface.forceActiveFocus() }
-                    onCancelRequested: { surface.cancel(); surface.forceActiveFocus() }
-                    onFocusRequested: surface.forceActiveFocus()
-                }
-                RegionInspector {
-                    id: regionInspector
-                    anchors.fill: parent
-                    visible: root.regionMode && root.rightPage === "properties"
-                    design: surface
-                    onExitRequested: { root.stopCanvasTool(); surface.forceActiveFocus() }
-                    onFocusRequested: surface.forceActiveFocus()
-                }
-                InspectorLayers {
-                    anchors.fill: parent
-                    visible: root.boardMode && root.rightPage === "layers"
-                    backend: root.backend
-                    onStackupRequested: root.openStackup()
-                    onRulesRequested: root.openRules()
-                    onPoursRequested: root.openPours()
-                    onFocusRequested: surface.forceActiveFocus()
-                }
-                SelectionFilter {
-                    anchors.fill: parent
-                    visible: !root.previewMode && !root.libraryMode && root.rightPage === "filters"
-                    backend: root.backend
-                }
-                LibraryProperties {
-                    objectName: "libraryInspector"
-                    anchors.fill: parent
-                    visible: root.libraryMode
-                    editor: root.libraryEditor
-                    onFocusRequested: librarySurface.forceActiveFocus()
-                }
-                PreviewInspector {
+            }
+        }
+        DockPanel {
+            workspace: docks; panelKey: "libraryNavigator"
+            LibraryNavigator {
+                id: libraryNavigator
+                objectName: "libraryNavigator"
+                anchors.fill: parent
+                backend: root.backend
+                onRootPropertiesRequested: root.pickLibraryTool("select")
+                onFocusRequested: { docks.reveal("libraryProperties"); librarySurface.forceActiveFocus() }
+            }
+        }
+        DockPanel {
+            workspace: docks; panelKey: "properties"
+            PropertyInspector {
+                anchors.fill: parent
+                visible: !root.measureMode && !root.arrayMode && !root.regionMode
+                backend: root.backend
+                onScopeRequested: keepoutLayersDialog.open()
+                onFocusRequested: surface.forceActiveFocus()
+            }
+            MeasurementInspector {
+                objectName: "measurementInspector"
+                anchors.fill: parent
+                visible: root.measureMode
+                design: surface
+                unit: backend.displayUnit
+                onExitRequested: { root.stopCanvasTool(); surface.forceActiveFocus() }
+                onFocusRequested: surface.forceActiveFocus()
+            }
+            ArrayInspector {
+                id: arrayInspector
+                anchors.fill: parent
+                visible: root.arrayMode
+                design: surface
+                boardMode: root.boardMode
+                onExitRequested: { root.stopCanvasTool(); surface.forceActiveFocus() }
+                onCancelRequested: { surface.cancel(); surface.forceActiveFocus() }
+                onFocusRequested: surface.forceActiveFocus()
+            }
+            RegionInspector {
+                id: regionInspector
+                anchors.fill: parent
+                visible: root.regionMode
+                design: surface
+                onExitRequested: { root.stopCanvasTool(); surface.forceActiveFocus() }
+                onFocusRequested: surface.forceActiveFocus()
+            }
+        }
+        DockPanel {
+            workspace: docks; panelKey: "layers"
+            InspectorLayers {
+                anchors.fill: parent
+                backend: root.backend
+                onStackupRequested: root.openStackup()
+                onRulesRequested: root.openRules()
+                onPoursRequested: root.openPours()
+                onFocusRequested: surface.forceActiveFocus()
+            }
+        }
+        DockPanel {
+            workspace: docks; panelKey: "filters"
+            SelectionFilter { anchors.fill: parent; backend: root.backend }
+        }
+        DockPanel {
+            workspace: docks; panelKey: "libraryProperties"
+            LibraryProperties {
+                objectName: "libraryInspector"
+                anchors.fill: parent
+                editor: root.libraryEditor
+                onFocusRequested: librarySurface.forceActiveFocus()
+            }
+        }
+        DockPanel {
+            workspace: docks; panelKey: "previewProperties"
+            Repeater {
+                model: [facePreview, orbitPreview]
+                delegate: PreviewInspector {
+                    required property BoardPreview modelData
                     objectName: "previewInspector"
                     anchors.fill: parent
-                    visible: root.previewMode
-                    preview: boardPreview
+                    preview: modelData
+                    visible: root.previewMode && root.boardPreview === modelData
                     backend: root.backend
                     theme: root.colors
-                }
-            }
-            Rectangle {
-                Layout.fillHeight: true
-                Layout.preferredWidth: 26
-                visible: !root.homeMode
-                color: theme.title
-                Column {
-                    width: parent.width
-                    ActionButton { width: parent.width; implicitHeight: 29; glyph: "pin"; iconSize: 14; active: root.rightOpen; tip: "展开 / 收起右侧面板"; onClicked: root.rightOpen = !root.rightOpen }
-                    WorkspaceTab { objectName: "right-layers"; visible: root.boardMode; text: "图层"; vertical: true; active: root.rightOpen && root.rightPage === "layers"; onClicked: root.showRight("layers") }
-                    WorkspaceTab { objectName: "right-filters"; visible: !root.libraryMode && !root.previewMode; text: "过滤"; vertical: true; active: root.rightOpen && root.rightPage === "filters"; onClicked: root.showRight("filters") }
-                    WorkspaceTab { objectName: "right-properties"; text: "属性"; vertical: true; active: root.rightOpen && (root.previewMode || root.libraryMode || root.rightPage === "properties"); onClicked: if (root.previewMode) root.rightOpen = true; else root.showRight("properties") }
                 }
             }
         }
         BottomDock {
             id: bottomDock
-            objectName: "bottomDock"
-            visible: !root.previewMode && !root.homeMode
-            Layout.fillWidth: true
+            workspace: docks
             backend: root.backend
-            searchEnabled: root.designMode
-            page: root.bottomPage
-            panelHeight: Math.min(root.bottomSize, root.height * 0.45)
-            onHeightRequested: value => root.bottomSize = Math.max(139, Math.min(root.height * 0.45, value))
-            onPageRequested: page => root.showBottom(page, true)
             onPlaceRequested: symbol => {
-                root.showBottom("", false)
-                root.libraryEditor.hide()
+                if (["library", "projectLibrary"].includes(root.bottomPage)) root.showBottom("", false)
+                root.switchView("schematic")
                 root.backend.useSymbol(symbol)
                 root.showRight("properties")
                 surface.forceActiveFocus()
@@ -1119,13 +1441,35 @@ ApplicationWindow {
             spacing: 8
             Rectangle { width: 5; height: 5; radius: 2.5; color: backend.statusError ? theme.error : theme.accent }
             SmallText { text: backend.statusText; color: backend.statusError ? theme.error : theme.text; Layout.fillWidth: true }
-            SmallText { visible: !root.homeMode; text: root.pendingAlignment ? "点击参考对象 · Esc 取消" : root.previewMode ? (root.previewKind === "3d" ? "左键旋转 · 中键平移 · 滚轮缩放" : "拖动平移 · 滚轮缩放 · Shift+F 切换板面") : root.libraryMode ? "单击绘制或选择 · 滚轮缩放 · 中键平移" : backend.hint; Layout.fillWidth: true; Layout.preferredWidth: 275; font.pixelSize: 11 }
-            StatusBadge { visible: !root.homeMode && !root.previewMode; label: root.libraryMode ? librarySurface.coordinates : backend.cursorText; monospaced: true }
+            SmallText {
+                visible: !root.homeMode && !root.emptyMode
+                text: root.arrangementStage === 1 ? "窗口排列：按 W" : root.arrangementStage === 2 ? "水平 H · 垂直 V · 平铺 T · 合并 M" :
+                      root.pendingAlignment ? "点击参考对象 · Esc 取消" : root.previewMode ?
+                      (root.previewKind === "3d" ? "左键旋转 · 中键平移 · 滚轮缩放" : "拖动平移 · 滚轮缩放 · Shift+F 切换板面") :
+                      root.libraryMode ? (root.libraryEditor.activeTool === "paste" ? "移动鼠标预览 · 点击粘贴 · Esc 取消" :
+                                          "拖动框选 · Shift 加选 · 滚轮缩放 · 中键平移") : backend.hint
+                Layout.fillWidth: true; Layout.preferredWidth: 275; font.pixelSize: 11
+            }
+            StatusBadge { visible: root.designMode || root.libraryMode; label: root.libraryMode ? librarySurface.coordinates : backend.cursorText; monospaced: true }
             SmallText { visible: root.boardMode && backend.boardFlipped; objectName: "flippedViewStatus"; text: "底面视角"; color: theme.accent }
             StatusBadge { visible: root.designMode; label: root.boardMode ? backend.drawingLayer : backend.currentSheet; highlighted: true }
             StatusBadge { visible: root.designMode; label: backend.zoomText; monospaced: true; implicitWidth: 50 }
             SmallText { text: backend.conflict ? "磁盘冲突" : backend.filePath ? "r" + backend.revision : "OpenGL"; color: backend.conflict ? theme.error : theme.soft; font.pixelSize: 11 }
         }
+    }
+
+    JumpMenu {
+        id: quickJumpMenu
+        objectName: "quickJump"
+        backend: root.backend
+        onRequested: (kind, sheet) => root.openJump(kind, sheet)
+    }
+    JumpCoordinateDialog {
+        id: jumpCoordinateDialog
+        anchors.centerIn: parent
+        backend: root.backend
+        onTargetRequested: row => root.revealJump(row)
+        onClosed: root.focusCanvas()
     }
 
     Menu {
@@ -1182,10 +1526,41 @@ ApplicationWindow {
         MenuItem { action: copyAction }
         MenuItem { text: "删除模块符号"; onTriggered: backend.remove() }
     }
+    Menu {
+        id: windowTabMenu
+        objectName: "windowTabMenu"
+        property string document: ""
+        property bool splittable: false
+        function divide(sideBySide) {
+            if (!backend.documentLayout.canSplit(document)) return
+            root.openDocument(document)
+            backend.documentLayout.split(document, sideBySide)
+            root.focusCanvas()
+        }
+        onClosed: root.focusCanvas()
+        MenuItem { objectName: "closeDocumentTab"; text: "关闭标签"; onTriggered: root.closeTabs(windowTabMenu.document, "one") }
+        MenuItem { objectName: "closeOtherDocumentTabs"; text: "关闭其他标签"; enabled: backend.documentLayout.count > 1; onTriggered: root.closeTabs(windowTabMenu.document, "others") }
+        MenuItem { objectName: "closeAllDocumentTabs"; text: "关闭所有标签"; onTriggered: root.closeTabs(windowTabMenu.document, "all") }
+        MenuSeparator {}
+        MenuItem { objectName: "splitHorizontal"; text: "水平分割"; enabled: windowTabMenu.splittable; onTriggered: windowTabMenu.divide(false) }
+        MenuItem { objectName: "splitVertical"; text: "垂直分割"; enabled: windowTabMenu.splittable; onTriggered: windowTabMenu.divide(true) }
+        MenuSeparator {}
+        MenuItem { objectName: "tabTileAll"; text: "平铺所有"; enabled: backend.documentLayout.count > 1; onTriggered: { root.openDocument(windowTabMenu.document); root.arrangeWindows("grid") } }
+        MenuItem { objectName: "tabMergeAll"; text: "合并所有"; enabled: backend.documentLayout.multiple; onTriggered: root.arrangeWindows("merge") }
+    }
     ToolbarPreferences { id: toolbarPreferences; anchors.centerIn: parent; backend: root.backend; onClosed: root.focusCanvas() }
     LayoutSpacingDialog { id: layoutSpacingDialog; anchors.centerIn: parent; backend: root.backend; onClosed: root.focusCanvas() }
     FindDialog { id: findDialog; anchors.centerIn: parent; backend: root.backend; onResultsRequested: root.showBottom("search", false); onClosed: root.focusCanvas() }
     SimilarDialog { id: similarDialog; anchors.centerIn: parent; backend: root.backend; onResultsRequested: root.showBottom("search", false); onClosed: root.focusCanvas() }
+    Menu {
+        id: libraryEditMenu
+        objectName: "libraryEditMenu"
+        onClosed: root.focusCanvas()
+        MenuItem { objectName: "libraryCopyMenu"; action: copyAction }
+        MenuItem { objectName: "libraryPasteMenu"; action: pasteAction }
+        MenuItem { action: cutAction }
+        MenuItem { text: "删除选中对象"; enabled: root.libraryEditor.canCopy; onTriggered: root.libraryEditor.remove() }
+    }
     Menu {
         id: objectEditMenu
         objectName: "objectEditMenu"
@@ -1193,6 +1568,7 @@ ApplicationWindow {
         MenuItem { action: copyAction }
         MenuItem { action: pasteAction }
         MenuItem { action: cutAction }
+        MenuItem { objectName: "objectTransferLayoutMenu"; action: transferLayoutAction; visible: transferLayoutAction.enabled; height: visible ? implicitHeight : 0 }
         MenuItem { objectName: "objectSimilarMenu"; action: similarAction; enabled: backend.selectionCount > 0 }
         MenuItem { text: "删除选中对象"; enabled: backend.canRemove; onTriggered: backend.remove() }
     }
@@ -1312,8 +1688,8 @@ ApplicationWindow {
         objectName: "openProjectDialog"
         title: "打开 GenCircuit 工程"
         nameFilters: ["GenCircuit 工程 (*.gcp)", "所有文件 (*)"]
-        onAccepted: if (backend.openProject(selectedFile)) root.resetProjectView()
-        onRejected: root.focusCanvas()
+        onAccepted: { if (backend.openProject(selectedFile)) root.resetProjectView(); root.resumeCanvas() }
+        onRejected: root.resumeCanvas()
     }
     SystemDialogs.FileDialog {
         id: saveDialog
@@ -1322,17 +1698,16 @@ ApplicationWindow {
         fileMode: SystemDialogs.FileDialog.SaveFile
         defaultSuffix: "gcp"
         nameFilters: ["GenCircuit 工程 (*.gcp)"]
-        onAccepted: { backend.saveProject(selectedFile); root.focusCanvas() }
-        onRejected: root.focusCanvas()
+        onAccepted: { backend.saveProject(selectedFile); root.resumeCanvas() }
+        onRejected: root.resumeCanvas()
     }
     SystemDialogs.FileDialog {
         id: imageDialog
         objectName: "schematicImageDialog"
         title: "放置图片"
         nameFilters: ["图片 (*.png *.jpg *.jpeg *.bmp *.webp)", "所有文件 (*)"]
-        function resumeCanvas() { Qt.callLater(function() { root.requestActivate(); surface.forceActiveFocus() }) }
-        onAccepted: { backend.openSchematicImage(selectedFile); resumeCanvas() }
-        onRejected: resumeCanvas()
+        onAccepted: { backend.openSchematicImage(selectedFile); root.resumeCanvas() }
+        onRejected: root.resumeCanvas()
     }
     SystemDialogs.FileDialog {
         id: exportDialog
@@ -1343,7 +1718,46 @@ ApplicationWindow {
         fileMode: SystemDialogs.FileDialog.SaveFile
         defaultSuffix: pdf ? "pdf" : root.exportKind === "gerber" ? "zip" : "csv"
         nameFilters: pdf ? ["PDF (*.pdf)"] : root.exportKind === "gerber" ? ["Gerber ZIP (*.zip)"] : ["BOM CSV (*.csv)"]
-        onAccepted: { backend.exportProject(root.exportKind, selectedFile); surface.forceActiveFocus() }
+        onAccepted: { backend.exportProject(root.exportKind, selectedFile, root.bomExportFields); root.resumeCanvas() }
+        onRejected: root.resumeCanvas()
+    }
+    SyncDialog {
+        id: syncDialog
+        anchors.centerIn: parent
+        backend: root.backend
+        onWarningsReported: root.showBottom("log", false)
+        onLocateRequested: target => { backend.focusSyncChange(target); root.focusCanvas() }
+        onExportRequested: syncReportFile.open()
+        onClosed: root.resumeCanvas()
+    }
+    SystemDialogs.FileDialog {
+        id: syncReportFile
+        objectName: "syncReportFileDialog"
+        title: "导出变更报告"
+        fileMode: SystemDialogs.FileDialog.SaveFile
+        defaultSuffix: "csv"
+        nameFilters: ["CSV 表格 (*.csv)"]
+        onAccepted: syncDialog.failure = backend.exportSyncReport(selectedFile, syncDialog.selectedKeys)
+    }
+    DesignatorDialog {
+        id: designatorDialog
+        anchors.centerIn: parent
+        backend: root.backend
+        onBomGroupingRequested: bomDialog.begin(true, root.bomGrouping, true)
+        onClosed: root.focusCanvas()
+    }
+    BomDialog {
+        id: bomDialog
+        anchors.centerIn: parent
+        backend: root.backend
+        onGroupingChosen: fields => { root.bomGrouping = fields; designatorDialog.setGrouping(fields) }
+        onTargetRequested: (fields, configured) => {
+            root.bomGrouping = configured
+            root.bomExportFields = fields
+            root.exportKind = "bom"
+            Qt.callLater(exportDialog.open)
+        }
+        onClosed: if (!configureOnly) root.focusCanvas()
     }
     PlacementExportDialog {
         id: placementExport
@@ -1359,18 +1773,19 @@ ApplicationWindow {
         fileMode: SystemDialogs.FileDialog.SaveFile
         defaultSuffix: root.placementOptions.file_type
         nameFilters: [defaultSuffix.toUpperCase() + " (*." + defaultSuffix + ")"]
-        onAccepted: { backend.exportPlacement(selectedFile, root.placementOptions); surface.forceActiveFocus() }
-        onRejected: surface.forceActiveFocus()
+        onAccepted: { backend.exportPlacement(selectedFile, root.placementOptions); root.resumeCanvas() }
+        onRejected: root.resumeCanvas()
     }
     SystemDialogs.FileDialog {
         id: previewPngDialog
         objectName: "previewPngDialog"
+        property BoardPreview sourcePreview
         title: "导出预览图片"
         fileMode: SystemDialogs.FileDialog.SaveFile
         defaultSuffix: "png"
         nameFilters: ["PNG (*.png)"]
-        onAccepted: { boardPreview.capture(selectedFile); root.focusCanvas() }
-        onRejected: root.focusCanvas()
+        onAccepted: { if (sourcePreview) sourcePreview.capture(selectedFile); root.resumeCanvas() }
+        onRejected: root.resumeCanvas()
     }
     StackupDialog { id: stackupDialog; anchors.centerIn: parent; backend: root.backend; onClosed: surface.forceActiveFocus() }
     BoardRulesDialog { id: netClassDialog; anchors.centerIn: parent; backend: root.backend; theme: root.colors; onClosed: surface.forceActiveFocus() }
@@ -1385,7 +1800,7 @@ ApplicationWindow {
         standardButtons: Dialog.Close
         onClosed: root.focusCanvas()
         contentItem: SmallText {
-            text: "Ctrl+A  全选    Ctrl+C／X／V  复制／剪切／粘贴\nShift+点击  加选    Ctrl+拖动  复制\nCtrl+F  查找对象    F8  设计检查\nF  适应全部（原理图）／翻转板子（PCB）\nHome  PCB 适应全部    Shift+F  2D 预览切换板面\nW  导线    Alt+B  总线    Tab  放置端口参数\nL  网络标签    Shift+L  跨页标识\nAlt+L  折线    Alt+A  圆弧    Alt+Z  贝塞尔\nAlt+R  矩形    N  非连接    T  文本    F2  重命名\nX  PCB 布线    V  过孔 / 换层    E  铺铜\nAlt+M  PCB 测量距离    Shift+C  清除测量\nShift+P  PCB 元件区域分布\nCtrl+Shift+G  对齐网格    Ctrl+Shift+L  左对齐\nR  旋转    Delete  删除    Enter  确认预览 / 结束绘制\nEsc  取消    中键  平移    滚轮  缩放"
+            text: "Ctrl+A  全选    Ctrl+C／X／V  复制／剪切／粘贴\nShift+点击  加选    Ctrl+拖动  复制\nCtrl+F  查找    Ctrl+Shift+F  查找相似对象\nJ  跳转    P／N  上一个／下一个    F8  设计检查\nF  适应全部（原理图）／翻转板子（PCB）\nHome  PCB 适应全部    Shift+F  2D 预览切换板面\nV、W、H／V／T／M  水平／垂直／平铺／合并\nW  导线    Alt+B  总线    Tab  放置端口参数\nL  网络标签    Shift+L  跨页标识\nAlt+L  折线    Alt+A  圆弧    Alt+Z  贝塞尔\nAlt+R  矩形    N  非连接    T  文本    F2  重命名\nCtrl+Shift+X  原理图 → PCB 布局传递\nX  PCB 布线    V  过孔 / 换层    E  铺铜\nAlt+M  PCB 测量距离    Shift+C  清除测量\nShift+P  PCB 元件区域分布\nCtrl+Shift+G  对齐网格    Ctrl+Shift+L  左对齐\nR  旋转    Delete  删除    Enter  确认预览 / 结束绘制\nEsc  取消    中键  平移    滚轮  缩放"
             lineHeight: 1.4
         }
     }

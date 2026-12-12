@@ -8,8 +8,11 @@ ColumnLayout {
     required property Workbench backend
     signal placeRequested(string symbol)
     signal closeRequested()
+    property bool showClose: true
     property string category: "全部"
     property string selectedId: "resistor"
+    readonly property bool sideCategories: width >= 710
+    readonly property bool sidePreviews: width >= 800
     readonly property var categories: ["全部", ...new Set(backend.symbols.map(row => row.category))]
     readonly property var matches: backend.symbols.filter(row => (category === "全部" || row.category === category)
         && (row.name + " " + row.id + " " + row.value + " " + row.footprints.join(" ") + " " + row.category)
@@ -34,11 +37,11 @@ ColumnLayout {
         required property string value
         required property string categoryName
         spacing: 8
-        Cell { text: cells.number; Layout.preferredWidth: 35; leftPadding: 5; color: tones.soft }
+        Cell { visible: library.width >= 350; text: cells.number; Layout.preferredWidth: 35; leftPadding: 5; color: tones.soft }
         Cell { text: cells.name; Layout.fillWidth: true; Layout.preferredWidth: 140 }
-        Cell { text: cells.footprint; Layout.fillWidth: true; Layout.preferredWidth: 135 }
-        Cell { text: cells.value; Layout.preferredWidth: 56 }
-        Cell { text: cells.categoryName; Layout.preferredWidth: 71 }
+        Cell { visible: library.width >= 260; text: cells.footprint; Layout.fillWidth: true; Layout.preferredWidth: 100 }
+        Cell { text: cells.value; Layout.preferredWidth: 50 }
+        Cell { visible: library.sideCategories; text: cells.categoryName; Layout.preferredWidth: 71 }
     }
 
     RowLayout {
@@ -46,7 +49,7 @@ ColumnLayout {
         Layout.leftMargin: 8; Layout.rightMargin: 5
         Layout.preferredHeight: 33
         spacing: 6
-        Cell { text: "器件  /  本地库"; color: tones.accent; font.weight: Font.DemiBold }
+        Cell { visible: library.sideCategories; text: "器件  /  本地库"; color: tones.accent; font.weight: Font.DemiBold }
         TextField {
             id: search
             objectName: "librarySearch"
@@ -61,21 +64,48 @@ ColumnLayout {
             }
             onAccepted: if (library.selected) library.placeRequested(library.selected.id)
         }
-        Cell { text: library.matches.length + " 项"; color: tones.soft; Layout.preferredWidth: 48; horizontalAlignment: Text.AlignHCenter }
+        Cell { visible: library.sideCategories; text: library.matches.length + " 项"; color: tones.soft; Layout.preferredWidth: 48; horizontalAlignment: Text.AlignHCenter }
         ActionButton {
             objectName: "libraryPlace"
-            Layout.preferredWidth: 170; Layout.preferredHeight: 25
-            text: "放置"; glyph: "part"; primary: true; enabled: library.selected !== null
+            Layout.preferredWidth: library.sidePreviews ? 170 : 49; Layout.preferredHeight: 25
+            text: "放置"; glyph: library.sideCategories ? "part" : ""; primary: true; enabled: library.selected !== null
             onClicked: library.placeRequested(library.selected.id)
         }
-        ActionButton { glyph: "close"; tip: "收起元件库"; implicitWidth: 26; onClicked: library.closeRequested() }
+        ActionButton { visible: library.showClose; glyph: "close"; tip: "收起元件库"; implicitWidth: 26; onClicked: library.closeRequested() }
+    }
+    RowLayout {
+        visible: !library.sideCategories
+        Layout.fillWidth: true; Layout.preferredHeight: 31; Layout.leftMargin: 8; Layout.rightMargin: 8
+        ComboBox {
+            id: compactCategory
+            objectName: "libraryCompactCategory"
+            Layout.fillWidth: true; Layout.preferredHeight: 25
+            model: library.categories
+            currentIndex: library.categories.indexOf(library.category)
+            leftPadding: 7; rightPadding: 22; topPadding: 0; bottomPadding: 0
+            contentItem: Cell { text: compactCategory.displayText }
+            indicator: Mark {
+                x: compactCategory.width - width - 6; y: (compactCategory.height - height) / 2
+                width: 14; height: 14; glyph: "down"; ink: tones.accent
+            }
+            background: Rectangle {
+                color: compactCategory.hovered ? tones.hover : tones.field; radius: 4
+                border.color: compactCategory.activeFocus ? tones.accent : tones.stroke
+            }
+            Accessible.name: "器件分类"
+            onActivated: library.category = currentText
+        }
+        Cell { text: library.matches.length + " 项"; color: tones.soft }
     }
     Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: tones.stroke }
-    RowLayout {
+    GridLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
-        spacing: 0
+        columns: 5
+        rowSpacing: 0; columnSpacing: 0
         Rectangle {
+            visible: library.sideCategories
+            Layout.row: 0; Layout.column: 0
             Layout.preferredWidth: 127
             Layout.fillHeight: true
             color: tones.panelTop
@@ -101,15 +131,16 @@ ColumnLayout {
                 }
             }
         }
-        Rectangle { Layout.fillHeight: true; Layout.preferredWidth: 1; color: tones.stroke }
+        Rectangle { visible: library.sideCategories; Layout.row: 0; Layout.column: 1; Layout.fillHeight: true; Layout.preferredWidth: 1; color: tones.stroke }
         ColumnLayout {
+            Layout.row: 0; Layout.column: library.sideCategories ? 2 : 0
             Layout.fillWidth: true; Layout.fillHeight: true
-            Layout.minimumWidth: 360
+            Layout.minimumWidth: 0
             Layout.preferredWidth: 600
             spacing: 0
             Rectangle {
                 Layout.fillWidth: true; Layout.preferredHeight: 25; color: tones.title
-                TableCells { anchors.fill: parent; anchors.rightMargin: 10; number: "序号"; name: "器件"; footprint: "封装"; value: "值"; categoryName: "分类" }
+                TableCells { anchors.fill: parent; anchors.leftMargin: library.width < 350 ? 6 : 0; anchors.rightMargin: 10; number: "序号"; name: "器件"; footprint: "封装"; value: "值"; categoryName: "分类" }
             }
             ListView {
                 id: table
@@ -125,9 +156,12 @@ ColumnLayout {
                     required property var modelData
                     objectName: "symbol-" + modelData.id
                     width: ListView.view.width; height: 23
-                    padding: 0; rightPadding: 10
+                    padding: 0; leftPadding: library.width < 350 ? 6 : 0; rightPadding: 10
                     focusPolicy: Qt.NoFocus
                     Accessible.name: modelData.name
+                    ToolTip.visible: hovered && !library.sidePreviews
+                    ToolTip.delay: 700
+                    ToolTip.text: [modelData.name, modelData.footprint, modelData.value].filter(value => value).join(" · ")
                     background: Rectangle { color: library.selected && library.selected.id === partRow.modelData.id ? tones.selected : partRow.hovered ? tones.hover : partRow.index % 2 ? tones.panelTop : tones.panel }
                     contentItem: TableCells {
                         number: String(partRow.index + 1)
@@ -141,11 +175,19 @@ ColumnLayout {
                 }
             }
         }
-        Rectangle { Layout.fillHeight: true; Layout.preferredWidth: 1; color: tones.stroke }
+        Rectangle {
+            Layout.row: library.sidePreviews ? 0 : 1; Layout.column: library.sidePreviews ? 3 : 0
+            Layout.columnSpan: library.sidePreviews ? 1 : 3
+            Layout.fillHeight: library.sidePreviews; Layout.fillWidth: !library.sidePreviews
+            Layout.preferredWidth: 1; Layout.preferredHeight: 1; color: tones.stroke
+        }
         RowLayout {
-            Layout.fillWidth: false
+            Layout.row: library.sidePreviews ? 0 : 2; Layout.column: library.sidePreviews ? 4 : 0
+            Layout.columnSpan: library.sidePreviews ? 1 : 3
+            Layout.fillWidth: !library.sidePreviews
             Layout.preferredWidth: 218
-            Layout.fillHeight: true
+            Layout.fillHeight: library.sidePreviews
+            Layout.preferredHeight: Math.min(102, Math.max(51, library.height * 0.32))
             Layout.margins: 5
             spacing: 5
             ColumnLayout {

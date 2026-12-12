@@ -2,7 +2,7 @@ from dataclasses import dataclass
 import fnmatch
 import re
 
-from . import arrange, board, bus, fragments, library, project, schematic, schematic_graphics
+from . import arrange, board, bus, fragments, library, project, references, schematic, schematic_graphics
 from .validation import ProjectError, array, identifier, lookup, mapping, number, unique
 
 
@@ -11,6 +11,7 @@ KINDS = {
                   'connector': '跨页连接标识', 'bus': '总线', 'busentry': '总线分支', 'block': '层次模块',
                   'noconnect': '非连接标识', 'pin': '引脚', 'text': '文本', 'graphic': '图形 / 图片'},
     'pcb': {'placement': '元件', 'track': '走线', 'via': '过孔', 'silkline': '丝印折线', 'silktext': '丝印文本',
+            'silkshape': '丝印图形',
             'pour': '铺铜区域', 'keepout': '禁止区域', 'cutout': '挖槽', 'outline': '板框', 'pad': '焊盘'},
 }
 FIELDS = {'ref': '位号', 'id': '对象 ID', 'symbol': '器件', 'value': '数值 / 型号', 'footprint': '封装', 'rotation': '角度',
@@ -26,7 +27,7 @@ KIND_FIELDS = {
     'text': ('id', 'text', 'size', 'rotation'),
     'graphic': ('id', 'type', 'width', 'style', 'color', 'fill'),
     'placement': ('ref', 'footprint', 'value', 'side', 'rotation', 'layer'), 'track': ('id', 'net', 'layer', 'width'),
-    'via': ('id', 'net', 'span', 'diameter', 'drill'), 'silkline': ('id', 'layer', 'width'),
+    'via': ('id', 'net', 'span', 'diameter', 'drill'), 'silkline': ('id', 'layer', 'width'), 'silkshape': ('id', 'layer', 'width', 'shape'),
     'silktext': ('id', 'text', 'layer', 'size', 'rotation'), 'pour': ('id', 'name', 'net', 'layer', 'priority', 'locked', 'shape'),
     'keepout': ('id', 'name', 'layers', 'shape'), 'cutout': ('id', 'shape'), 'outline': ('id', 'shape'),
     'pad': ('id', 'ref', 'pin', 'net', 'layers', 'shape', 'drill'),
@@ -36,7 +37,7 @@ EDITABLE = {
     'connector': ('name', 'direction', 'rotation'), 'text': ('text', 'size', 'rotation'),
     'graphic': ('width', 'style', 'color', 'fill'), 'bus': ('name',),
     'placement': ('side', 'rotation'), 'track': ('layer', 'width'), 'via': ('diameter', 'drill'),
-    'silkline': ('layer', 'width'), 'silktext': ('text', 'layer', 'size', 'rotation'),
+    'silkline': ('layer', 'width'), 'silktext': ('text', 'layer', 'size', 'rotation'), 'silkshape': ('layer', 'width'),
     'pour': ('name', 'layer', 'priority', 'locked'), 'keepout': ('name',),
 }
 REPLACEABLE = {'part': ('ref', 'value'), 'text': ('text',), **dict.fromkeys(('label', 'port', 'connector', 'bus'), ('name',))}
@@ -224,7 +225,6 @@ def records(document, catalog, view, scope, sheet, objects=None, kinds=None, mem
         membership = {}
         schematic.analyze(document['schematic'], membership, catalog)
     membership = membership or {}
-    parts = {item['ref']: item for item in schematic.all_parts(document['schematic'])} if view == 'pcb' else {}
     pages = {page['id']: page['name'] for page in document['schematic']['sheets']}
     for identity, name, section in sections(document, view, scope, sheet):
         entries = [(key, item, None) for key, item in fragments.entries(section, view)]
@@ -242,14 +242,18 @@ def records(document, catalog, view, scope, sheet, objects=None, kinds=None, mem
             values = {key: item.get(key) for key in KIND_FIELDS[entity]}
             if 'id' in values:
                 values['id'] = object_id
+            if entity in ('part', 'placement'):
+                values['ref'] = references.display(item)
             if entity == 'placement':
-                values.update(layer=board.component_layer(item), value=parts.get(object_id, {}).get('value'))
+                values.update(layer=board.component_layer(item), value=item.get('value'))
             if entity == 'wire':
                 values['net'] = membership.get(identity, {}).get('wire', {}).get(object_id)
             elif entity == 'busentry':
                 values['net'] = buses[item['bus']][item['member']]
             elif entity == 'block':
                 values['name'] = pages[item['child']]
+            elif entity == 'pad' and owner is None:
+                values.update(pin=item['number'], layers=board.pad_layers(library.make_pad(item), board.copper_layers(section)))
             if 'shape' in values and isinstance(item['shape'], dict):
                 values['shape'] = item['shape']['type']
             for key in ('span', 'layers'):
@@ -281,8 +285,8 @@ def criteria_for(kind, comparisons, case_sensitive):
     for entry in array(comparisons, '属性条件'):
         mapping(entry, '属性条件', ('field', 'match', 'value'))
         field, match = entry['field'], entry['match']
-        lookup(field, (*KIND_FIELDS[kind], '*'), '查找属性')
-        lookup(match, PROPERTY_MATCH, '属性条件')
+        if field not in (*KIND_FIELDS[kind], '*') or match not in PROPERTY_MATCH:
+            raise ProjectError(f'不支持此属性条件：{field} / {match}')
         if match in ('contains', 'wildcard', 'regex'):
             value = text_pattern(entry['value'], match, case_sensitive)
         elif field == '*':
@@ -361,7 +365,8 @@ def matches(document, query, catalog, membership=None):
     if mode != 'text' or 'criteria' in query:
         raise ProjectError('查找类型须为 text 或 similar')
     mode = query.get('match', 'contains')
-    lookup(mode, TEXT_MATCH, '文字匹配方式')
+    if mode not in TEXT_MATCH:
+        raise ProjectError(f'未知的文字匹配方式：{mode}')
     scope_fields = {key for name in (KINDS[view] if kinds is None else kinds) for key in KIND_FIELDS[name]}
     field = query.get('field', '')
     if not isinstance(field, str) or (field and field not in scope_fields):
@@ -389,63 +394,13 @@ def report(document, query, catalog=None, membership=None, limit=MAX_ROWS, offse
             'count': count, 'replaceable': editable, 'offset': offset, 'limited': offset + len(rows) < count}
 
 
-def renamed_object(key, references):
-    kind, identity = key
-    if kind in ('part', 'placement'):
-        return kind, references.get(identity, identity)
-    if kind in ('noconnect', 'pin', 'pad'):
-        ref, _, pin = identity.partition('.')
-        return kind, f'{references.get(ref, ref)}.{pin}'
-    return kind, identity
-
-
-def remap_refs(document, references):
-    diagram, layout = document['schematic'], document['pcb']
-    refs = {part['ref'] for part in schematic.all_parts(diagram)}
-    board_refs = {place['ref'] for place in layout['placements']} | {ref for net in layout['nets'] for ref, _ in net['pins']}
-    names = [references.get(ref, ref) for ref in refs | board_refs]
-    unique(names, '替换后的位号')
-
-    def anchor(value):
-        if isinstance(value, dict) and 'pin' in value and value['pin'][0] in references:
-            ref, pin = value['pin']
-            return {'pin': [references[ref], pin]}
-        return value
-
-    for sheet in diagram['sheets']:
-        if any(part['ref'] in references for part in sheet['parts']):
-            for part in sheet['parts']:
-                part['ref'] = references.get(part['ref'], part['ref'])
-            for mark in sheet['no_connects']:
-                mark['ref'] = references.get(mark['ref'], mark['ref'])
-            project.remap_anchors(sheet, anchor)
-    for place in layout['placements']:
-        place['ref'] = references.get(place['ref'], place['ref'])
-    names, renames = set(), {}
-    for net in layout['nets']:
-        name, pins = net['name'], net['pins']
-        updated = sorted([references.get(ref, ref), pad] for ref, pad in pins)
-        if pins and updated != sorted(pins) and name.startswith('N$') and '/' not in name:
-            renamed = 'N$' + '.'.join(updated[0])
-            if renamed != name:
-                renames[name] = renamed
-        names.add(name)
-        net['pins'] = updated
-    unique([renames.get(name, name) for name in names], '替换后的 PCB 网络名')
-    stale = {item['net'] for item in (*layout['tracks'], *layout['vias'])} - names
-    if collisions := stale & set(renames.values()):
-        raise ProjectError(f'PCB 有旧铜对象使用网络 {min(collisions)}，请先处理旧走线或过孔')
-    if renames:
-        for net in layout['nets']:
-            net['name'] = renames.get(net['name'], net['name'])
-        layout['nets'].sort(key=lambda net: net['name'])
-        project.reassign_net_references(layout, renames, layout['nets'])
-
-
 def replace(document, data, catalog):
     query = data['query']
     if not isinstance(query, dict) or query.get('type') != 'text' or query.get('view', 'schematic') != 'schematic':
         raise ProjectError('替换仅用于原理图文字查找')
+    local = data.get('local', False)
+    if type(local) is not bool:
+        raise ProjectError('local 必须是布尔值')
     replacement = as_text(data['replacement'], '替换内容', allow_empty=True)
     target = tuple(array(data['target'], '替换目标 [图页, 类型, ID, 属性]', 4)) if 'target' in data else None
     changes = [hit for hit in matches(document, query, catalog) if hit.editable and (target is None or hit.key == target)]
@@ -472,7 +427,7 @@ def replace(document, data, catalog):
             project.change_sheet(document['schematic'], record.kind + '.update',
                                  {'sheet': record.sheet, 'id': record.identity, key: value}, catalog)
     if refs:
-        remap_refs(document, refs)
+        project.reassign_designators(document, {old: (new, None) for old, new in refs.items()}, local=local)
 
 
 def editable_fields(kind, items):

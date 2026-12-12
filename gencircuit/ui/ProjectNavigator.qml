@@ -12,30 +12,30 @@ Rectangle {
     signal removeRequested(var sheet)
     signal blockRequested(string sheet)
     signal focusRequested()
-    property int page: 0
+    required property int page
     property bool expanded: true
     color: tones.panel
     Theme { id: tones }
 
     function showSearch() {
-        page = 3
         search.forceActiveFocus()
         search.selectAll()
     }
 
     function reset() {
-        page = 0
         expanded = true
         search.clear()
     }
 
     function activate(row) {
-        focusRequested()
         if (row.kind === "project") expanded = !expanded
         else if (row.kind === "view") viewRequested(row.id)
         else if (row.kind === "sheet") sheetRequested(row.id)
-        else if (page === 1) backend.focusNet(row.id)
-        else backend.focusObject(row.kind, row.id, row.sheet)
+        else {
+            focusRequested()
+            if (page === 1) backend.focusNet(row.id)
+            else backend.focusObject(row.kind, row.id, row.sheet)
+        }
     }
 
     readonly property var entries: {
@@ -110,24 +110,6 @@ Rectangle {
         spacing: 0
         RowLayout {
             Layout.fillWidth: true
-            spacing: 0
-            Repeater {
-                model: ["图页", "网络", "元件", "对象"]
-                delegate: WorkspaceTab {
-                    required property int index
-                    required property string modelData
-                    objectName: "nav-tab-" + index
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 42
-                    Layout.preferredWidth: 50
-                    text: modelData
-                    active: navigator.page === index
-                    onClicked: { navigator.page = index; search.clear() }
-                }
-            }
-        }
-        RowLayout {
-            Layout.fillWidth: true
             Layout.margins: 8
             spacing: 5
             TextField {
@@ -179,7 +161,8 @@ Rectangle {
                 readonly property bool current: viewRow ? modelData.id === navigator.backend.mode :
                     sheetRow ? navigator.backend.mode === "schematic" && modelData.id === navigator.backend.currentSheet :
                     navigator.page === 1 ? modelData.id === navigator.backend.highlightedNet : !projectRow &&
-                    (!modelData.sheet || modelData.sheet === navigator.backend.currentSheet) && navigator.backend.selectionTitle.endsWith(" · " + modelData.id)
+                    (!modelData.sheet || modelData.sheet === navigator.backend.currentSheet) &&
+                    navigator.backend.selectedObject[0] === modelData.kind && navigator.backend.selectedObject[1] === modelData.id
                 width: ListView.view.width
                 height: 28
                 leftPadding: sheetRow ? 27 + 12 * Math.min(modelData.depth, 4) : viewRow ? 27 : 9

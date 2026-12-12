@@ -3,18 +3,25 @@ import csv
 import io
 import zipfile
 
-from . import board, library, pours, profile, schematic
-from .fabrication import MASK_ALLOWANCE, drill_spans, legend_primitives
+from . import board, bom, library, pours, profile, references, schematic
+from .fabrication import drill_spans, legend_primitives, pad_opening
 from .project import ProjectError, check
 from .storage import atomic_write
 
 
-def write_bom(project, target):
+def write_bom(project, target, group_by=None):
+    references.require_assigned(schematic.all_parts(project['schematic']))
     rows = io.StringIO(newline='')
     writer = csv.writer(rows)
-    writer.writerow(('Reference', 'Value', 'Symbol', 'Footprint'))
-    for part in sorted(schematic.all_parts(project['schematic']), key=lambda item: item['ref']):
-        writer.writerow(tuple(part[key] for key in ('ref', 'value', 'symbol', 'footprint')))
+    fields = None if group_by is None else bom.grouping(group_by)
+    columns = ('references', 'value', 'symbol', 'footprint')
+    if fields is None:
+        writer.writerow(('Reference', 'Value', 'Symbol', 'Footprint'))
+    else:
+        columns = ('references', 'quantity', *columns[1:])
+        writer.writerow(('References', 'Quantity', 'Value', 'Symbol', 'Footprint'))
+    for row in bom.grouped_rows(project, fields):
+        writer.writerow(tuple(row[key] for key in columns))
     atomic_write(target, rows.getvalue().encode('utf-8-sig'))
 
 
@@ -32,9 +39,23 @@ def manufacturing_layers(layout, fills=None, catalog=library.BUILTIN):
     def circular(width):
         return 'C', round(width, 6), 0
 
-    def aperture(pad, allowance=0):
-        width, height = (round(span + allowance, 6) for span in pad.size)
-        return circular(width) if pad.shape == 'circle' else ('R' if pad.shape == 'rect' else 'O', width, height)
+    def pad_features(pads):
+        features, regions = [], []
+        for at, pad in pads:
+            width, height = pad.size
+            if pad.shape == 'circle':
+                features.append((circular(width), at, at))
+            elif not pad.corner and pad.rotation % 90 == 0:
+                if pad.rotation % 180:
+                    width, height = height, width
+                features.append((('R' if pad.shape == 'rect' else 'O', width, height), at, at))
+            else:
+                shape = board.pad_shape(at, pad)
+                if shape.corners:
+                    regions.append(pours.copper_area(shape))
+                else:
+                    features.append((circular(shape.radius * 2), shape.start, shape.end))
+        return features, regions
 
     def header(function, apertures):
         lines = ['G04 GenCircuit RS-274X*', '%FSLAX66Y66*%', '%MOMM*%', f'%TF.FileFunction,{function}*%', '%LPD*%']
@@ -100,19 +121,23 @@ def manufacturing_layers(layout, fills=None, catalog=library.BUILTIN):
         return '\n'.join(lines + ['M02*', ''])
 
     def plated_drills(holes, start, end, kind):
-        tools = {width: index + 1 for index, width in enumerate(sorted({width for width, _ in holes}))}
+        def drill_coords(at):
+            return f'X{at[0] - left:.6f}Y{bottom - at[1]:.6f}'
+
+        tools = {width: index + 1 for index, width in enumerate(sorted({width for width, _, _ in holes}))}
         lines = ['M48', ';TYPE=PLATED', f'; #@! TF.FileFunction,Plated,{start},{end},{kind}', 'METRIC']
         lines.extend(f'T{tool:02d}C{width:.6f}' for width, tool in tools.items())
         lines.append('%')
         active_tool = None
-        for width, at in sorted(holes):
+        for width, first, last in holes:
             if width != active_tool:
                 lines.append(f'T{tools[width]:02d}')
                 active_tool = width
-            lines.append(f'X{at[0] - left:.6f}Y{bottom - at[1]:.6f}')
+            stop = f'G85{drill_coords(last)}' if first != last else ''
+            lines.append(drill_coords(first) + stop)
         return '\n'.join(lines + ['M30', ''])
 
-    pads = list(board.pad_positions(layout, catalog=catalog).values())
+    pads = [(at, pad) for at, pad, _ in board.pad_targets(layout, catalog).values()]
     shapes = list(board.copper_shapes(layout, catalog))
     fills = board.fill_pours(layout, shapes) if fills is None else fills
     regions = defaultdict(list)
@@ -121,17 +146,16 @@ def manufacturing_layers(layout, fills=None, catalog=library.BUILTIN):
     result = {}
     for index, layer in enumerate(layers, 1):
         side = 'Top' if index == 1 else 'Bot' if index == len(layers) else 'Inr'
-        features = [(aperture(pad), at, at) for at, pad in pads if layer in board.pad_layers(pad, layers)]
+        features, pad_regions = pad_features((at, pad) for at, pad in pads if layer in board.pad_layers(pad, layers))
         features.extend((circular(shape.radius * 2), shape.start, shape.end) for shape in shapes
                         if layer in shape.layers and shape.key[0] != 'pad')
-        result[f'{layer}.gbr'] = gerber(f'Copper,L{index},{side}', features, regions[layer])
+        result[f'{layer}.gbr'] = gerber(f'Copper,L{index},{side}', features, [*regions[layer], *pad_regions])
     for layer, side in zip(board.OUTER_LAYERS, ('Top', 'Bot')):
-        result[f'{layer[0]}.Mask.gbr'] = gerber(f'Soldermask,{side}', [
-            (aperture(pad, MASK_ALLOWANCE), at, at) for at, pad in pads if layer in pad.layers
-        ])
-        paste = [(aperture(pad), at, at) for at, pad in pads if not pad.drill and layer in pad.layers]
-        if paste:
-            result[f'{layer[0]}.Paste.gbr'] = gerber(f'Paste,{side}', paste)
+        for surface, extension, function in (('mask', 'Mask', 'Soldermask'), ('paste', 'Paste', 'Paste')):
+            features, openings = pad_features((at, opening) for at, pad in pads if layer in pad.layers
+                                              if (opening := pad_opening(pad, surface)) is not None)
+            if surface == 'mask' or features or openings:
+                result[f'{layer[0]}.{extension}.gbr'] = gerber(f'{function},{side}', features, openings)
     strokes, circles = legend_primitives(layout, catalog)
     ink = defaultdict(list)
     if layout['silk_texts']:

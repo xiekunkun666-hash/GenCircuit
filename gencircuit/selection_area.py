@@ -1,7 +1,7 @@
 from PySide6.QtCore import QPointF
 from PySide6.QtGui import QPainterPath, QTransform
 
-from . import board, fragments, paint, schematic, silk
+from . import board, fragments, library, paint, schematic, silk
 from .geometry import transform
 
 
@@ -81,8 +81,12 @@ def board_areas(editor, pixel):
             if shown['Pads']:
                 for at, pad in board.placed_pads(item, footprint):
                     if any(shown[layer] for layer in board.pad_layers(pad, editor.copper)):
-                        shape = board.pad_shape(at, pad)
-                        area.addPath(rect(shape.limits) if shape.rectangle else line((shape.start, shape.end), shape.radius * 2))
+                        area.addPath(paint.pad_path(at, pad))
+        elif kind == 'pad':
+            pad = library.make_pad(item)
+            if not shown['Pads'] or not any(shown[layer] for layer in board.pad_layers(pad, editor.copper)):
+                continue
+            area = paint.pad_path(pad.at, pad)
         elif kind == 'via':
             if not shown['Pads'] or not any(shown[layer] for layer in board.via_layers(item, editor.copper)):
                 continue
@@ -91,6 +95,10 @@ def board_areas(editor, pixel):
             if not shown[item['layer']]:
                 continue
             area = silk.text_path(item) if kind == 'silktext' else line(item['points'], item['width'])
+        elif kind == 'silkshape':
+            if not shown[item['layer']]:
+                continue
+            area = paint.stroke_area(paint.profile_path(item['shape']), item['width'])
         else:
             if not editor.profile_visible(key):
                 continue

@@ -189,6 +189,7 @@ def run(output=None):
         capture(window, output, 'placed-schematic.png')
 
         click_item(window, 'syncButton')
+        click_item(window, 'syncApply')
         click_item(window, 'nav-tab-2')
         for ref, at in [('J1', (18, 14)), ('TP1', (6, 14)), ('TP2', (30, 14))]:
             click_item(window, f'nav-item-{ref}')
@@ -208,7 +209,7 @@ def run(output=None):
         assert saved == editor.doc and not editor.dirty and saved['format'] == project.FORMAT
         editor.openProject(QUrl.fromLocalFile(str(target)))
         QTest.qWait(100)
-        assert not controller.tabs and not editor.erc and not editor.drc
+        assert not controller.open_tabs and not editor.erc and not editor.drc
         click_item(window, 'bottom-projectLibrary')
         click_item(window, 'projectLibraryTab-symbol')
         click_item(window, 'project-library-row-symbol-GuiSymbol')

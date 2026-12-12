@@ -1,17 +1,32 @@
 from collections import defaultdict
+from dataclasses import replace
 
-from . import board, profile
+from . import board, library, profile
 
 MASK_ALLOWANCE = 0.1
+
+
+def pad_opening(pad, surface):
+    expansion = getattr(pad, surface)
+    if expansion is None:
+        if surface == 'paste' and pad.drill:
+            return None
+        expansion = MASK_ALLOWANCE / 2 if surface == 'mask' else 0
+    width, height = (round(dimension + 2 * expansion, 6) for dimension in pad.size)
+    if min(width, height) < 0.000002:
+        return None
+    corner = min(50, max(0, pad.radius + expansion) * 100 / min(width, height)) if pad.corner else 0
+    return replace(pad, diameter=width, height=height, corner=corner)
 
 
 def drill_spans(layout, pads, layers):
     numbered = {layer: index for index, layer in enumerate(layers)}
     drills = defaultdict(set)
-    drills[0, len(layers) - 1] = {(pad.drill, at) for at, pad in pads if pad.drill}
+    drills[0, len(layers) - 1] = {(pad.drill, *sorted(pad.drill_points(at))) for at, pad in pads if pad.drill}
     for via in layout['vias']:
         start, end = sorted(numbered[layer] for layer in via['span'])
-        drills[start, end].add((via['drill'], tuple(via['at'])))
+        at = tuple(via['at'])
+        drills[start, end].add((via['drill'], at, at))
     return {span: sorted(holes) for span, holes in sorted(drills.items()) if holes}
 
 
@@ -29,8 +44,14 @@ def legend_primitives(layout, catalog):
                 corners = [board.placed_point(place, at) for at in points]
                 strokes[layer].extend((width, start, end) for start, end in profile.edges(corners))
             else:
-                start, end = (board.placed_point(place, graphic[key]) for key in ('start', 'end'))
-                strokes[layer].append((width, start, end))
+                points = [board.placed_point(place, at) for at in library.graphic_points(graphic)]
+                strokes[layer].extend((width, start, end) for start, end in zip(points, points[1:]))
     for item in layout['silk_lines']:
         strokes[item['layer']].extend((item['width'], start, end) for start, end in zip(item['points'], item['points'][1:]))
+    for item in layout['silk_shapes']:
+        layer, width, shape = item['layer'], item['width'], item['shape']
+        if shape['type'] == 'circle':
+            circles[layer].append((width, tuple(shape['center']), shape['radius']))
+        else:
+            strokes[layer].extend((width, start, end) for start, end in profile.edges(profile.vertices(shape)))
     return strokes, circles

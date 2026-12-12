@@ -137,7 +137,7 @@ def solve(layout, conductors, rules):
     inside = contour(layout['outline'], edge, inward=True).difference(
         union_all([contour(cutout['shape'], edge) for cutout in layout['cutouts']]))
     blocked = [(region['layers'], contour(region['shape'])) for region in layout['keepouts'] if 'pour' in region['blocks']]
-    nets = {net['name'] for net in layout['nets']}
+    nets = rules.net_names
     by_layer = defaultdict(list)
     for shape in conductors:
         for layer in shape.layers:
@@ -159,8 +159,7 @@ def solve(layout, conductors, rules):
         boundary = contour(zone['shape'], inward=True).intersection(layer_area)
         if boundary.is_empty:
             continue
-        thermal_gap = zone['thermal_gap'] if zone['connection'] == 'thermal' else 0
-        margin = max(rules.maximum_clearance, thermal_gap) + ARC_TOLERANCE + GUARD
+        margin = max(rules.maximum_clearance, zone['thermal_gap']) + ARC_TOLERANCE + GUARD
         window = expanded(boundary.bounds, margin)
         overlaps = [(other_net, island) for other_net, island in earlier[layer]
                     if profile.bounds_overlap(island.polygon.bounds, window)]
@@ -170,16 +169,17 @@ def solve(layout, conductors, rules):
         thermal_pads = []
         for shape_index in sorted(index.query(box(*window))):
             shape = shapes[shape_index]
-            if net is None or net != shape.net:
+            if net is None or net != shape.net or shape.connection == 'none':
                 obstacles.append(copper_area(shape, rules.clearance(net, shape.net), conservative=True))
                 continue
             copper = copper_area(shape)
             if shape.drill:
-                hole = rounded(Point(shape.center), shape.drill / 2, conservative=True)
+                hole = rounded(shape.bore, shape.drill / 2, conservative=True)
                 obstacles.append(hole)
                 copper = copper.difference(hole)
             contact_shapes.append((shape.key, copper))
-            if zone['connection'] == 'thermal' and shape.key[0] == 'pad':
+            connection = zone['connection'] if shape.connection == 'inherit' else shape.connection
+            if connection == 'thermal' and shape.key[0] == 'pad':
                 gap = copper_area(shape, zone['thermal_gap'], conservative=True)
                 if gap.intersects(boundary):
                     thermal_pads.append((shape, copper, gap))

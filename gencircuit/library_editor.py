@@ -2,14 +2,15 @@ from collections import defaultdict
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
-from . import board, library
-from .geometry import distance, transform
+from . import board, fragments, library, schematic_graphics
+from .geometry import distance
 from .validation import ProjectError, number
+from .workspace import library_tab
 
 
-TERMINALS = {'symbol': 'pins', 'footprint': 'pads'}
+TERMINALS = library.TERMINALS
 OBJECT_LABELS = {'graphics': '图形', 'pads': '焊盘', 'pins': '引脚'}
-TOOLS = {'select': '选择', 'pan': '平移', 'pin': '引脚', 'pad': '焊盘', **library.GRAPHICS}
+TOOLS = {'select': '选择', 'pan': '平移', 'pin': '引脚', 'pad': '焊盘', **library.DRAW_GRAPHICS}
 ROTATIONS = {'0': '0° 向右', '90': '90° 向下', '180': '180° 向左', '270': '270° 向上'}
 GRIDS = {'symbol': (5, 10, 20, 50), 'footprint': (0.05, 0.1, 0.25, 0.5, 1)}
 
@@ -23,11 +24,6 @@ def pair_fields(key, name, point):
     return [field(key + '-x', f'{name} X', point[0]), field(key + '-y', f'{name} Y', point[1])]
 
 
-def translate(item, delta):
-    keys = ('at',) if 'at' in item else ('center',) if 'center' in item else ('start', 'end')
-    return {**item, **{key: list(transform(item[key], delta)) for key in keys}}
-
-
 class LibraryEditor(QObject):
     changed = Signal()
     focusDrawing = Signal(float, float)
@@ -36,9 +32,9 @@ class LibraryEditor(QObject):
     def __init__(self, editor):
         super().__init__(editor)
         self.editor = editor
-        self.open_tabs = []
         self.active = None
-        self.selected = None
+        self.selection = ()
+        self.paste_data = None
         self.tool = 'select'
         self.grid_indices = {'symbol': 1, 'footprint': 2}
         self.grid_visible = True
@@ -52,17 +48,14 @@ class LibraryEditor(QObject):
         kind, identity = tab or self.active or ('', '')
         return next((row for row in self.editor.doc['library'].get(kind, ()) if row['id'] == identity), None)
 
-    def clear(self):
-        self.open_tabs.clear()
-        self.hide()
+    @property
+    def open_tabs(self):
+        return {tab for key in self.editor.document_layout.keys if (tab := library_tab(key)) is not None}
 
     def refresh(self):
-        self.open_tabs = [tab for tab in self.open_tabs if self.entry(tab) is not None]
-        if self.active and self.active not in self.open_tabs:
-            self.hide()
-            return
-        if self.selected and self.selected_entry() is None:
-            self.selected = None
+        entry = self.entry()
+        keys = {key for key, _ in fragments.library_entries(entry, self.kind)} if entry else set()
+        self.selection = tuple(key for key in self.selection if key in keys)
         self.changed.emit()
 
     @Property(bool, notify=changed)
@@ -82,41 +75,11 @@ class LibraryEditor(QObject):
         entry = self.entry()
         return f'{library.KINDS[self.kind]} · {entry["name"]}' if entry else ''
 
-    @Property('QVariantList', notify=changed)
-    def tabs(self):
-        return [{'kind': kind, 'id': identity, 'name': entry['name'], 'label': library.KINDS[kind]}
-                for kind, identity in self.open_tabs if (entry := self.entry((kind, identity))) is not None]
-
-    @Slot(str, str, result=bool)
-    def open(self, kind, identity):
-        tab = kind, identity
-        if kind not in TERMINALS or self.entry(tab) is None:
-            return False
-        if tab not in self.open_tabs:
-            self.open_tabs.append(tab)
+    def activate(self, tab):
         if tab != self.active:
-            self.active, self.selected, self.tool, self.next_override = tab, None, 'select', ''
+            self.active, self.selection, self.tool, self.next_override = tab, (), 'select', ''
+            self.paste_data = None
             self.changed.emit()
-        return True
-
-    @Slot(str, str)
-    def close(self, kind, identity):
-        tab = kind, identity
-        if tab in self.open_tabs:
-            index = self.open_tabs.index(tab)
-            self.open_tabs.remove(tab)
-            if tab == self.active:
-                if self.open_tabs:
-                    self.open(*self.open_tabs[min(index, len(self.open_tabs) - 1)])
-                else:
-                    self.hide()
-            else:
-                self.changed.emit()
-
-    @Slot()
-    def hide(self):
-        self.active, self.selected, self.tool, self.next_override = None, None, 'select', ''
-        self.changed.emit()
 
     @Property(str, notify=changed)
     def activeTool(self):
@@ -124,9 +87,9 @@ class LibraryEditor(QObject):
 
     @Slot(str)
     def setTool(self, tool):
-        if not self.active or tool not in ('select', 'pan', 'pad' if self.kind == 'footprint' else 'pin', *library.GRAPHICS):
+        if not self.active or tool not in ('select', 'pan', 'pad' if self.kind == 'footprint' else 'pin', *library.DRAW_GRAPHICS):
             return
-        self.tool, self.selected = tool, None
+        self.tool, self.selection, self.paste_data = tool, (), None
         self.changed.emit()
 
     @Property('QStringList', notify=changed)
@@ -139,7 +102,10 @@ class LibraryEditor(QObject):
 
     @property
     def grid(self):
-        return GRIDS[self.kind][self.gridChoice]
+        return self.grid_for(self.kind)
+
+    def grid_for(self, kind):
+        return GRIDS[kind][self.grid_indices[kind]]
 
     @Slot(int)
     def setGrid(self, index):
@@ -165,17 +131,37 @@ class LibraryEditor(QObject):
         terminals = [{'group': group, 'id': item['number'], 'name': item['name'] if group == 'pins' else library.PAD_SHAPES[item['shape']],
                       'label': OBJECT_LABELS[group], 'at': item['at']} for item in entry[group]]
         return terminals + [{'group': 'graphics', 'id': item['id'], 'name': library.GRAPHICS[item['type']],
-                             'label': '图形', 'at': item.get('start', item.get('center'))} for item in entry['graphics']]
+                             'label': '图形', 'at': library.graphic_points(item)[0]} for item in entry['graphics']]
+
+    @property
+    def selected(self):
+        return self.selection[0] if len(self.selection) == 1 else None
 
     @Property(str, notify=changed)
     def objectKey(self):
         return ':'.join(self.selected) if self.selected else ''
+
+    @Property('QStringList', notify=changed)
+    def objectKeys(self):
+        return [':'.join(key) for key in self.selection]
+
+    @Property(bool, notify=changed)
+    def canCopy(self):
+        return bool(self.selection)
+
+    @Property(bool, notify=changed)
+    def canPaste(self):
+        return self.active is not None and self.editor.clipboard_state[0]
 
     @Property(str, notify=changed)
     def propertiesTitle(self):
         if self.selected:
             group, identity = self.selected
             return f'{OBJECT_LABELS[group]} · {identity}'
+        if self.selection:
+            return f'已选 {len(self.selection)} 个对象'
+        if self.tool == 'paste':
+            return '粘贴预览'
         if self.tool not in ('select', 'pan'):
             return f'放置{TOOLS[self.tool]}'
         return (library.KINDS[self.kind] + '属性') if self.kind else ''
@@ -189,14 +175,63 @@ class LibraryEditor(QObject):
         return next((item for item in entry[group] if item[key] == identity), None)
 
     def select(self, target):
-        self.selected = target
-        self.changed.emit()
+        self.select_many((target,) if target else ())
+
+    def select_many(self, targets):
+        selection = tuple(dict.fromkeys(targets))
+        if selection != self.selection:
+            self.selection = selection
+            self.changed.emit()
+
+    def toggle(self, target):
+        self.select_many((key for key in self.selection if key != target) if target in self.selection else (*self.selection, target))
+
+    @Slot()
+    def selectAll(self):
+        if entry := self.entry():
+            self.setTool('select')
+            self.select_many(key for key, _ in fragments.library_entries(entry, self.kind))
+
+    @Slot(result=bool)
+    def copySelection(self):
+        if not self.selection:
+            return False
+        try:
+            fragment = fragments.capture(self.editor.doc, self.kind, self.selection, entry_id=self.identity)
+            return self.editor.copy_fragment(fragment)
+        except ProjectError as error:
+            self.editor._announce(str(error), True)
+            return False
+
+    @Slot()
+    def cutSelection(self):
+        if self.copySelection():
+            self.remove()
+
+    def begin_paste(self):
+        if self.canPaste and (prepared := self.editor.read_clipboard(self.kind)) is not None:
+            self.paste_data, self.tool, self.selection = prepared[0], 'paste', ()
+            self.changed.emit()
+
+    def paste_offset(self, at):
+        return [round(value - baseline, 6) for value, baseline in zip(at, self.paste_data['origin'])]
+
+    def finish_paste(self, at):
+        if self.paste_data is None:
+            return False
+        before = {key for key, _ in fragments.library_entries(self.entry(), self.kind)}
+        operation = {'op': 'selection.paste', 'fragment': self.paste_data, 'entry': self.identity, 'offset': self.paste_offset(at)}
+        if not self.editor.commit([operation], f'已粘贴到{library.KINDS[self.kind]}'):
+            return False
+        self.setTool('select')
+        self.select_many(key for key, _ in fragments.library_entries(self.entry(), self.kind) if key not in before)
+        return True
 
     @Slot(str, str)
     def focusObject(self, group, identity):
         row = next((row for row in self.objects if row['group'] == group and row['id'] == identity), None)
         if row:
-            self.tool = 'select'
+            self.setTool('select')
             self.select((group, identity))
             self.focusDrawing.emit(*row['at'])
 
@@ -219,7 +254,7 @@ class LibraryEditor(QObject):
     @Property('QVariantList', notify=changed)
     def fields(self):
         entry = self.entry()
-        if entry is None:
+        if entry is None or len(self.selection) > 1 or self.tool == 'paste':
             return []
         selected = self.selected_entry()
         group = self.selected[0] if selected else ''
@@ -237,10 +272,21 @@ class LibraryEditor(QObject):
                              field('drill', '孔径 (mm)', item['drill']),
                              field('side', '铜层', '所有铜层', readonly=True) if item['drill'] else field('side', '铜层', item['side'], library.PAD_SIDES)]
         if group == 'graphics':
-            coords = (pair_fields('center', '圆心', selected['center']) + [field('radius', '半径', selected['radius'])]
-                      if selected['type'] == 'circle' else pair_fields('start', '起点', selected['start']) + pair_fields('end', '终点', selected['end']))
-            return [field('width', '线宽', selected['width']), *coords]
-        if self.tool in library.GRAPHICS:
+            kind = selected['type']
+            if kind == 'circle':
+                coords = pair_fields('center', '圆心', selected['center']) + [field('radius', '半径', selected['radius'])]
+            elif 'points' in selected:
+                coords = [field('count', '控制点数', len(selected['points']), readonly=True)]
+            else:
+                coords = pair_fields('start', '起点', selected['start']) + pair_fields('end', '终点', selected['end'])
+            style = []
+            if self.kind == 'symbol':
+                style = [field('color', '描边颜色', selected.get('color', library.SYMBOL_INK)),
+                         field('style', '线型', selected.get('style', 'solid'), schematic_graphics.STYLES)]
+                if kind in schematic_graphics.CLOSED:
+                    style.append(field('fill', '填充颜色', selected.get('fill') or ''))
+            return [field('width', '线宽', selected['width']), *coords, *style]
+        if self.tool in library.DRAW_GRAPHICS:
             return [field('width', '线宽', self.stroke[self.kind])]
         result = [field('id', '工程 ID', entry['id'], readonly=True), field('name', '标题', entry['name'])]
         if self.kind == 'symbol':
@@ -272,6 +318,8 @@ class LibraryEditor(QObject):
             result[key] = float(value)
         elif key == 'rotation':
             result[key] = int(value)
+        elif key == 'fill':
+            result[key] = value.strip() or None
         else:
             result[key] = value.strip()
             if key == 'shape' and value == 'circle':
@@ -300,8 +348,8 @@ class LibraryEditor(QObject):
                                 self.defaults[self.kind][entry] = value.strip()
                         else:
                             self.defaults[self.kind][entry] = normalized[entry]
-            elif self.tool in library.GRAPHICS:
-                self.stroke[self.kind] = number(float(value), '线宽', 0.01 if self.kind == 'footprint' else 0.05, 20)
+            elif self.tool in library.DRAW_GRAPHICS:
+                self.stroke[self.kind] = number(float(value), '图形线宽', *library.STROKE_RANGE[self.kind])
             else:
                 return self.editor.saveLibrary(self.kind, self.identity, {key: value}, True)
         except (ProjectError, ValueError) as error:
@@ -327,10 +375,23 @@ class LibraryEditor(QObject):
             index += 1
         return self.apply_item('graphics', {'id': f'G{index}', **self.new_graphic(start, at)})
 
-    def move_object(self, target, delta):
-        item = self.selected_entry()
-        if item and self.selected == target:
-            self.apply_item(target[0], translate(item, delta), target[1])
+    def change_selection(self, change):
+        keys = set(self.selection)
+        if not keys:
+            return False
+        entry = self.entry()
+        fields = {}
+        for group, identity in fragments.LIBRARY_OBJECTS[self.kind].items():
+            if any(key[0] == group for key in keys):
+                updated = (change(item) if (group, item[identity]) in keys else item for item in entry[group])
+                fields[group] = [item for item in updated if item is not None]
+        return self.editor.saveLibrary(self.kind, self.identity, fields, True)
+
+    def move_selection(self, delta):
+        try:
+            self.change_selection(lambda item: fragments.shift_library(item, delta))
+        except ProjectError as error:
+            self.editor._announce(str(error), True)
 
     @Slot()
     def rotate(self):
@@ -345,11 +406,7 @@ class LibraryEditor(QObject):
 
     @Slot()
     def remove(self):
-        if self.selected_entry() is None:
-            return
-        group, identity = self.selected
-        key = 'id' if group == 'graphics' else 'number'
-        self.editor.saveLibrary(self.kind, self.identity, {group: [row for row in self.entry()[group] if row[key] != identity]}, True)
+        self.change_selection(lambda item: None)
 
     @Slot(int, float, float, bool, result=bool)
     def generatePads(self, count, pitch, gap, dual):

@@ -49,7 +49,7 @@ CATALOG = {
     'tool-via': ('过孔', 'terminal', 'V'), 'tool-outline': ('板框', 'outline'), 'tool-cutout': ('挖槽区域', 'cutout'),
     'tool-pour': ('铺铜区域', 'pour', 'E'), 'tool-keepout': ('禁止区域', 'keepout'),
     'tool-silkline': ('线条 / 丝印折线', 'line'), 'tool-silktext': ('丝印文本', 'text', 'T'),
-    'tool-measure': ('测量距离', 'measure', 'Alt+M'), 'syncButton': ('从原理图更新 PCB', 'sync'),
+    'tool-measure': ('测量距离', 'measure', 'Alt+M'), 'syncButton': ('从原理图导入变更', 'sync', 'Alt+I'),
     'checkButton': ('设计检查', 'check', 'F8'), 'tool-route': ('单线布线', 'route', 'X'), 'routeAngle': ('布线角度', 'route'),
     'rotateButton': ('旋转 90°', 'rotate', 'R'), 'flipButton': ('翻到对面层', 'flip'),
     'alignButton': ('对齐', 'align'), 'distributeButton': ('分布', 'distribute'),

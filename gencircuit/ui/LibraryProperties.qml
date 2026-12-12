@@ -22,7 +22,7 @@ ColumnLayout {
     Rectangle {
         Layout.fillWidth: true; Layout.preferredHeight: 23
         color: tones.title
-        Caption { x: 9; height: parent.height; text: inspector.editor.objectKey ? "选中对象的属性" : "当前设置" }
+        Caption { x: 9; height: parent.height; text: inspector.editor.objectKeys.length ? "选中对象的属性" : "当前设置" }
     }
     ScrollView {
         id: viewport
@@ -79,8 +79,10 @@ ColumnLayout {
             }
             Caption {
                 Layout.fillWidth: true; Layout.topMargin: 6
-                text: inspector.editor.kind === "footprint" ? "孔径填 0 为贴片；有孔的焊盘贯穿所有铜层。封装图形在顶层丝印。" :
-                    "引脚坐标是接线端。方向从接线端指向元件，按 R 旋转。"
+                text: inspector.editor.activeTool === "paste" ? "蓝色轮廓跟随鼠标。点击放置，按 Esc 取消。" :
+                      inspector.editor.objectKeys.length > 1 ? "拖动任一选中对象可整组移动，也可以整组复制或删除。" :
+                      inspector.editor.kind === "footprint" ? "孔径填 0 为贴片；有孔的焊盘贯穿所有铜层。封装图形在顶层丝印。" :
+                      "引脚坐标是接线端。方向从接线端指向元件，按 R 旋转。"
                 wrapMode: Text.Wrap; elide: Text.ElideNone
             }
         }

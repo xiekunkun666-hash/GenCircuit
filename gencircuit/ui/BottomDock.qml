@@ -3,21 +3,16 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import GenCircuit 1.0
 
-ColumnLayout {
+Item {
     id: dock
     required property Workbench backend
-    property string page: ""
-    property bool searchEnabled: true
-    property real panelHeight: 215
-    signal pageRequested(string page)
-    signal heightRequested(real height)
+    required property Item workspace
     signal placeRequested(string symbol)
     signal focusRequested()
     signal searchFitRequested()
     signal searchEditRequested(bool replace)
     signal entryRequested(string kind, string identity)
     signal createEntry(string kind)
-    spacing: 0
     Theme { id: tones }
 
     function selectLibrary(kind, identity) { projectEntries.selectEntry(kind, identity) }
@@ -30,59 +25,62 @@ ColumnLayout {
         verticalAlignment: Text.AlignVCenter
     }
 
-    PaneGrip {
-        Layout.fillWidth: true
-        Layout.preferredHeight: dock.page ? 4 : 1
-        enabled: dock.page !== ""
-        vertical: false
-        property real startHeight: 0
-        onStarted: startHeight = dock.panelHeight
-        onMoved: delta => dock.heightRequested(startHeight - delta)
-    }
-    Rectangle {
-        objectName: "bottomPanel"
-        Layout.fillWidth: true
-        Layout.preferredHeight: dock.panelHeight
-        visible: dock.page !== ""
-        color: tones.panel
+    DockPanel {
+        id: componentPanel
+        workspace: dock.workspace; panelKey: "library"
         ComponentLibrary {
             anchors.fill: parent
-            visible: dock.page === "library"
             backend: dock.backend
+            showClose: !componentPanel.floating
             onPlaceRequested: symbol => dock.placeRequested(symbol)
-            onCloseRequested: dock.pageRequested("")
+            onCloseRequested: dock.workspace.dismiss("library")
         }
+    }
+    DockPanel {
+        id: projectPanel
+        workspace: dock.workspace; panelKey: "projectLibrary"
         ProjectLibrary {
             id: projectEntries
             anchors.fill: parent
-            visible: dock.page === "projectLibrary"
             backend: dock.backend
+            showClose: !projectPanel.floating
             onPlaceRequested: symbol => dock.placeRequested(symbol)
             onOpenRequested: (kind, identity) => dock.entryRequested(kind, identity)
             onNewRequested: kind => dock.createEntry(kind)
-            onCloseRequested: dock.pageRequested("")
+            onCloseRequested: dock.workspace.dismiss("projectLibrary")
         }
+    }
+    DockPanel {
+        id: searchPanel
+        workspace: dock.workspace; panelKey: "search"
         SearchDock {
             anchors.fill: parent
-            visible: dock.searchEnabled && dock.page === "search"
             backend: dock.backend
+            showClose: !searchPanel.floating
             onFocusRequested: dock.focusRequested()
             onFitRequested: dock.searchFitRequested()
-            onCloseRequested: { dock.pageRequested(""); dock.focusRequested() }
+            onCloseRequested: { dock.workspace.dismiss("search"); dock.focusRequested() }
             onEditRequested: replace => dock.searchEditRequested(replace)
         }
+    }
+    DockPanel {
+        id: checkPanel
+        workspace: dock.workspace; panelKey: "checks"
         ColumnLayout {
             anchors.fill: parent
-            visible: dock.page === "checks"
             spacing: 0
             RowLayout {
                 Layout.fillWidth: true; Layout.preferredHeight: 32
                 Layout.leftMargin: 8; Layout.rightMargin: 5
-                spacing: 8
-                Message { text: dock.backend.mode === "pcb" ? "PCB 设计规则检查 (DRC)" : "原理图电气检查 (ERC)"; font.weight: Font.DemiBold }
+                spacing: 6
+                Message {
+                    Layout.fillWidth: true
+                    text: dock.backend.mode === "pcb" ? (parent.width < 360 ? "DRC" : "PCB 设计规则检查 (DRC)") :
+                          (parent.width < 360 ? "ERC" : "原理图电气检查 (ERC)")
+                    font.weight: Font.DemiBold
+                }
                 Message { text: dock.backend.errorCount + " 错误 · " + (dock.backend.diagnostics.length - dock.backend.errorCount) + " 警告"; color: dock.backend.errorCount ? tones.error : tones.accent }
-                Item { Layout.fillWidth: true }
-                ActionButton { glyph: "close"; tip: "收起检查"; onClicked: dock.pageRequested("") }
+                ActionButton { visible: !checkPanel.floating; glyph: "close"; tip: "收起检查"; onClicked: dock.workspace.dismiss("checks") }
             }
             Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: tones.stroke }
             ListView {
@@ -112,9 +110,12 @@ ColumnLayout {
                 }
             }
         }
+    }
+    DockPanel {
+        id: logPanel
+        workspace: dock.workspace; panelKey: "log"
         ColumnLayout {
             anchors.fill: parent
-            visible: dock.page === "log"
             spacing: 0
             RowLayout {
                 Layout.fillWidth: true; Layout.preferredHeight: 32; Layout.leftMargin: 9; Layout.rightMargin: 5
@@ -123,7 +124,7 @@ ColumnLayout {
                     objectName: "clearNoticeLog"; glyph: "trash"; tip: "清空日志"; enabled: dock.backend.noticeLog.length > 0
                     onClicked: { dock.backend.clearNoticeLog(); dock.focusRequested() }
                 }
-                ActionButton { glyph: "close"; tip: "收起日志"; onClicked: dock.pageRequested("") }
+                ActionButton { visible: !logPanel.floating; glyph: "close"; tip: "收起日志"; onClicked: dock.workspace.dismiss("log") }
             }
             Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: tones.stroke }
             ListView {
@@ -132,31 +133,18 @@ ColumnLayout {
                 clip: true; model: dock.backend.noticeLog
                 ScrollBar.vertical: ScrollBar {}
                 Message { anchors.centerIn: parent; visible: !parent.count; text: "日志为空"; color: tones.soft }
-                delegate: Rectangle {
+                delegate: ItemDelegate {
                     id: entry
                     required property int index
                     required property var modelData
                     width: ListView.view.width; height: 25
-                    color: index % 2 ? tones.panelTop : tones.panel
-                    Message { anchors.fill: parent; anchors.margins: 5; text: entry.modelData.message; color: entry.modelData.error ? tones.error : tones.text }
+                    readonly property bool locatable: !!modelData.focus && !!modelData.focus.view
+                    objectName: locatable ? "syncLog-" + modelData.focus.ref : "noticeLogLine"
+                    padding: 5; focusPolicy: Qt.NoFocus
+                    background: Rectangle { color: entry.hovered && entry.locatable ? tones.hover : entry.index % 2 ? tones.panelTop : tones.panel }
+                    contentItem: Message { text: entry.modelData.message; color: entry.modelData.error ? tones.error : entry.locatable ? tones.accent : tones.text }
+                    onClicked: if (locatable) { dock.backend.focusSyncChange(modelData.focus); dock.focusRequested() }
                 }
-            }
-        }
-    }
-    Rectangle {
-        Layout.fillWidth: true; Layout.preferredHeight: 27
-        color: tones.title
-        Row {
-            anchors.fill: parent
-            anchors.leftMargin: 26
-            WorkspaceTab { objectName: "bottom-library"; height: parent.height; text: "元件库"; active: dock.page === "library"; onClicked: dock.pageRequested("library") }
-            WorkspaceTab { objectName: "bottom-projectLibrary"; height: parent.height; text: "工程库"; active: dock.page === "projectLibrary"; onClicked: dock.pageRequested("projectLibrary") }
-            WorkspaceTab { objectName: "bottom-log"; height: parent.height; text: "日志"; active: dock.page === "log"; onClicked: dock.pageRequested("log") }
-            WorkspaceTab { objectName: "bottom-checks"; height: parent.height; text: "检查"; active: dock.page === "checks"; onClicked: dock.pageRequested("checks") }
-            WorkspaceTab {
-                objectName: "bottom-search"; height: parent.height; text: "查找结果"; active: dock.page === "search"
-                visible: dock.searchEnabled && (active || dock.backend.findResult.view === dock.backend.mode)
-                onClicked: dock.pageRequested("search")
             }
         }
     }

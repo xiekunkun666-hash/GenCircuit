@@ -1,7 +1,7 @@
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 
-from . import bus
+from . import bus, references
 from .geometry import Groups, distance, point_segment_distance, transform
 from .library import BUILTIN
 
@@ -129,6 +129,9 @@ def analyze(diagram, membership=None, catalog=BUILTIN):
     issues = []
     for sheet in sheets:
         sheet_id = sheet['id']
+        issues.extend({'severity': 'warning', 'code': 'reference-unassigned', 'message': f'{references.display(part)} 尚未分配位号',
+                       'sheet': sheet_id, 'object': ['part', part['ref']], 'at': part['at']}
+                      for part in sheet['parts'] if references.PENDING in part)
         pins, wires, marks = geometries[sheet_id] = sheet_geometry(sheet, catalog, pages)
         electrical.update({(part['ref'], pin.number): pin.electrical for part in sheet['parts']
                            for pin in catalog.symbols[part['symbol']].pins})

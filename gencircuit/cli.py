@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import sys
 
-from . import __version__, arrange, arraying, board, fragments, library, measurement, placement, pours, profile, project, region_layout, schematic, schematic_graphics, search, storage
+from . import __version__, annotation, arrange, arraying, board, bom, exchange, fragments, jump, layout_transfer, library, measurement, placement, pours, profile, project, references, region_layout, schematic, schematic_graphics, search, storage
 from .demo import led_demo
 from .export import write_bom, write_gerber
 
@@ -46,10 +46,27 @@ def parser():
     find.add_argument('--query', required=True, help='UTF-8 JSON query file, or - for stdin')
     find.add_argument('--limit', type=int, default=1000, help=f'Rows per page (1–{search.MAX_ROWS})')
     find.add_argument('--offset', type=int, default=0, help='Zero-based result offset')
+    locate = commands.add_parser('jump', help='Resolve jump targets and their canvas coordinates without editing the project')
+    locate.add_argument('project', type=Path)
+    locate.add_argument('--query', required=True, help='UTF-8 JSON jump query file, or - for stdin')
+    designators = commands.add_parser('designators', help='Preview designator assignment without writing the project')
+    designators.add_argument('project', type=Path)
+    designators.add_argument('--query', required=True, help='UTF-8 JSON allocation options, or - for stdin')
+    changes = commands.add_parser('sync-preview', help='Preview selectable schematic or PCB changes without editing the project')
+    changes.add_argument('project', type=Path)
+    changes.add_argument('--to', choices=exchange.TARGETS, required=True, help='Which editor receives the changes')
+    changes.add_argument('--csv', type=Path, help='Also export the full comparison report as CSV')
+    transfer = commands.add_parser('layout-transfer', help='Preview selected schematic components on the PCB without editing')
+    transfer.add_argument('project', type=Path)
+    transfer.add_argument('--ref', dest='refs', action='append', required=True, help='Schematic designator; repeat for each component')
+    transfer.add_argument('--sheet', help='Source schematic sheet ID')
+    transfer.add_argument('--scale', type=float, default=layout_transfer.DEFAULT_SCALE, help='PCB millimeters per schematic unit')
+    transfer.add_argument('--at', nargs=2, type=float, metavar=('X', 'Y'), help='Preview and check the given PCB anchor in millimeters')
     copy = commands.add_parser('copy', help='Read selected objects as a self-contained JSON fragment')
     copy.add_argument('project', type=Path)
-    copy.add_argument('--view', choices=fragments.VIEWS, default='schematic')
+    copy.add_argument('--view', choices=fragments.CLIPBOARD_VIEWS, default='schematic')
     copy.add_argument('--sheet', help='Schematic source sheet ID')
+    copy.add_argument('--entry', help='Source project library symbol or footprint ID')
     copy.add_argument('--object', dest='objects', metavar='KIND:ID', action='append', required=True, help='Repeat for each object')
     check = commands.add_parser('check', help='Run ERC and/or PCB DRC')
     check.add_argument('project', type=Path)
@@ -71,6 +88,7 @@ def parser():
     export.add_argument('--out', type=Path, required=True)
     export.add_argument('--sheet', help='Export only this schematic sheet ID (PDF only)')
     export.add_argument('--force', action='store_true', help='Export Gerber even when there are design errors')
+    export.add_argument('--group-by', action='append', choices=bom.FIELDS, help='BOM grouping field; repeat to combine fields')
     cpl = export.add_argument_group('Component coordinates (--format cpl)')
     cpl.add_argument('--file-type', choices=placement.FILE_TYPES, help='Default: inferred from the output extension')
     cpl.add_argument('--unit', choices=placement.UNITS, help='Default: mm')
@@ -115,6 +133,8 @@ def execute(args):
                     'selection': {'fragment_format': fragments.FORMAT, 'object': ['kind', 'id'],
                                   'schematic_kinds': list(fragments.SHEET_OBJECTS), 'pcb_kinds': list(fragments.BOARD_OBJECTS),
                                   'pcb_copy_kinds': list(fragments.BOARD_RECORDS), 'align_modes': list(arrange.ALIGN),
+                                  'library_copy_kinds': fragments.LIBRARY_OBJECTS,
+                                  'cross_editor_pairs': fragments.DESIGN_LIBRARY_PAIRS,
                                   'distribute_modes': list(arrange.DISTRIBUTE), 'arrange_kinds': arrange.KINDS},
                      'measure': {'input_unit': 'mm', 'output_units': list(placement.UNITS), 'angle': '+X toward +Y, degrees'},
                      'array': {'max_cells': arraying.MAX_CELLS, 'max_new_objects': arraying.MAX_OBJECTS,
@@ -126,13 +146,26 @@ def execute(args):
                      'search': {'types': ['text', 'similar'], 'scopes': search.SCOPES, 'text_matches': search.TEXT_MATCH,
                                 'property_matches': search.PROPERTY_MATCH, 'kinds': search.KINDS, 'fields': search.KIND_FIELDS,
                                 'replaceable': search.REPLACEABLE, 'batch_editable': search.EDITABLE,
+                                'query_fields': search.QUERY_FIELDS, 'within_item': ['sheet', 'kind', 'id'],
                                 'target': ['sheet', 'kind', 'id', 'field'], 'max_rows': search.MAX_ROWS},
+                     'jump': {'kinds': jump.KINDS, 'fields': jump.VIEW_FIELDS,
+                              'point_units': {view: list(units) for view, units in jump.UNITS.items()}},
+                     'designators': {'scopes': annotation.SCOPES, 'actions': annotation.ACTIONS, 'orders': annotation.ORDERS,
+                                     'maximum_start': annotation.MAX_START, 'pending_prefix_field': references.PENDING},
+                      'sync': {'targets': list(exchange.TARGETS), 'uid_field': references.UID,
+                               'apply_operation': 'sync.apply', 'update_track_nets_default': True},
+                     'layout_transfer': {'apply_operation': 'pcb.transfer_layout', 'uid_field': references.UID,
+                                         'default_scale': layout_transfer.DEFAULT_SCALE, 'max_components': layout_transfer.MAX_PARTS,
+                                         'anchor': 'minimum schematic X and Y mapped to PCB X and Y in mm'},
+                     'bom_groups': bom.FIELDS,
                     'library': {'pin_types': list(library.PIN_TYPES), 'pad_shapes': list(library.PAD_SHAPES),
                                 'pad_sides': list(library.PAD_SIDES), 'graphics': list(library.GRAPHICS),
+                                'graphics_by_editor': {kind: list(types) for kind, types in library.GRAPHIC_TYPES.items()},
                                 'pin': {'required': ['number', 'at'], 'optional': ['name', 'rotation', 'length', 'electrical']},
                                 'pad': {'required': ['number', 'at', 'size'], 'optional': ['shape', 'drill', 'side']},
                                 'graphic': {'line/rect': ['type', 'start', 'end'], 'circle': ['type', 'center', 'radius'],
-                                            'optional': ['id', 'width']}},
+                                            'point_path': ['type', 'points'], 'optional': ['id', 'width'],
+                                            'symbol_style': list(library.GRAPHIC_STYLE)}},
                     'layers': list(board.OUTER_LAYERS), 'copper_layer_counts': list(board.LAYER_COUNTS),
                     'placement_sides': list(board.PLACEMENT_SIDES), 'silk_layers': list(board.SILK_LAYERS),
                     'flip_kinds': ['placement', *project.SILK_FIELDS],
@@ -162,11 +195,33 @@ def execute(args):
             return {'revision': document['revision'], **measurement.report(start, end, args.unit)}, 0
         case 'copy':
             objects = [value.split(':', 1) for value in args.objects]
-            return fragments.capture(document, args.view, objects, args.sheet), 0
+            return fragments.capture(document, args.view, objects, args.sheet, entry_id=args.entry), 0
         case 'find':
             content = sys.stdin.buffer.read() if args.query == '-' else Path(args.query).read_bytes()
             query = json.loads(content.decode('utf-8-sig'))
             return {'revision': document['revision'], **search.report(document, query, limit=args.limit, offset=args.offset)}, 0
+        case 'jump':
+            content = sys.stdin.buffer.read() if args.query == '-' else Path(args.query).read_bytes()
+            return {'revision': document['revision'], **jump.report(document, json.loads(content.decode('utf-8-sig')))}, 0
+        case 'designators':
+            content = sys.stdin.buffer.read() if args.query == '-' else Path(args.query).read_bytes()
+            return {'revision': document['revision'], **project.designator_plan(document, json.loads(content.decode('utf-8-sig')))}, 0
+        case 'sync-preview':
+            report = exchange.Transfer(document, args.to).report()
+            if args.csv is not None:
+                if args.csv.resolve() == args.project.resolve():
+                    raise project.ProjectError('导出目标不能是工程文件本身')
+                exchange.write_report(report, args.csv)
+            return report, 0
+        case 'layout-transfer':
+            rows = layout_transfer.plan(document, args.refs, args.sheet, args.scale)
+            if args.at is not None:
+                layout = document['pcb']
+                catalog = library.Catalog(document['library'])
+                placements = layout_transfer.positioned(rows, args.at, {item[references.UID]: item for item in layout['placements']})
+                layout_transfer.check(placements, board.Keepouts(layout, catalog), board.copper_layers(layout))
+                rows = [{**row, 'at': item['at'], 'rotation': item['rotation'], 'side': item['side']} for row, item in zip(rows, placements)]
+            return {'revision': document['revision'], 'scale': args.scale, 'rows': rows}, 0
         case 'sheets':
             diagram = document['schematic']
             return {'revision': document['revision'], 'global_labels': diagram['global_labels'], 'sheets': schematic.sheet_index(diagram)}, 0
@@ -227,13 +282,15 @@ def execute(args):
                 raise project.ProjectError('导出目标不能是工程文件本身')
             if args.sheet is not None and args.format != 'pdf':
                 raise project.ProjectError('--sheet 仅用于原理图 PDF')
+            if args.group_by is not None and args.format != 'bom':
+                raise project.ProjectError('--group-by 仅用于 BOM')
             if args.format != 'cpl' and any((args.file_type, args.unit, args.delimiter, args.suffix_unit, args.mirror_bottom_x,
                                             args.mirror_bottom_rotation, args.smd_only, args.column)):
                 raise project.ProjectError('坐标导出选项只能用于 --format cpl')
             if args.format == 'gerber':
                 write_gerber(document, args.out, args.force)
             elif args.format == 'bom':
-                write_bom(document, args.out)
+                write_bom(document, args.out, args.group_by)
             elif args.format == 'cpl':
                 placement.write_placement(document, args.out, file_type=args.file_type, unit=args.unit or 'mm', delimiter=args.delimiter,
                                           suffix_unit=args.suffix_unit, mirror_bottom_x=args.mirror_bottom_x,

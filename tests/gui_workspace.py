@@ -49,7 +49,7 @@ def run(output=None):
     assert editor.view == 'schematic' and window.property('rightPage') == 'properties'
     assert not exists(window, 'menu-布线') and not exists(window, 'tool-route')
     ordered_row(window, ['menu-文件', 'menu-编辑', 'menu-视图', 'menu-放置', 'menu-设计', 'menu-布局', 'menu-工具', 'menu-导出'])
-    ordered_row(window, ['fileNew', 'fileOpen', 'fileSave', 'editUndo', 'editRedo', 'findButton', 'zoomIn', 'zoomOut',
+    ordered_row(window, ['fileNew', 'fileOpen', 'fileSave', 'editUndo', 'editRedo', 'arrayButton', 'similarButton', 'filterButton', 'findButton', 'zoomIn', 'zoomOut',
                          'zoomFit', 'gridChoice', 'tool-part', 'tool-wire', 'tool-label', 'tool-connector', 'tool-noconnect',
                          'tool-text', 'syncButton', 'checkButton', 'pdfButton', 'bomButton'])
     ordered_row(window, ['nav-tab-0', 'nav-tab-1', 'nav-tab-2', 'nav-tab-3', 'pcbTab', 'schematicTab'])
@@ -79,9 +79,10 @@ def run(output=None):
     click_item(window, 'filter-part')
     assert editor.can_pick('part')
     click_item(window, 'findButton')
-    enter_text(window, 'navigatorSearch', 'r1')
-    key(window, Qt.Key.Key_Return)
+    enter_text(window, 'findText', 'r1')
+    click_item(window, 'findAll')
     assert editor.selected == ('part', 'R1') and exists(window, 'property-value')
+    assert window.property('bottomPage') == 'search'
 
     click_item(window, 'tool-part')
     assert window.property('bottomPage') == 'library'
@@ -102,7 +103,7 @@ def run(output=None):
     assert editor.view == 'pcb' and window.property('rightPage') == 'layers'
     assert not exists(window, 'tool-wire')
     ordered_row(window, ['menu-设计', 'menu-布局', 'menu-布线', 'menu-工具', 'menu-导出'])
-    pcb_toolbar = ['fileSave', 'findButton', 'pcbPreviewButton', 'zoomFit', 'flipBoardViewButton', 'unitChoice', 'tool-via', 'tool-outline', 'tool-cutout', 'tool-pour',
+    pcb_toolbar = ['fileSave', 'arrayButton', 'similarButton', 'filterButton', 'findButton', 'pcbPreviewButton', 'zoomFit', 'flipBoardViewButton', 'unitChoice', 'tool-via', 'tool-outline', 'tool-cutout', 'tool-pour',
                    'tool-keepout', 'tool-silkline', 'tool-silktext', 'syncButton', 'checkButton', 'tool-route', 'routeAngle',
                    'rotateButton', 'flipButton', 'gerberButton', 'cplButton', 'bomButton']
     ordered_row(window, pcb_toolbar)
@@ -161,7 +162,8 @@ def run(output=None):
     assert abs(frame(window, 'projectNavigator')[2] - before - 31) < 2
     click_item(window, 'rail-project')
     assert not exists(window, 'projectNavigator')
-    click_item(window, 'findButton')
+    click_item(window, 'menu-编辑')
+    click_item(window, 'editLocateMenu')
     assert exists(window, 'projectNavigator')
     window.resize(1000, 660)
     QTest.qWait(180)

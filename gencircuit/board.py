@@ -1,12 +1,12 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
 
-from shapely.geometry import LineString, Point, box
+from shapely.geometry import LineString, Point, Polygon, box
 from shapely.strtree import STRtree
 
 from . import pours, profile
 from .geometry import Groups, distance, point_segment_distance, segment_distance, transform
-from .library import BUILTIN
+from .library import BUILTIN, make_pad
 from .profile import Boundary
 
 OUTER_LAYERS = ('F.Cu', 'B.Cu')
@@ -17,12 +17,13 @@ COPPER_COLORS = {'F.Cu': '#ff6478', 'B.Cu': '#57a6ff'}
 INNER_COLORS = ('#bc8dff', '#eeb064', '#8ca5ff', '#e994cc', '#e5ce72', '#ec967f', '#9a97ef', '#83c3ff')
 DEFAULT_RULES = {'clearance': 0.2, 'edge_clearance': 0.25, 'track_width': 0.2, 'via_ring': 0.15}
 DEFAULT_VIA = {'diameter': 0.65, 'drill': 0.3}
-KEEPOUT_BLOCKS = {'track': '走线', 'via': '过孔', 'pour': '铺铜', 'placement': '元件'}
+KEEPOUT_BLOCKS = {'track': '走线', 'via': '过孔', 'pour': '铺铜', 'placement': '元件', 'pad': '焊盘'}
 
 
 class CopperRules:
     def __init__(self, layout):
         self.default = layout['rules']
+        self.net_names = net_names(layout)
         self.classes = {net: group for group in layout['net_classes'] for net in group['nets']}
         self.maximum_clearance = max([self.default['clearance'], *(group['clearance'] for group in layout['net_classes'])])
 
@@ -85,8 +86,9 @@ def placed_point(place, point):
 
 def placed_pads(place, footprint):
     for pad in footprint.pads:
-        oriented = pad.oriented(place['rotation'])
-        if place['side'] == 'bottom' and not pad.drill:
+        mirrored = place['side'] == 'bottom'
+        oriented = pad.oriented(place['rotation'], mirrored)
+        if mirrored and not pad.drill:
             oriented = replace(oriented, side=opposite(oriented.side))
         yield placed_point(place, pad.at), oriented
 
@@ -114,15 +116,14 @@ class Copper:
     end: tuple[float, float]
     radius: float
     drill: float = 0
-    rectangle: tuple[float, float] | None = None
+    corners: tuple = ()
+    drill_path: tuple | None = None
+    connection: str = 'inherit'
 
     @property
     def limits(self):
-        if self.rectangle is not None:
-            half_x, half_y = (span / 2 for span in self.rectangle)
-            return self.start[0] - half_x, self.start[1] - half_y, self.start[0] + half_x, self.start[1] + half_y
-        return (min(self.start[0], self.end[0]) - self.radius, min(self.start[1], self.end[1]) - self.radius,
-                max(self.start[0], self.end[0]) + self.radius, max(self.start[1], self.end[1]) + self.radius)
+        xs, ys = zip(*(self.corners or (self.start, self.end)))
+        return min(xs) - self.radius, min(ys) - self.radius, max(xs) + self.radius, max(ys) + self.radius
 
     @property
     def center(self):
@@ -130,47 +131,47 @@ class Copper:
 
     @property
     def core(self):
-        if self.rectangle is not None:
-            return box(*self.limits)
+        if self.corners:
+            return Polygon(self.corners)
         return Point(self.start) if self.start == self.end else LineString((self.start, self.end))
+
+    @property
+    def bore(self):
+        if not self.drill_path or self.drill_path[0] == self.drill_path[1]:
+            return Point(self.center)
+        return LineString(self.drill_path)
 
     def distance_to(self, other):
         gap = (segment_distance(self.start, self.end, other.start, other.end)
-               if self.rectangle is None and other.rectangle is None else self.core.distance(other.core))
+               if not self.corners and not other.corners else self.core.distance(other.core))
         return gap - self.radius - other.radius
 
     def outside_gap(self, boundary):
-        if self.rectangle is None:
+        if not self.corners:
             return boundary.outer_gap(self.start, self.end) - self.radius
-        left, top, right, bottom = self.limits
-        edge_x, edge_y = boundary.first
-        if left <= edge_x <= right and top <= edge_y <= bottom:
-            return 0
-        return min(boundary.outer_gap(start, end) for start, end in profile.edges(profile.vertices(profile.rectangle(self.limits))))
+        if self.core.covers(Point(boundary.first)):
+            return -self.radius
+        return min(boundary.outer_gap(start, end) for start, end in profile.edges(self.corners)) - self.radius
 
     def inside_gap(self, boundary):
-        if self.rectangle is None:
+        if not self.corners:
             return boundary.inner_gap(self.start, self.end) - self.radius
-        return min(boundary.inner_gap(start, end) for start, end in profile.edges(profile.vertices(profile.rectangle(self.limits))))
+        return min(boundary.inner_gap(start, end) for start, end in profile.edges(self.corners)) - self.radius
 
 
-def pad_shape(at, pad, key=('', ''), net=None, layers=OUTER_LAYERS):
-    at = tuple(at)
-    width, height = pad.size
-    surface = pad_layers(pad, layers)
-    if pad.shape == 'rect':
-        return Copper(key, net, surface, at, at, 0, pad.drill, pad.size)
-    half_x, half_y = max(0, (width - height) / 2), max(0, (height - width) / 2)
-    start, end = (at[0] - half_x, at[1] - half_y), (at[0] + half_x, at[1] + half_y)
-    return Copper(key, net, surface, start, end, min(width, height) / 2, pad.drill)
+def pad_shape(at, pad, key=('', ''), net=None, layers=OUTER_LAYERS, connection='inherit'):
+    points = pad.core_points(at)
+    corners = points if len(points) == 4 else ()
+    start, end = (tuple(at), tuple(at)) if corners else (points[0], points[-1])
+    return Copper(key, net, pad_layers(pad, layers), start, end, pad.radius, pad.drill, corners,
+                  pad.drill_points(at) if pad.slot else None, connection)
 
 
 def hit_pad(point, at, pad, tolerance):
     shape = pad_shape(at, pad)
-    if shape.rectangle is None:
+    if not shape.corners:
         return point_segment_distance(point, shape.start, shape.end) <= max(tolerance, shape.radius)
-    left, top, right, bottom = shape.limits
-    return left - tolerance <= point[0] <= right + tolerance and top - tolerance <= point[1] <= bottom + tolerance
+    return shape.core.distance(Point(point)) <= shape.radius + tolerance
 
 
 def pad_positions(board, preview=None, catalog=BUILTIN):
@@ -202,23 +203,65 @@ def pin_nets(board):
     return {tuple(pin): net['name'] for net in board['nets'] for pin in net['pins']}
 
 
+def networks(layout):
+    synced = {net['name'] for net in layout['nets']}
+    return [*layout['nets'], *({'name': name, 'pins': []} for name in layout.get('local_nets', ()) if name not in synced)]
+
+
+def net_names(layout):
+    return {*(net['name'] for net in layout['nets']), *layout.get('local_nets', ())}
+
+
+def pad_targets(layout, catalog=BUILTIN, placements=None, independent=None):
+    nets = pin_nets(layout)
+    targets = {pin: (at, pad, nets.get(pin)) for pin, (at, pad) in pad_positions(layout, placements, catalog).items()}
+    targets.update({(item['id'],): (tuple(independent.get(item['id'], item['at']) if independent else item['at']),
+                                  make_pad(item), item['net']) for item in layout.get('pads', ())})
+    return targets
+
+
+def pad_key(endpoint):
+    return 'pad', '.'.join(endpoint)
+
+
 def object_ref(key):
-    if key[0] == 'pad':
+    if key[0] == 'pad' and '.' in key[1]:
         return 'placement', key[1].rsplit('.', 1)[0]
     return key
 
 
 def copper_shapes(board, catalog=BUILTIN):
-    nets_by_pin = pin_nets(board)
     layers = copper_layers(board)
-    for pin, (at, pad) in pad_positions(board, catalog=catalog).items():
-        yield pad_shape(at, pad, ('pad', '.'.join(pin)), nets_by_pin.get(pin), layers)
+    connections = {item['id']: item['connection'] for item in board.get('pads', ())}
+    for endpoint, (at, pad, net) in pad_targets(board, catalog).items():
+        yield pad_shape(at, pad, pad_key(endpoint), net, layers,
+                        connections[endpoint[0]] if len(endpoint) == 1 else 'inherit')
     for via in board['vias']:
         at = tuple(via['at'])
         yield Copper(('via', via['id']), via['net'], via_layers(via, layers), at, at, via['diameter'] / 2, via['drill'])
     for track in board['tracks']:
         for start, end in zip(track['points'], track['points'][1:]):
             yield Copper(('track', track['id']), track['net'], (track['layer'],), tuple(start), tuple(end), track['width'] / 2)
+
+
+def nets_at(layout, at, layers, catalog=BUILTIN, conductors=None, fills=None):
+    names = net_names(layout)
+    if not names:
+        return set()
+    point = Point(at)
+    hits = set()
+    for shape in copper_shapes(layout, catalog) if conductors is None else conductors:
+        if shape.net not in names or not any(layer in layers for layer in shape.layers):
+            continue
+        left, top, right, bottom = shape.limits
+        if left <= at[0] <= right and top <= at[1] <= bottom and shape.core.distance(point) <= shape.radius + profile.EPS:
+            hits.add(shape.net)
+    zones = [zone for zone in layout['pours'] if zone['layer'] in layers and zone['net'] in names
+             and profile.Boundary(zone['shape']).contains(at)]
+    if zones:
+        fills = fill_pours(layout, conductors, catalog) if fills is None else fills
+        hits.update(zone['net'] for zone in zones if any(island.polygon.covers(point) for island in fills[zone['id']]))
+    return hits
 
 
 class Keepouts:
@@ -236,6 +279,8 @@ class Keepouts:
                 yield region['id'], geometry
 
     def copper(self, shape):
+        if object_ref(shape.key)[0] == 'placement':
+            return
         bounds = shape.limits
         for identity, boundary in self.for_layers(shape.key[0], shape.layers):
             if profile.bounds_overlap(bounds, boundary.bounds) and shape.outside_gap(boundary) <= profile.EPS:
@@ -295,7 +340,7 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
 
     if current_nets is not None and current_nets != board['nets']:
         report('netlist-outdated', '原理图网络有变化，请先更新 PCB')
-    net_names = {net['name'] for net in board['nets']}
+    names = rules.net_names
     boundary = Boundary(board['outline'])
     cutouts = [(cutout['id'], Boundary(cutout['shape'])) for cutout in board['cutouts']]
     for track in board['tracks']:
@@ -317,7 +362,7 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
                    ('placement', place['ref']), other=identity)
     edge = rules.default['edge_clearance']
     for index, (bounds, first) in enumerate(shapes):
-        if first.net is not None and first.net not in net_names:
+        if first.net is not None and first.net not in names:
             report('unknown-net', f'{first.key[1]} 使用了已不存在的网络 {first.net}', first.center, first.key)
         if first.inside_gap(boundary) + 1e-8 < edge:
             report('board-edge', f'{first.key[1]} 超出板框或距板边不足 {edge:g} mm', first.center, first.key)
@@ -355,7 +400,7 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
         identity, net, name = zone['id'], zone['net'], zone['name']
         key = ('pour', identity)
         at = Boundary(zone['shape']).first
-        if net is not None and net not in net_names:
+        if net is not None and net not in names:
             report('unknown-net', f'{name} 使用了已不存在的网络 {net}', at, key)
         elif not fills[identity]:
             report('pour-empty', f'{name} 没有铺出铜皮，请检查区域、网络和孤岛设置', at, key, severity='warning')
@@ -364,15 +409,19 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
             if floating:
                 report('pour-island', f'{name} 保留了 {floating} 片未连到焊盘、走线或过孔的铜皮', at, key, severity='warning')
 
-    pads = pad_positions(board, catalog=catalog)
+    pads = pad_targets(board, catalog)
+    independent = defaultdict(list)
+    for endpoint, (_, _, net) in pads.items():
+        if len(endpoint) == 1 and net in names:
+            independent[net].append(endpoint)
     airwires = []
-    for net in board['nets']:
+    for net in networks(board):
         members = defaultdict(list)
-        for pin in map(tuple, net['pins']):
+        for pin in (*map(tuple, net['pins']), *independent[net['name']]):
             if pin not in pads:
                 report('missing-pad', f'{net["name"]} 网络缺少焊盘 {".".join(pin)}')
                 continue
-            members[connected.root(('pad', '.'.join(pin)))].append(pin)
+            members[connected.root(pad_key(pin))].append(pin)
         if len(members) < 2:
             continue
         root_keys = list(members)
@@ -389,5 +438,5 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
             if spanning.join(first_root, second_root):
                 airwires.append((first_pin, second_pin))
         pin = next(iter(members.values()))[0]
-        report('unrouted', f'{net["name"]} 网络还有 {len(members) - 1} 处未布线', pads[pin][0], ('pad', '.'.join(pin)))
+        report('unrouted', f'{net["name"]} 网络还有 {len(members) - 1} 处未布线', pads[pin][0], pad_key(pin))
     return issues, airwires

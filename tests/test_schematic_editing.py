@@ -103,6 +103,7 @@ class SchematicEditingTests(unittest.TestCase):
         current = wiring()
         legacy = deepcopy(current)
         legacy['format'] = 7
+        del legacy['pcb']['silk_shapes']
         for sheet in legacy['schematic']['sheets']:
             del sheet['graphics']
         with tempfile.TemporaryDirectory() as folder:
@@ -112,7 +113,20 @@ class SchematicEditingTests(unittest.TestCase):
             self.assertEqual(read, current)
             saved, _ = storage.save(path, project.apply(read, shapes()), stamp)
             self.assertEqual(storage.load(path)[0], saved)
-            self.assertEqual(saved['format'], 8)
+            self.assertEqual(saved['format'], project.FORMAT)
+
+    def test_format_eight_keeps_graphics_and_electrical_data(self):
+        source = project.apply(wiring(), shapes())
+        legacy = deepcopy(source)
+        legacy['format'] = 8
+        del legacy['pcb']['silk_shapes']
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'graphics-v8.gcp'
+            path.write_text(json.dumps(legacy), encoding='utf-8')
+            loaded, stamp = storage.load(path)
+            self.assertEqual(loaded, source)
+            saved, _ = storage.save(path, loaded, stamp)
+            self.assertEqual(storage.load(path)[0], saved)
 
     def test_cross_sheet_paste_remaps_all_dependencies(self):
         source = project.apply(wiring(), shapes())

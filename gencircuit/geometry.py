@@ -9,6 +9,10 @@ def transform(point, origin, rotation=0):
         point_x, point_y = -point_x, -point_y
     elif rotation == 270:
         point_x, point_y = point_y, -point_x
+    elif rotation:
+        radians = math.radians(rotation)
+        cosine, sine = math.cos(radians), math.sin(radians)
+        point_x, point_y = point_x * cosine - point_y * sine, point_x * sine + point_y * cosine
     return round(origin[0] + point_x, 6), round(origin[1] + point_y, 6)
 
 

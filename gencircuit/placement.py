@@ -4,7 +4,7 @@ from pathlib import Path
 from xml.etree.ElementTree import Element, SubElement, tostring
 import zipfile
 
-from . import board, library, profile, schematic
+from . import board, library, profile, references, schematic
 from .storage import atomic_write
 from .validation import ProjectError
 
@@ -39,9 +39,10 @@ def rows(project, unit='mm', mirror_bottom_x=False, mirror_bottom_rotation=False
     layout = project['pcb']
     placements = layout['placements']
     parts = {part['ref']: part for part in schematic.all_parts(project['schematic'])}
-    expected = {ref: part['footprint'] for ref, part in parts.items()}
-    if expected != {place['ref']: place['footprint'] for place in placements}:
-        raise ProjectError('原理图的元件或封装与 PCB 不一致，请先更新 PCB 再导出坐标')
+    if not references.synchronized(parts.values(), placements):
+        raise ProjectError('原理图与 PCB 的元件不一致，请先更新 PCB 或回传原理图，再导出坐标')
+    references.require_assigned(parts.values())
+    references.require_assigned(placements)
     left, bottom = board.origin(layout)
     right = profile.bounds(layout['outline'])[2]
     divisor = UNITS[unit]

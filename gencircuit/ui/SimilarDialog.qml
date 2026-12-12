@@ -13,7 +13,7 @@ Dialog {
     property bool sampleMode: true
     property bool queryEdited: true
     readonly property bool boardMode: backend.mode === "pcb"
-    readonly property var result: backend.findResult
+    readonly property var report: backend.findResult
     readonly property var comparisons: [{key: "", name: "不限"}, {key: "eq", name: "等于"}, {key: "ne", name: "不等于"},
                                         {key: "contains", name: "包含"}, {key: "wildcard", name: "通配符"}, {key: "regex", name: "表达式"}]
     signal resultsRequested()
@@ -65,7 +65,7 @@ Dialog {
         return true
     }
     function step(direction) {
-        if ((queryEdited || result.type !== "similar" || result.view !== backend.mode || result.stale) && !find(false)) return
+        if ((queryEdited || report.type !== "similar" || report.view !== backend.mode || report.stale) && !find(false)) return
         errorText = backend.stepFindResult(direction) ? "" : "没有匹配的对象"
     }
 
@@ -113,7 +113,7 @@ Dialog {
                 RowLayout {
                     Layout.fillWidth: true; spacing: 10
                     Choice { id: scopeInput; objectName: "similarScope"; Layout.preferredWidth: 189; model: dialog.backend.findScopes; onActivated: dialog.edited() }
-                    CheckBox { id: caseBox; objectName: "similarCase"; text: "区分大小写"; font.pixelSize: 11; onToggled: dialog.edited() }
+                    FindCheck { id: caseBox; objectName: "similarCase"; text: "区分大小写"; font.pixelSize: 11; onToggled: dialog.edited() }
                     Item { Layout.fillWidth: true }
                 }
             }
@@ -177,7 +177,7 @@ Dialog {
         Caption { objectName: "similarError"; visible: !!dialog.errorText; text: dialog.errorText; color: tones.error; Layout.fillWidth: true; font.pixelSize: 11 }
         RowLayout {
             Layout.fillWidth: true; spacing: 6
-            CheckBox { id: selectBox; objectName: "similarSelect"; text: "选中本页匹配项"; checked: true; font.pixelSize: 11 }
+            FindCheck { id: selectBox; objectName: "similarSelect"; text: "选中本页匹配项"; checked: true; font.pixelSize: 11 }
             Item { Layout.fillWidth: true }
             ActionButton { objectName: "similarFindAll"; text: "查找全部"; glyph: "search"; solid: true; onClicked: dialog.find(true) }
             ActionButton { objectName: "similarPrevious"; text: "上一个"; inset: 6; outlined: true; onClicked: dialog.step(-1) }

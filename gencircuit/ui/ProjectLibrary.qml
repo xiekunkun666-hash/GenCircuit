@@ -11,9 +11,12 @@ ColumnLayout {
     signal newRequested(string kind)
     signal placeRequested(string symbol)
     signal closeRequested()
+    property bool showClose: true
 
     property string kind: "device"
     property string selectedId: ""
+    readonly property bool compact: width < 650
+    readonly property bool sidePreview: width >= 725
     readonly property var labels: ({ device: "器件", symbol: "符号", footprint: "封装" })
     readonly property bool showingDevices: kind === "device"
     readonly property var entries: backend.projectLibrary[kind] || []
@@ -63,9 +66,9 @@ ColumnLayout {
         required property string value
         spacing: 8
         Cell { text: cells.name; Layout.fillWidth: true; Layout.preferredWidth: 150 }
-        Cell { text: cells.identity; Layout.fillWidth: true; Layout.preferredWidth: 130; color: tones.muted }
-        Cell { text: cells.detail; Layout.preferredWidth: library.showingDevices ? 108 : 80 }
-        Cell { text: cells.value; Layout.preferredWidth: library.showingDevices ? 88 : 56 }
+        Cell { visible: library.width >= 270; text: cells.identity; Layout.fillWidth: true; Layout.preferredWidth: 130; color: tones.muted }
+        Cell { visible: !library.compact; text: cells.detail; Layout.preferredWidth: library.showingDevices ? 108 : 80 }
+        Cell { text: cells.value; Layout.preferredWidth: library.compact ? 51 : library.showingDevices ? 88 : 56 }
     }
 
     component AssetPreview: ColumnLayout {
@@ -93,7 +96,7 @@ ColumnLayout {
                 template: !card.isFootprint && library.kind === "symbol" ? card.identity : ""
                 footprint: card.isFootprint ? card.identity : ""
             }
-            Cell { anchors.centerIn: parent; text: "尚未绘制，双击列表项编辑"; color: tones.soft; visible: library.blankPreview }
+            Cell { anchors.fill: parent; anchors.margins: 3; horizontalAlignment: Text.AlignHCenter; text: library.compact ? "尚未绘制" : "尚未绘制，双击列表项编辑"; color: tones.soft; visible: library.blankPreview }
         }
         Cell {
             Layout.fillWidth: true; Layout.preferredHeight: 17
@@ -106,11 +109,13 @@ ColumnLayout {
         }
     }
 
-    RowLayout {
-        Layout.fillWidth: true; Layout.preferredHeight: 34
+    GridLayout {
+        Layout.fillWidth: true; Layout.preferredHeight: library.compact ? 91 : 34
         Layout.leftMargin: 6; Layout.rightMargin: 5
-        spacing: 6
+        columns: 4
+        rowSpacing: 2; columnSpacing: 5
         Row {
+            Layout.row: 0; Layout.column: 0; Layout.columnSpan: library.compact ? 4 : 1
             Repeater {
                 model: ["device", "symbol", "footprint"]
                 delegate: WorkspaceTab {
@@ -118,6 +123,7 @@ ColumnLayout {
                     objectName: "projectLibraryTab-" + modelData
                     text: library.labels[modelData]
                     active: library.kind === modelData
+                    height: library.compact ? 27 : 31
                     onClicked: library.kind = modelData
                 }
             }
@@ -125,6 +131,7 @@ ColumnLayout {
         TextField {
             id: search
             objectName: "projectLibrarySearch"
+            Layout.row: library.compact ? 1 : 0; Layout.column: library.compact ? 0 : 1; Layout.columnSpan: library.compact ? 3 : 1
             Layout.fillWidth: true; Layout.preferredHeight: 26
             leftPadding: 25; topPadding: 2; bottomPadding: 2
             placeholderText: "筛选名称、ID 或属性"
@@ -136,27 +143,37 @@ ColumnLayout {
                 Mark { x: 5; anchors.verticalCenter: parent.verticalCenter; width: 14; height: 14; glyph: "search"; ink: tones.soft }
             }
         }
-        Cell { text: library.matches.length + (library.query ? " / " + library.entries.length : "") + " 项"; color: tones.soft }
-        ActionButton { objectName: "projectLibraryNew"; glyph: "plus"; text: "新建"; onClicked: library.newRequested(library.kind) }
-        ActionButton { objectName: "projectLibraryEdit"; text: "编辑"; enabled: library.selected !== null; onClicked: library.openRequested(library.kind, library.selected.id) }
-        ActionButton {
-            objectName: "projectLibraryPlace"
-            text: "放置器件"; glyph: "part"; primary: true
-            visible: library.showingDevices; enabled: visible && library.selected !== null
-            onClicked: library.placeRequested(library.selected.id)
+        Cell {
+            Layout.row: library.compact ? 1 : 0; Layout.column: library.compact ? 3 : 2
+            text: library.matches.length + (!library.compact && library.query ? " / " + library.entries.length : "") + " 项"
+            color: tones.soft
         }
-        ActionButton {
-            objectName: "projectLibraryDelete"
-            text: "删除"; enabled: library.selected !== null
-            onClicked: removeDialog.begin(library.kind, library.selected)
+        Row {
+            Layout.row: library.compact ? 2 : 0; Layout.column: library.compact ? 0 : 3; Layout.columnSpan: library.compact ? 4 : 1
+            spacing: library.compact ? 2 : 5
+            ActionButton { objectName: "projectLibraryNew"; glyph: library.compact ? "" : "plus"; text: "新建"; inset: library.compact ? 4 : 9; onClicked: library.newRequested(library.kind) }
+            ActionButton { objectName: "projectLibraryEdit"; text: "编辑"; inset: library.compact ? 4 : 9; enabled: library.selected !== null; onClicked: library.openRequested(library.kind, library.selected.id) }
+            ActionButton {
+                objectName: "projectLibraryPlace"
+                text: library.compact ? "放置" : "放置器件"; glyph: library.compact ? "" : "part"; primary: true; inset: library.compact ? 4 : 9
+                visible: library.showingDevices; enabled: visible && library.selected !== null
+                onClicked: library.placeRequested(library.selected.id)
+            }
+            ActionButton {
+                objectName: "projectLibraryDelete"
+                text: "删除"; inset: library.compact ? 4 : 9; enabled: library.selected !== null
+                onClicked: removeDialog.begin(library.kind, library.selected)
+            }
+            ActionButton { objectName: "projectLibraryClose"; visible: library.showClose; glyph: "close"; tip: "收起工程库"; onClicked: library.closeRequested() }
         }
-        ActionButton { objectName: "projectLibraryClose"; glyph: "close"; tip: "收起工程库"; onClicked: library.closeRequested() }
     }
     Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: tones.stroke }
-    RowLayout {
+    GridLayout {
         Layout.fillWidth: true; Layout.fillHeight: true
-        spacing: 0
+        columns: 3
+        rowSpacing: 0; columnSpacing: 0
         ColumnLayout {
+            Layout.row: 0; Layout.column: 0
             Layout.fillWidth: true; Layout.fillHeight: true
             spacing: 0
             Rectangle {
@@ -178,7 +195,8 @@ ColumnLayout {
                 clip: true
                 ScrollBar.vertical: ScrollBar {}
                 Cell {
-                    anchors.centerIn: parent; visible: !entryList.count; color: tones.soft
+                    anchors.fill: parent; anchors.margins: 8; visible: !entryList.count; color: tones.soft
+                    wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter
                     text: library.entries.length ? "没有匹配的" + library.labels[library.kind] : "还没有工程" + library.labels[library.kind] + "，可点击「新建」。"
                 }
                 delegate: ItemDelegate {
@@ -191,6 +209,9 @@ ColumnLayout {
                     focusPolicy: Qt.NoFocus; hoverEnabled: true
                     highlighted: library.selectedId === modelData.id
                     Accessible.name: modelData.name + "，" + modelData.id
+                    ToolTip.visible: hovered && library.compact
+                    ToolTip.delay: 650
+                    ToolTip.text: [modelData.name, modelData.id, modelData.category, modelData.value].filter(value => value).join(" · ")
                     background: Rectangle {
                         color: entryRow.highlighted ? tones.selected : entryRow.hovered ? tones.hover : entryRow.index % 2 ? tones.panelTop : tones.panel
                     }
@@ -208,10 +229,16 @@ ColumnLayout {
                 }
             }
         }
-        Rectangle { Layout.fillHeight: true; Layout.preferredWidth: 1; color: tones.stroke }
         Rectangle {
+            Layout.row: library.sidePreview ? 0 : 1; Layout.column: library.sidePreview ? 1 : 0
+            Layout.fillHeight: library.sidePreview; Layout.fillWidth: !library.sidePreview
+            Layout.preferredWidth: 1; Layout.preferredHeight: 1; color: tones.stroke
+        }
+        Rectangle {
+            Layout.row: library.sidePreview ? 0 : 2; Layout.column: library.sidePreview ? 2 : 0
             Layout.preferredWidth: Math.max(215, Math.min(310, library.width * 0.32))
-            Layout.fillHeight: true
+            Layout.fillHeight: library.sidePreview; Layout.fillWidth: !library.sidePreview
+            Layout.preferredHeight: Math.min(113, Math.max(59, library.height * 0.32))
             color: tones.panelTop
             Cell { anchors.centerIn: parent; visible: library.selected === null; text: "单击预览，双击编辑"; color: tones.soft }
             ColumnLayout {

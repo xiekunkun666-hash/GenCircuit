@@ -1,5 +1,5 @@
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from PySide6.QtCore import QBuffer, QIODevice, QPointF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPolygonF
@@ -8,7 +8,7 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 
 from . import board, library, pours, profile, silk
-from .fabrication import MASK_ALLOWANCE, drill_spans, legend_primitives
+from .fabrication import drill_spans, legend_primitives, pad_opening
 from .storage import atomic_write
 from .validation import ProjectError
 
@@ -64,8 +64,9 @@ def copper_planes(stackup):
 def make_board(layout, catalog=library.BUILTIN, fills=None):
     outline = cut_profile(layout['outline']).difference(union_all([cut_profile(item['shape']) for item in layout['cutouts']]))
     layers = board.copper_layers(layout)
-    pads = tuple(board.pad_positions(layout, catalog=catalog).values())
-    drills = {span: union_all([pours.rounded(Point(at), diameter / 2) for diameter, at in holes]).intersection(outline)
+    pads = [(at, pad) for at, pad, _ in board.pad_targets(layout, catalog).values()]
+    drills = {span: union_all([pours.rounded(Point(start) if start == end else LineString((start, end)), diameter / 2)
+                              for diameter, start, end in holes]).intersection(outline)
               for span, holes in drill_spans(layout, pads, layers).items()}
     shapes = tuple(board.copper_shapes(layout, catalog))
     fills = board.fill_pours(layout, shapes, catalog) if fills is None else fills
@@ -91,11 +92,8 @@ def make_board(layout, catalog=library.BUILTIN, fills=None):
         substrate, copper = conductor(index)
         openings = []
         for at, pad in pads:
-            if layers[index] not in pad.layers:
-                continue
-            width, height = (dimension + MASK_ALLOWANCE for dimension in pad.size)
-            expanded = replace(pad, diameter=width, height=height)
-            openings.append(pours.copper_area(board.pad_shape(at, expanded)))
+            if layers[index] in pad.layers and (opening := pad_opening(pad, 'mask')) is not None:
+                openings.append(pours.copper_area(board.pad_shape(at, opening)))
         clearance = union_all(openings).intersection(substrate)
         pads_exposed = copper.intersection(clearance)
         legend = list(ink[silk_layer])

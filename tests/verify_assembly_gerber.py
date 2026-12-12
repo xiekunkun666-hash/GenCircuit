@@ -62,5 +62,13 @@ def verify(target):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Verify the Gerber archive from the double-sided assembly example.')
     parser.add_argument('archive', type=Path)
-    verify(parser.parse_args().archive)
+    parser.add_argument('--compare', type=Path, help='Verify that this second export has the same fabrication files')
+    options = parser.parse_args()
+    verify(options.archive)
+    if options.compare:
+        verify(options.compare)
+        with ZipFile(options.archive) as original, ZipFile(options.compare) as updated:
+            assert sorted(original.namelist()) == sorted(updated.namelist())
+            for name in original.namelist():
+                assert original.read(name) == updated.read(name), name
     print('CAM verified: mirrored silk, O counter, opposing copper/mask/paste, through holes and bottom copper contacts.')

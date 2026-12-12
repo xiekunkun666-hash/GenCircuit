@@ -11,10 +11,10 @@ Dialog {
     property bool queryEdited: true
     property string message: ""
     property bool failed: false
-    readonly property var result: backend.findResult
-    readonly property bool ready: !queryEdited && result.view === "schematic" && result.type === "text" && !result.stale
+    readonly property var report: backend.findResult
+    readonly property bool ready: !queryEdited && report.view === "schematic" && report.type === "text" && !report.stale
     readonly property int currentIndex: backend.findIndex
-    readonly property bool currentReplaceable: ready && currentIndex >= 0 && currentIndex < result.rows.length && result.rows[currentIndex].replaceable
+    readonly property bool currentReplaceable: ready && currentIndex >= 0 && currentIndex < report.rows.length && report.rows[currentIndex].replaceable
     readonly property var groups: [
         {key: ["part", "block"], name: "元件 / 模块"}, {key: ["wire", "label", "port", "connector", "noconnect", "bus", "busentry"], name: "网络 / 总线"},
         {key: ["pin"], name: "引脚"}, {key: ["text"], name: "文本"}, {key: ["graphic"], name: "图形 / 图片"}
@@ -33,7 +33,7 @@ Dialog {
         open()
         Qt.callLater(() => { if (dialog.opened) { keyword.forceActiveFocus(); keyword.selectAll() } })
     }
-    function reset() {
+    function clearQuery() {
         keyword.clear()
         replacement.clear()
         refine.checked = false
@@ -144,7 +144,7 @@ Dialog {
                     Repeater {
                         id: objectGroups
                         model: dialog.groups
-                        delegate: CheckBox {
+                        delegate: FindCheck {
                             required property int index
                             required property var modelData
                             objectName: "findGroup-" + index
@@ -156,23 +156,23 @@ Dialog {
                 Caption { text: "输入格式" }
                 RowLayout {
                     Layout.fillWidth: true; spacing: 9
-                    CheckBox {
-                        id: wildcard; objectName: "findWildcard"; text: "使用通配符"; font.pixelSize: 12; padding: 0
+                    FindCheck {
+                        id: wildcard; objectName: "findWildcard"; text: "使用通配符"
                         onToggled: { if (checked) expression.checked = false; dialog.edited() }
                         ToolTip.visible: hovered; ToolTip.text: "支持 *、? 和 [字符]，匹配整个属性。"; ToolTip.delay: 600
                     }
-                    CheckBox { id: caseBox; objectName: "findCase"; text: "区分大小写"; font.pixelSize: 12; padding: 0; onToggled: dialog.edited() }
-                    CheckBox {
-                        id: expression; objectName: "findRegex"; text: "使用表达式"; font.pixelSize: 12; padding: 0
+                    FindCheck { id: caseBox; objectName: "findCase"; text: "区分大小写"; onToggled: dialog.edited() }
+                    FindCheck {
+                        id: expression; objectName: "findRegex"; text: "使用表达式"
                         onToggled: { if (checked) wildcard.checked = false; dialog.edited() }
                         ToolTip.visible: hovered; ToolTip.text: "例如 ^R[0-9]+$ 匹配以 R 开头的数字位号。"; ToolTip.delay: 600
                     }
                     Item { Layout.fillWidth: true }
                 }
                 Caption { text: "筛选对象" }
-                CheckBox {
-                    id: refine; objectName: "findRefine"; text: "在已查找结果中查找"; font.pixelSize: 12; padding: 0
-                    enabled: dialog.result.view === "schematic" && !dialog.result.stale && !dialog.result.limited && dialog.result.count > 0
+                FindCheck {
+                    id: refine; objectName: "findRefine"; text: "在已查找结果中查找"
+                    enabled: dialog.report.view === "schematic" && !dialog.report.stale && !dialog.report.limited && dialog.report.count > 0
                     onToggled: dialog.edited()
                 }
             }
@@ -180,14 +180,14 @@ Dialog {
         Caption {
             objectName: "findDialogMessage"
             Layout.fillWidth: true; Layout.preferredHeight: 17
-            text: dialog.message || (dialog.ready ? (dialog.result.count + " 条匹配" + (dialog.replacing ? " · " + dialog.result.replaceable + " 条可替换" : "")) :
+            text: dialog.message || (dialog.ready ? (dialog.report.count + " 条匹配" + (dialog.replacing ? " · " + dialog.report.replaceable + " 条可替换" : "")) :
                    dialog.replacing ? "先查找，再替换；改网络名后可用「从原理图更新 PCB」同步。" : "")
             color: dialog.failed ? tones.error : tones.muted
         }
         RowLayout {
             Layout.fillWidth: true; spacing: 6
             Item { Layout.fillWidth: true }
-            ActionButton { objectName: "replaceAll"; visible: dialog.replacing; text: "替换全部"; outlined: true; enabled: dialog.ready && dialog.result.replaceable > 0; onClicked: dialog.replace(-1) }
+            ActionButton { objectName: "replaceAll"; visible: dialog.replacing; text: "替换全部"; outlined: true; enabled: dialog.ready && dialog.report.replaceable > 0; onClicked: dialog.replace(-1) }
             ActionButton { objectName: "replaceCurrent"; visible: dialog.replacing; text: "替换当前"; outlined: true; enabled: dialog.currentReplaceable; onClicked: dialog.replace(dialog.currentIndex) }
             ActionButton { objectName: "findAll"; text: "查找全部"; glyph: "search"; solid: true; enabled: !!keyword.text.trim(); onClicked: dialog.runFind(true) }
             ActionButton { objectName: "findPrevious"; text: "上一个"; outlined: true; enabled: !!keyword.text.trim(); onClicked: dialog.step(-1) }

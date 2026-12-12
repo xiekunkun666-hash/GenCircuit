@@ -20,11 +20,21 @@ PySide6-Essentials 要求 6.9 或以上，铺铜几何使用 Shapely 2.1 或以�
 
 两个编辑器都从顶部菜单和横向工具栏开始：左边是打开、保存、撤销、查找和视图，中间随图纸切换成原理图的元件／导线／网络标签，或 PCB 的过孔／板框／区域／布线。图纸页签在画布上方；左侧是**图页、网络、元件、对象**。右侧原理图默认显示**属性**，PCB 默认显示**图层**。两边可收起，也可拖动分隔线调整宽度。
 
+Windows 把工程名和窗口按钮放进蓝色菜单栏。拖菜单栏空白处可移动窗口，双击可最大化或还原。最小化、最大化和还原使用 Windows 的窗口动画；Windows 11 悬停最大化按钮可选择贴靠布局。
+
 工具栏最右的齿轮（**设置 → 顶部工具栏**）能分别调整原理图和 PCB 的按钮。选一个位置，添加、移除或上移／下移；点**应用**立即生效，或点**确定**保存并关闭。左下的**导入配置／导出配置**可用同一个 JSON 文件带走两套布局，导入后先预览列表再应用。窄窗口先缩紧按钮，放不下的工具自动收进右侧**更多**。
+
+要一边看原理图一边改 PCB，右键 **PCB1** 页签，选**垂直分割**；选**水平分割**则把它放到下方。原理图、PCB、符号、封装、2D 和 3D 预览都能在同一个工作区分屏。拖分隔线调整大小，拖页签把文档移到另一格。点哪格就在哪格编辑，顶部工具和右侧属性随浅蓝色页签切换；**设计 → 交叉定位**会在另一边居中并选中对应元件。
+
+- **视图 → 窗口排列**可平铺或合并。也可以在画布上依次按 `V`、`W`，再按 `H` 水平平铺、`V` 垂直平铺、`T` 平铺所有、`M` 合并。PCB 正在布线时，`V` 直接插过孔。
+- 页签栏右侧的下拉按钮可切换和关闭页签；双击也能关闭单个页签。关闭图纸页签后，可以从左侧**图页**重新打开。
+- 原理图选中一组元件后，点**设计 → 布局传递**、元件右键，或按 `Ctrl+Shift+X`。对应封装在 PCB 上保持原理图的相对位置并跟随鼠标，点击一起放置，`Esc` 取消。两边改过位号也按固定元件 ID 匹配；有未同步的元件时先更新 PCB。只移动封装，原走线留在原处，摆放后按 `F8` 查看需要重接的线。
+
+左、右、底栏的工具面板可以单独拖动。按住页签往画布拖，松手变成浮窗；拖浮窗的标题移动，拖边或角调整大小。鼠标靠近编辑区左、右、下边会出现蓝色吸附预览；拖到另一个浮窗上会合并，合并后可拖页签分开。栏内页签也能拖动排序。用 **视图 → 面板** 找回关掉的面板，按 `S` 展开或收起底栏。下次启动会恢复面板的摆放、尺寸、显隐和页签顺序；**视图 → 恢复默认面板布局**可一键复原。
 
 1. 切到**原理图**，用顶部的元件按钮或底部的**元件库**打开库。搜索器件后，右边可以预览符号和封装；双击表格或点**放置**，再点画布。选中对象后，右侧可修改元件值、位置、旋转和兼容封装。
 2. `W` 画导线：点引脚开始，点空白处加拐点，点另一个引脚或已有导线连接。`L` 放网络标签，先在属性栏填网名。同名标签会把不同位置的导线接到同一网络。
-3. 点 **更新 PCB** 导入元件和网络。右侧 **图层管理器** 设置 2–32 偶数铜层和板厚；从图层列表选当前铜层。`X` 从带网络的焊盘走线；在右侧设好换层目标和过孔类型，再把鼠标放到换层位置按 `V`。选「按起止层」会按指定跨度生成通孔、盲孔或埋孔。
+3. 在原理图选 **设计 → 更新/转换原理图到PCB**，在 PCB 选 **设计 → 从原理图导入变更**，也可以按 `Alt+I`。确认窗口里可以分组、过滤、逐项勾选和导出报告。应用后保留原封装的位置、面别、旋转和走线路径；勾选**同时更新导线的网络**时，焊盘一一对应的网名会同步到走线、过孔和铺铜。网络拆分或合并后，按 `F8` 检查板面，需要时在右侧给走线重新选网。
 4. 用 **板框** 和 **挖槽区域** 工具选矩形、圆形或多边形。矩形点对角，圆形点圆心和圆周，多边形点完按 `Enter` 闭合；选中多边形轮廓，可拖动方形顶点。矩形尺寸和圆形半径也可在右侧直接输入。
 5. 在 PCB 按 `E` 绘制**铺铜区域**。画之前可选铜层、网络、全填充或两种网格、直连或热焊盘。铺铜可以画到板外，生成时会按板框、挖槽、异网间距和禁区裁剪。选中后可以调优先级、保留孤岛或锁定轮廓。**工具 → 铺铜管理器**可按层调整顺序；移动器件或布线会自动重建，也可按 `Shift+B` 手动重建。
 6. 用**放置 → 禁止区域**绘制禁区，在右侧选择适用铜层、禁止走线／过孔／铺铜／器件中的哪些项。桌面会阻止新走线和器件进入禁区；给已有线路画上禁区，会在检查里标出来。
@@ -33,7 +43,11 @@ PySide6-Essentials 要求 6.9 或以上，铺铜几何使用 Shapely 2.1 或以�
 
 滚轮缩放，中键拖动平移；原理图按 `F` 看全图，PCB 按 `Home`。`R` 旋转，`Delete` 删除，`Enter` 结束当前导线或走线，`Esc` 取消。工程用 `.gcp` 保存。
 
-- `Ctrl+F` 打开左侧对象查找，输入位号或对象 ID，按 `Enter` 定位第一项。左侧点网络可高亮该网。右侧**过滤**决定哪些类型能用鼠标选中，不改变工程内容。
+- `Ctrl+F` 在原理图打开**查找和替换**，在 PCB 打开**查找**。可以按对象类型和属性筛选，结果在底部面板，可逐项定位或在右侧批改共同属性。`Ctrl+Shift+F` 从选中对象的属性查找相似对象。右侧**过滤**只控制哪些类型能用鼠标选中。
+- **编辑 → 跳转（J）**可居中到画布原点、坐标或元件；原理图还能跳转网络和图页。坐标支持四则运算，PCB 跟随 `mm`／`mil`。右上角定位框支持 `*`、`?`，边输入边定位，命中位置显示蓝色十字。`Enter` 看下一项，焦点在画布时可用 `P`／`N` 循环切换。
+- **设计 → 分配位号**可清除、只补未编号元件或全部重排，先看预览再应用。原理图可选全图、当前页、选中元件，也可带上层次图、加图页前缀和按 BOM 连续编号；PCB 可按全部、顶层、底层或选中元件操作。右侧属性可以改一个位号。两边独立编号，改号后仍能交叉定位。
+- 在 PCB 右侧可以修改位号、数值和引脚兼容的器件或封装。选 **设计 → 更新PCB到原理图**，或在原理图选 **设计 → 从PCB导入变更**，勾选要回传的属性后应用。元件增删和连线差异会列为提示，日志可以点到对应图页和元件。
+- **导出 → 导出 BOM**先预览，可按器件、数值或封装把同组元件合为一行。清除位号后会显示 `R?` 这类待编号提示，分配完再导出 BOM 或坐标文件。
 - PCB 顶部可选择 45°、90°或任意角度布线。`mm` / `mil` 切换坐标、标尺和网格数值的显示单位；属性中标明 `mm` 的字段和工程文件仍用毫米。
 - 底部**检查**显示当前编辑器的 ERC 或 DRC，点结果可定位；**日志**显示最近的操作和错误。
 
@@ -53,7 +67,7 @@ PySide6-Essentials 要求 6.9 或以上，铺铜几何使用 Shapely 2.1 或以�
 - **视图 → 翻转板子**（`F`）镜像编辑画布。从底面看时，可以照常选点、拖动或走线。切换视角不改变元件所在面或当前铜层。`Home` 在 PCB、2D 和 3D 里适应全部。
 - PCB 顶栏左侧的 **2D ▾** 和**视图**菜单都能打开 2D／3D 预览，各自占一个页签。2D 右侧可选顶面或底面、背景色、板色、金／银焊盘和丝印显隐；`Shift+F` 切面。
 - 3D 用左键拖动旋转、中键拖动平移，右上方可切换六个方向或露铜视图，右侧可调层发散。3D 显示板材、铜层、钻孔和丝印，器件 3D 模型还未接入。
-- 两个预览都能从顶栏或**导出 → 导出图片**保存当前视图的透明 PNG。
+- 2D 和 3D 可以并排看，各自保留缩放、方向和颜色。用顶栏或**导出 → 导出图片**保存当前预览的透明 PNG。
 
 ### 开始页和最近工程
 
@@ -75,6 +89,8 @@ PySide6-Essentials 要求 6.9 或以上，铺铜几何使用 Shapely 2.1 或以�
 - **放置 → 图片**可选 PNG、JPEG 等本地图片，也可直接粘贴剪贴板里的图。先看跟随光标的预览，再点击放置。拖动图片角点可调整尺寸，按住 `Shift` 保持比例。图片嵌入 `.gcp`，随图纸一起导出 PDF。
 - 原理图和 PCB 都能用鼠标框选，`Shift` 点击加选，`Ctrl+A` 全选。**编辑 → 选择对象**还有矩形或多边形内外选择和划线选择。多选后可一起移动或删除；顶部缩放组可以适应选中对象或指定区域。
 - 用 `Ctrl+C/X/V` 复制、剪切、粘贴，或按住 `Ctrl` 拖动复制。粘贴先预览，点一下放置，可一次撤销。原理图复制会给元件分配新位号，保留选中对象内部的连线；PCB 可复制走线、过孔、区域和丝印，封装仍由原理图更新。
+- 原理图和符号可互粘折线、圆弧、贝塞尔曲线、圆形、椭圆和矩形，保留线色、线型和填充。PCB 和封装可互粘同一丝印层的折线、矩形和圆形；由封装粘到 PCB 时用当前选择的丝印层。PCB 可从**放置 → 线条**直接绘制这三种图元。
+- 符号、封装里也可框选、用 `Shift` 加选及整组移动。引脚只在符号之间复制，焊盘只在封装之间复制；同名编号会分配空号。不支持互粘的对象会提示，不会当作普通线条粘贴。
 
 ### 对齐和分布
 
@@ -116,6 +132,8 @@ $py = '.\.venv\Scripts\python.exe'
 
 - `schema` 返回可用操作及参数；`library` 返回内置器件和模板，`library 工程.gcp` 还会返回工程库与版本号，包括引脚、焊盘、编号、图形、孔径和铜层。原理图用绘图单位，PCB 用毫米，两者都是 X 向右、Y 向下。
 - `inspect` 返回工程、`format` 和 `revision`。把刚读到的 `revision` 写进批次的 `base_revision`，再通过 `apply --ops 文件.json` 或 `apply --ops -` 提交 UTF-8 JSON。每个批次按顺序执行，出错整批不保存。
+- `find 工程.gcp --query 查询.json` 可查文字或相似属性；例如 `{"type":"text","field":"ref","text":"R*","match":"wildcard","scope":"project"}`。用 `--limit`／`--offset` 分页，结合 `search.replace` 或 `selection.properties` 批量修改。字段和支持的范围在 `schema` 中。
+- `jump 工程.gcp --query 查询.json` 返回定位结果、所在图页和画布坐标。例如 `{"kind":"object","field":"net","text":"SIG*"}`；可用 `view: "pcb"` 查 PCB 元件。`{"kind":"point","view":"pcb","unit":"mil","at":["500+500",250]}` 返回 PCB 毫米坐标。两种命令都支持 `--query -` 从标准输入读 JSON。
 - `sheets` 返回图页 ID、名称、顺序和对象数量；`netlist` 汇总所有页的网络，并在 `part_sheets` 标出各元件归属。原理图操作可带 `"sheet": "P2"`；省略时落在工程顺序的第一页。`sheet.add` / `sheet.update` / `sheet.remove` 管理图页，`sheet.update` 的 `index` 从 `0` 开始。跨页工程建议明确传 `sheet`。
 - 原理图点可以用 `[x, y]`，也可以写成 `{"pin": ["R1", "1"]}` 绑定同页引脚，脚号是字符串。坐标相同的不同页不会因此电气相连；导线交叉处须有顶点、引脚或网络标识才连接。
 - `connector.add` / `connector.update` / `connector.remove` 编辑跨页标识。`direction` 是 `input`、`output` 或 `bidirectional`，只改变样式；`schematic.settings` 的 `global_labels: false` 把普通标签限制在本页。页内网表名为 `N$图页ID/标签名`，避免与其他页重名。`noconnect.set` 用 `ref`、`pin`、`enabled` 改引脚的非连接状态；`text.add` / `text.update` / `text.remove` 改非电气文字。
@@ -123,21 +141,25 @@ $py = '.\.venv\Scripts\python.exe'
 - `port.add` / `port.update` / `port.remove` 编辑网络端口。`block.add` 在父页放模块，`child` 是子图页 ID；`copy: true` 复制整个子图树并分配新位号。父页导线用 `{"block": ["Block1", "Port1"]}` 吸附模块引脚。`sheets` 的 `parent` 返回父页 ID；`netlist --objects` 返回导线、标识、分支、模块引脚对应的网名。子页内部的同名网不会自己连到别的实例。
 - `graphic.add` / `.update` / `.remove` 编辑原理图图形：`type` 是 `polyline`、`arc`、`bezier`、`circle`、`ellipse`、`rect` 或 `image`。`points` 为坐标数组；圆弧是起点、终点、经过点，圆形用圆心和圆周点，贝塞尔用起点加每段的两个控制点和一个终点。图片用两个对角点和 `data`（Base64 PNG）。图形可传 `width`、`style`（`solid`/`dash`/`dot`）、`color` 和封闭图形的可选 `fill`；颜色用 `#RRGGBB`。
 - `copy 工程.gcp --sheet P1 --object part:TP1 --object wire:W1` 返回独立的 JSON 对象片段。把它传给 `selection.paste` 的 `fragment`，指定 `offset: [x, y]`，原理图可指定目标 `sheet`。片段包含所需的工程库和层次子页；外部引脚锚点会变成普通坐标。
+- `copy 工程.gcp --view symbol --entry PigtailSymbol --object graphics:G1` 复制工程库的选中对象；`--view footprint` 可复制封装。想跨编辑器粘贴，用 `selection.paste` 的 `view` 指定目标类型；目标是符号／封装时传 `entry`，封装粘到 PCB 时可用 `layer: "B.SilkS"` 指定底层丝印。
 - 同工程用 `selection.duplicate`、`selection.move`、`selection.remove` 批量编辑，`objects` 填 `[ ["part", "TP1"], ["wire", "W1"] ]`；复制和移动另传 `offset`，跨页复制可用 `source` 和 `sheet`。PCB 用 `view: "pcb"`，可复制对象类型见 `schema`，携带的网络须在目标板上存在。
 - `selection.align` 和 `selection.distribute` 使用相同的 `objects`、`view` 和 `sheet`。例如 `{"op":"selection.align","objects":[["part","TP1"],["part","TP2"]],"mode":"top","reference":["part","TP1"]}`。`mode: "grid"` 用 `grid` 指定步长；`horizontal-edge-step` 等指定间距模式用 `spacing`。模式和适用对象见 `schema`；PCB 批次的数值用毫米。
 - `selection.array` 也使用 `objects`、`view` 和 `sheet`。`pattern` 可写 `{"type":"rect","rows":2,"columns":3,"pitch_x":160,"pitch_y":80,"order":"rows"}`，或写 `{"type":"circle","count":4,"center":[20,15],"direction":"clockwise"}`。`order` 支持 `rows`（先水平）和 `columns`（先垂直）；圆阵列可指定 `angle_step`。两种阵列都可指定 `rotation`，圆阵列的 `follow: true` 要用 90° 倍数的角间距。一次最多 144 个阵列位置。
 - `pcb.place_region` 接受 `refs` 位号数组和 `bounds: [左, 上, 右, 下]`，可选 `spacing` 和 `grid`，单位是 mm。按封装外形大小排布 2–256 个元件，绕开板边、挖槽、放置禁区和未选元件；不移动原走线。没有找到空位时整条操作失败。
+- `layout-transfer 工程.gcp --sheet P1 --ref R1 --ref C1 --at 10 15` 预览落点并检查元件禁区。预览返回匹配的元件 ID、位号、相对偏移和 PCB 坐标。写入用 `{"op":"pcb.transfer_layout","sheet":"P1","refs":["R1","C1"],"at":[10,15]}`；`at` 把选中元件原点的最小 X 和最小 Y 映射到 PCB 毫米坐标，`scale` 默认每个原理图单位换算为 `0.1` mm。
 - `measure 工程.gcp --from 2 6 --to 5 2 --unit mm` 只读取工程并返回两点距离、`dx`、`dy` 和角度。输入是工程毫米坐标（X 向右、Y 向下），输出可选 `mm` 或 `mil`，角度从 +X 朝 +Y 为正。
-- `pcb.sync` 汇总所有图页的元件与网络，保留摆放位置、角度、面别和走线。原理图删元件、改封装或改网络后，先同步再检查；原来的走线可能需要重画。`examples/cross-page.json` 是已布线的跨页样板；`examples/bus-hierarchy.json` 是总线接入两个模块的三页样板，同样可以从空白工程用 `apply` 生成。
+- `pcb.sync` 一次导入所有原理图变更，保留摆放位置、角度、面别与走线路径。想选改动时，用 `sync-preview 工程.gcp --to pcb` 或 `sync-preview 工程.gcp --to schematic`，可加 `--csv 报告.csv`。返回的 `rows` 含行 ID、`allowed`、`requires` 和定位对象；把要勾选的 `id` 列表、方向 `target` 和原样的 `preview` 放进 `{"op":"sync.apply","target":"pcb","preview":"<预览值>","changes":["<行 ID>"]}`，再以预览的 `revision` 为 `base_revision` 提交。只更新焊盘网络时传 `update_track_nets: false`，该字段只用于导入 PCB。
 - `export 工程.gcp --format pdf --out 原理图.pdf` 导出整份原理图；带 `--sheet P2` 只导出该页。PDF 使用系统字体，导出中文页需要系统有中文字体。
 - `stackup` 返回工程铜层顺序、铜厚、介质厚度与总板厚。`pcb.stackup` 可用 `count` + `thickness` 选预设，或用 `stackup: {"copper": [...], "dielectric": [...]}` 传入从顶到底的厚度明细。
 - `pcb.outline` 接受旧格式的矩形 `[左, 上, 右, 下]`，也接受 `{ "type": "rect", "bounds": [...] }`、`{ "type": "circle", "center": [x, y], "radius": r }` 和 `{ "type": "polygon", "points": [...] }`。`cutout.add` / `cutout.update` 的 `shape` 字段使用相同结构，挖槽必须全部在板框内且互不重叠。`via.add` / `via.update` 的 `span` 是两个铜层 ID，默认 `F.Cu` 到 `B.Cu`。
-- 可对一个新建空白工程使用 `examples/four-layer-profile.json`，生成带异形板框、挖槽和三种孔跨度的四层样例。格式 1–7 的 `.gcp` 都能打开；旧工程未记录面别的元件按顶面加载，下次保存改动时写成格式 8。
+- 可对一个新建空白工程使用 `examples/four-layer-profile.json`，生成带异形板框、挖槽和三种孔跨度的四层样例。格式 1–10 的 `.gcp` 都能打开；旧工程未记录面别的元件按顶面加载，下次保存改动时写成格式 11。两边的元件靠 `uid` 关联；用 `ref` 写编辑命令，改号不会改变 `uid`。
 - `pour.add` / `pour.update` / `pour.remove` 编辑铺铜。`shape` 使用板形格式，`layer` 为单个铜层，`net` 可写 `null`；`priority` 数值大先铺，同优先级按建区顺序。`connection` 是 `solid` 或 `thermal`，后者可设置 `thermal_gap` 和 `spoke_width`。`fill_style` 是 `solid`、`grid90` 或 `grid45`，网格可改 `grid_pitch` 和 `grid_width`。`locked: true` 锁几何；先解锁再改 `shape`。无网铜皮须开启 `keep_islands` 才会保留。
 - `keepout.add` / `keepout.update` / `keepout.remove` 编辑禁区。`layers` 用 `"all"` 或铜层 ID 数组；`blocks` 是 `track`、`via`、`pour`、`placement` 的非空数组。`netclass.add` / `netclass.update` / `netclass.remove` 编辑网络类，用 `nets` 指定成员，规则字段为 `track_width`、`clearance`、`via_diameter`、`via_drill`。
 - `pours 工程.gcp` 返回实际铜皮面积、孤岛数和直接接触的对象；加 `--geometry` 返回多边形外环和孔。对新建工程应用 `examples/copper-pours.json` 会生成含热焊盘、顶层禁区和内层铺铜的四层样板；再应用 `examples/grid-pours.json` 可将地铜改成两种网格。
-- `pcb.place` 的 `side` 可指定 `top` 或 `bottom`。`pcb.flip` 用 `kind` 和 `id` 翻面：`placement` 的 ID 是位号，`silkline` 和 `silktext` 的 ID 是对象 ID。丝印用 `silkline.add` / `.update` / `.remove` 和 `silktext.add` / `.update` / `.remove` 编辑；`layer` 选 `F.SilkS` 或 `B.SilkS`，默认顶层。折线传 `points`、可选 `width`；文字传 `text`、`at`，可选 `size` 和 `rotation`。中文丝印使用系统字体。
+- `pcb.place` 的 `side` 可指定 `top` 或 `bottom`。`pcb.flip` 用 `kind` 和 `id` 翻面：`placement` 的 ID 是位号，`silkline`、`silkshape` 和 `silktext` 的 ID 是对象 ID。这三种丝印都支持 `.add` / `.update` / `.remove`；`layer` 选 `F.SilkS` 或 `B.SilkS`，默认顶层。折线传 `points`，矩形或圆形传 `shape`，都可指定 `width`。文字传 `text`、`at`，可选 `size` 和 `rotation`。中文丝印使用系统字体。
 - `export 工程.gcp --format cpl --out 坐标.csv` 导出装配位置。文件类型按 `.csv`、`.txt` 或 `.xlsx` 后缀推断；可用 `--unit mil`、`--delimiter tab`、`--suffix-unit`、`--smd-only`、`--mirror-bottom-x`、`--mirror-bottom-rotation`，多次用 `--column` 可选列和排序。`Mid` 取焊盘外框中心，`Ref` 是封装原点，`Pad` 是封装首个焊盘中心，`Rotation` 逆时针为正。
+- `designators 工程.gcp --query 位号选项.json` 只预览并返回工程版本和改号列表。选项如 `{"view":"pcb","scope":"bottom","action":"renumber","start":21,"local":true}`；同样的选项可交给 `designator.assign`。单独改号用 `designator.rename`，传 `ref`、`new_ref` 和 `view`。省略 `local` 或单独改号的 `view` 时沿用旧接口、同时改两边。用 `pcb.component.update` 写 PCB 上的 `symbol`、`value` 或 `footprint`，再用反向预览决定回传哪些属性。
+- `export 工程.gcp --format bom --group-by symbol --group-by value --out 物料.csv` 合并器件和数值都相同的元件，也可以加 `--group-by footprint`。省略分组选项则每个位号一行。
 - `preview 工程.gcp --side bottom --out 底面.png` 直接生成 PCB 预览图，默认背景透明。可用 `--width`、`--height`、`--board-color`、`--background`、`--finish silver` 和 `--hide-silk` 调整图片；命令只读取工程。
 - 桌面打开同一个工程时会自动载入 CLI 保存的新版本。有未保存的桌面改动时，可以另存一份或手动载入磁盘版。旧版本写入会返回 `revision_conflict`，重新 `inspect` 再修改。
 - CLI 正常结果是标准输出里的 JSON，调用错误写到标准错误并返回 `2`；`check --strict` 有设计错误时返回 `1`，同时输出检查结果。
@@ -145,7 +167,7 @@ $py = '.\.venv\Scripts\python.exe'
 ### 批量建库
 
 - `library.symbol.add` / `.update` / `.remove` 管理符号，字段有 `id`、`name`、`prefix`、`pins`、`graphics`。每个引脚最少填 `number` 和 `at`，可加 `name`、`rotation`、`length`、`electrical`；方向从接线端算起，`0` 向右、`90` 向下。
-- `library.footprint.add` / `.update` / `.remove` 管理封装。每个焊盘填 `number`、`at`、毫米宽高 `size`；`shape` 支持 `circle`、`rect`、`oval`（长圆），`drill` 为 `0` 是贴片，`side` 选 `F.Cu` 或 `B.Cu`。图形支持 `line`、`rect` 的 `start` / `end`，或 `circle` 的 `center` / `radius`，可指定线宽 `width`。
+- `library.footprint.add` / `.update` / `.remove` 管理封装。每个焊盘填 `number`、`at`、毫米宽高 `size`；`shape` 支持 `circle`、`rect`、`oval`（长圆），`drill` 为 `0` 是贴片，`side` 选 `F.Cu` 或 `B.Cu`。图形支持 `line`、`rect` 的 `start` / `end`、`circle` 的 `center` / `radius` 和 `polyline` 的 `points`，可指定线宽 `width`。符号库图形另支持 `arc`、`bezier`、`ellipse` 的 `points` 和描边、线型、填充选项。
 - `library.device.add` / `.update` / `.remove` 管理器件，指定 `symbol`、`footprint`，可加 `category`、`value`、`alternates`。将器件 ID 传给 `part.add` 的 `symbol` 字段。`update` 按字段更新；若传 `pins`、`pads` 或 `graphics`，会替换该列表。
 - 对刚创建的空白工程执行 `apply 工程.gcp --ops examples/project-library.json`，会建好一个双页同轴转接板：贴片矩形焊盘、长圆通孔焊盘、丝印、一路走线和一路铺铜都包含在内。
 
@@ -156,3 +178,13 @@ Gerber ZIP 包含每层铜（含实际铺铜）、外层阻焊、贴片焊盘锡
 开发时，`python -m unittest discover -s tests` 跑工程回归。`python -m tests.gui_workspace`、`python -m tests.gui_pours`、`python -m tests.gui_sheets`、`python -m tests.gui_bus_hierarchy`、`python -m tests.gui_schematic_editing`、`python -m tests.gui_library`、`python -m tests.gui_assembly`、`python -m tests.gui_preview` 和 `python -m tests.gui_start` 用真实 Qt 窗口检查编辑布局和操作。安装 Gerbonara 后，可用 `python -m tests.verify_assembly_gerber 制造.zip` 验证 `examples/double-sided-assembly.json` 的制板文件。
 
 `python -m tests.gui_toolbar`、`python -m tests.gui_measurement`、`python -m tests.gui_arrange` 和 `python -m tests.gui_array_region` 分别检查工具栏配置导入导出、测量卡片与吸附、两种编辑器的对齐和分布、阵列与元件摆放。
+
+`python -m tests.gui_search` 和 `python -m tests.gui_jump` 检查查找替换、跨页定位、键盘操作和窄窗口。Windows 可用 `python -m tests.gui_caption --pointer` 验证自绘标题栏的按钮、拖动、最大化还原和未保存提示。
+
+`python -m tests.gui_window_arrangement` 检查分割、平铺、拖动页签、交叉定位和跨图页粘贴；`python -m tests.gui_designators` 实测两套位号对话框、保存重开和分组 BOM。用 `python -m tests.verify_assembly_gerber 改号前.zip --compare 改号后.zip` 可核对双面样板改号前后的制造文件。
+
+`python -m tests.gui_panel_layout` 检查工具面板的拖动、缩放、合并、吸附、菜单显隐、窄栏和重启恢复；`python -m unittest tests.test_panel_layout` 检查布局的排序、保存和错误配置处理。
+
+`python -m tests.gui_sync` 实测两个设计菜单、`Alt+I`、勾选、筛选、CSV 报告、预览过期、撤销和日志定位。`python -m unittest tests.test_exchange` 核对格式 9 迁移、跨页位号、互换冲突、走线网名选项、JSON 写入和 Gerber 内容。
+
+`python -m tests.gui_layout_clipboard` 实测布局传递的菜单、右键和热键，以及分屏中的符号和丝印互粘；`tests.test_layout_transfer`、`tests.test_library_clipboard`、`tests.test_silk_shapes` 核对 UID、格式 10 迁移、命令行和精确丝印几何。

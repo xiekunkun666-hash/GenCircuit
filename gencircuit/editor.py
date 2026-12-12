@@ -8,11 +8,12 @@ import re
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QMimeData, QObject, Property, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QGuiApplication, QImage, QImageReader
 
-from . import arrange, board, bus, fragments, library, placement, pours, profile, project, schematic, schematic_graphics, search, storage, toolbar
+from . import annotation, arrange, board, bom, bus, exchange, fragments, jump, layout_transfer, library, placement, pours, profile, project, references, schematic, schematic_graphics, search, storage, toolbar
 from .demo import led_demo
 from .export import write_bom, write_gerber
 from .library_editor import LibraryEditor
 from .recent import RecentProjects
+from .workspace import BOARD, PREVIEWS, SHEET, DocumentLayout, library_tab
 
 TOOLS = {
     'select': ('选择', '拖动空白处框选，Shift 加选，Ctrl 拖动复制；滚轮缩放，中键平移'),
@@ -36,9 +37,11 @@ TOOLS = {
     'keepout': ('禁止区域', ''),
     'silkline': ('丝印折线', '点击放置各顶点，按 Enter 结束，Esc 取消'),
     'silktext': ('丝印文本', '在右侧输入文字和字高，点击放置，R 旋转'),
+    'silkshape': ('丝印图形', ''),
     'measure': ('测量距离', '依次点选两点 · Esc 退出 · Shift+C 清除读数'),
     'array': ('阵列对象', '在右侧设置阵列，先看蓝色预览，再应用 · Esc 退出'),
     'region': ('元件区域分布', '在板上拖出一个矩形，预览后按 Enter 或点击应用'),
+    'transfer': ('布局传递', '移动鼠标预览封装位置 · 点击放置 · Esc 或右键取消'),
     'graphic-polyline': ('折线', '逐点点击；右键或 Enter 完成，Backspace 退一个点'),
     'graphic-arc': ('圆弧', '先点起点和终点，再拉出圆弧'),
     'graphic-bezier': ('贝塞尔曲线', '依次选择起点、两个控制点、终点；右键或 Enter 完成'),
@@ -48,14 +51,16 @@ TOOLS = {
     'graphic-image': ('图片', '移动鼠标预览，点击嵌入图页；拖动图片角点调整大小'),
 }
 SHAPE_TOOLS = ('outline', 'cutout', 'pour', 'keepout')
+PROFILE_OBJECTS = (*SHAPE_TOOLS, 'silkshape')
 GRAPHIC_TOOLS = tuple(f'graphic-{kind}' for kind in schematic_graphics.TYPES)
 SILK_TOOLS = tuple(project.SILK_FIELDS)
 COPPER_TOOLS = ('route', 'via', 'pour')
 SILK_NAMES = {layer: name for layer, (name, _) in board.SILK_LAYERS.items()}
 SILK_IDS = {name: layer for layer, name in SILK_NAMES.items()}
 VIEW_TOOLS = {'schematic': ('select', 'pan', 'paste', 'array', 'part', 'wire', 'bus', 'label', 'port', 'connector', 'noconnect', 'block', 'text', *GRAPHIC_TOOLS),
-              'pcb': ('select', 'pan', 'paste', 'array', 'region', 'route', 'via', 'measure', *SHAPE_TOOLS, *SILK_TOOLS)}
+              'pcb': ('select', 'pan', 'paste', 'array', 'region', 'transfer', 'route', 'via', 'measure', *SHAPE_TOOLS, *SILK_TOOLS)}
 SHAPE_NAMES = {'rect': '矩形', 'circle': '圆形', 'polygon': '多边形'}
+SILK_SHAPE_IDS = {SHAPE_NAMES[kind]: kind for kind in project.SILK_SHAPE_TYPES}
 AUTO_NET, NO_NET, NET_PREFIX = '根据区域自动选网', '不连接网络', '网络：'
 AUTO_SELECTION = object()
 DISPLAY_LAYERS = (
@@ -69,7 +74,8 @@ OBJECTS = {'part': ('元件', 'part'), 'wire': ('导线', 'wire'), 'label': ('�
            **{kind: (TOOLS[kind][0], kind) for kind in ('bus', 'busentry', 'port', 'connector', 'noconnect', 'block', 'text')},
            'placement': ('元件', 'part'), 'track': ('走线', 'route'), 'via': ('过孔', 'via'),
            **{kind: (TOOLS[kind][0], kind) for kind in SHAPE_TOOLS},
-           'silkline': (TOOLS['silkline'][0], 'line'), 'silktext': (TOOLS['silktext'][0], 'text'), 'graphic': ('图形 / 图片', 'line')}
+           'silkline': (TOOLS['silkline'][0], 'line'), 'silktext': (TOOLS['silktext'][0], 'text'),
+           'silkshape': (TOOLS['silkshape'][0], 'rect'), 'graphic': ('图形 / 图片', 'line')}
 VIEW_OBJECTS = {view: tuple(kind for kind, entry in COLLECTION.items() if entry[0] == view)
                 + (('outline',) if view == 'pcb' else ()) for view in VIEW_TOOLS}
 ROUTE_ANGLES = (45, 90, 0)
@@ -116,9 +122,12 @@ class Workbench(QObject):
         self.selection_mode = 'rect'
         self._find_query, self._find_document, self._find_result = None, None, {}
         self._find_index = -1
+        self._designator_preview = None
+        self._sync_preview = None
         self.documentChanged.connect(self.searchChanged.emit)
         self.clipboard_state = (False, False)
         self.paste_data = None
+        self.transfer_data = None
         self.symbol_key = 'resistor'
         self.place_rotation = 0
         self.label_text = 'GND'
@@ -136,6 +145,7 @@ class Workbench(QObject):
         self.active_layer = 'F.Cu'
         self.silk_layer, self.silk_active = 'F.SilkS', False
         self.silk_width = project.SILK_FIELDS['silkline'][3]['width']
+        self.silk_shape_kind = 'rect'
         self.silk_value = 'PCB 标识'
         self.silk_size, self.silk_rotation = (project.SILK_FIELDS['silktext'][3][key] for key in ('size', 'rotation'))
         self.next_layer = 'B.Cu'
@@ -160,6 +170,9 @@ class Workbench(QObject):
         self._coordinates, self._zoom = 'X 0   Y 0', '100%'
         self._derive()
         self.library_editor = LibraryEditor(self)
+        self._known_designs = self._design_documents()
+        self.document_layout = DocumentLayout(self._known_designs, self.activeDesignDocument, self)
+        self.document_layout.changed.connect(self._activate_workspace_document)
         if startup is not None:
             self.openProject(QUrl.fromLocalFile(str(Path(startup).resolve())))
         self.timer = QTimer(self)
@@ -187,6 +200,8 @@ class Workbench(QObject):
         self.sheet_owners = schematic.sheet_owners(self.sheets)
         self.part_sheets = {part['ref']: sheet['id'] for sheet in self.sheets for part in sheet['parts']}
         self.parts_by_ref = {part['ref']: part for part in schematic.all_parts(self.doc['schematic'])}
+        self.parts_by_uid = {part[references.UID]: part for part in self.parts_by_ref.values()}
+        self.places_by_uid = {place[references.UID]: place for place in self.doc['pcb']['placements']}
         self.net_pages = defaultdict(set)
         for net in self.nets:
             self.net_pages[net['name']].update(self.part_sheets[ref] for ref, _ in net['pins'])
@@ -219,6 +234,66 @@ class Workbench(QObject):
     def view_key(self):
         return self.view, self.sheet_id if self.view == 'schematic' else ''
 
+    def _design_documents(self):
+        return (BOARD, *(SHEET + page['id'] for page in self.sheets)) if self._project_open else ()
+
+    def _sync_document_layout(self, reset):
+        designs = self._design_documents()
+        previous, self._known_designs = self._known_designs, designs
+        if reset:
+            self.document_layout.sync(designs, self.activeDesignDocument, reset=True)
+        else:
+            opened = self.document_layout.keys
+            kept = tuple(key for key in designs if key in opened or key not in previous)
+            additional = (key for key in opened if key in PREVIEWS or
+                          ((tab := library_tab(key)) is not None and self.library_editor.entry(tab) is not None))
+            active = self.document_layout.active
+            replacement = self.activeDesignDocument if active.startswith(SHEET) and active not in designs and self.activeDesignDocument in kept else None
+            self.document_layout.sync((*kept, *additional), replacement)
+
+    def _activate_workspace_document(self):
+        key = self.document_layout.active
+        if key != BOARD and self.tool == 'transfer':
+            self.setTool('select')
+        self.library_editor.activate(library_tab(key))
+        if key == BOARD:
+            self._select_design_view('pcb', self.sheet_id)
+        elif key.startswith(SHEET):
+            self._select_design_view('schematic', key[len(SHEET):])
+
+    @Slot(str, result=bool)
+    def openDocument(self, key):
+        if not self._project_open:
+            return False
+        tab = library_tab(key)
+        if key not in (*self._known_designs, *PREVIEWS) and (tab is None or self.library_editor.entry(tab) is None):
+            return False
+        opened = self.document_layout.keys
+        if key not in opened:
+            if key in self._known_designs:
+                opened = (*(design for design in self._known_designs if design == key or design in opened),
+                          *(other for other in opened if other not in self._known_designs))
+            else:
+                opened = (*opened, key)
+        self.document_layout.sync(opened, key)
+        return True
+
+    @Property('QVariantMap', notify=documentChanged)
+    def documentTitles(self):
+        names = {BOARD: 'PCB1', PREVIEWS[0]: '2D 预览', PREVIEWS[1]: '3D 预览'}
+        names.update({SHEET + page['id']: page['id'] if page['id'] == page['name'] else f'{page["id"]} · {page["name"]}'
+                      for page in self.sheets})
+        names.update({f'{kind}:{item["id"]}': item['name'] for kind in ('symbol', 'footprint') for item in self.doc['library'][kind]})
+        return names
+
+    @Property(str, notify=settingsChanged)
+    def activeDesignDocument(self):
+        return BOARD if self.view == 'pcb' else SHEET + self.sheet_id
+
+    @Property(DocumentLayout, constant=True)
+    def documentLayout(self):
+        return self.document_layout
+
     def preview_board(self):
         layout = self.doc['pcb']
         key = layout, self.catalog, self.fill
@@ -229,9 +304,9 @@ class Workbench(QObject):
             self._preview_input = key
         return self._preview_geometry
 
-    def _announce(self, text, error=False):
+    def _announce(self, text, error=False, entries=()):
         self.notice, self.failed = text, error
-        self.log = [{'message': text, 'error': error}, *self.log[:149]]
+        self.log = [{'message': text, 'error': error}, *entries, *self.log][:150]
         self.noticeChanged.emit()
 
     def _signature(self):
@@ -256,7 +331,7 @@ class Workbench(QObject):
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.selection, self.selection_mode = (), 'rect'
-        self.paste_data = self.image_draft = None
+        self.paste_data = self.image_draft = self.transfer_data = None
         self.tool = 'select'
         self.highlighted_net = ''
         self.pour_options['net'] = AUTO_SELECTION
@@ -267,10 +342,12 @@ class Workbench(QObject):
             self.sheet_id = self.sheets[0]['id']
             self._find_query, self._find_document, self._find_result = None, None, {}
             self._set_find_index(-1)
-            self.library_editor.clear()
         self._updated(settings=True, reset=not keep_view)
 
     def _updated(self, settings=False, reset=False):
+        if self.transfer_data is not None:
+            self.transfer_data, self.tool = None, 'select'
+            settings = True
         if self.get_sheet() is None:
             self.sheet_id = self.sheets[0]['id']
             if self.view == 'schematic':
@@ -295,6 +372,7 @@ class Workbench(QObject):
             if self.keepout_layers != 'all':
                 self.keepout_layers = [layer for layer in self.keepout_layers if layer in copper] or 'all'
             settings = True
+        self._sync_document_layout(reset)
         if reset:
             self.resetViewport.emit()
         if settings:
@@ -431,6 +509,9 @@ class Workbench(QObject):
         name = TOOLS[kind][0]
         if identity is not None:
             return self.commit([{'op': f'{kind}.update', 'id': identity, 'shape': shape}], f'已更新{name}')
+        if kind == 'silkshape':
+            return self.commit([{'op': 'silkshape.add', 'shape': shape, 'layer': self.silk_layer,
+                                 'width': self.silk_width}], '已放置丝印图形')
         layout = self.doc['pcb']
         identity = project.next_id(layout[COLLECTION[kind][1]], {'cutout': 'Cut', 'pour': 'Pour', 'keepout': 'Keepout'}[kind])
         operation = {'op': f'{kind}.add', 'id': identity, 'shape': shape}
@@ -476,6 +557,7 @@ class Workbench(QObject):
         content = self.clipboard.mimeData()
         self.clipboard_state = (content.hasFormat(fragments.MIME), content.hasImage()) if content else (False, False)
         self.selectionChanged.emit()
+        self.library_editor.changed.emit()
 
     def capture_selection(self, selection=None):
         keys = self.selection if selection is None else selection
@@ -487,7 +569,17 @@ class Workbench(QObject):
         if not self.clipboard or not self.canCopy:
             return False
         try:
-            fragment = self.capture_selection()
+            omitted = self.view == 'pcb' and any(kind == 'placement' for kind, _ in self.selection)
+            message = '已复制选中图元；元件封装请从原理图复制' if omitted else '已复制选中对象'
+            return self.copy_fragment(self.capture_selection(), message)
+        except project.ProjectError as error:
+            self._announce(str(error), True)
+            return False
+
+    def copy_fragment(self, fragment, message='已复制选中对象'):
+        if self.clipboard is None:
+            return False
+        try:
             payload = json.dumps(fragment, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
             if len(payload) > fragments.CLIPBOARD_LIMIT:
                 raise project.ProjectError('对象剪贴板不能超过 32 MiB')
@@ -497,7 +589,7 @@ class Workbench(QObject):
         content = QMimeData()
         content.setData(fragments.MIME, payload)
         self.clipboard.setMimeData(content)
-        self._announce('已复制选中对象')
+        self._announce(message)
         return True
 
     @Slot()
@@ -505,9 +597,10 @@ class Workbench(QObject):
         if self.canCut and self.copySelection():
             self.remove()
 
-    def read_clipboard(self):
-        if self.clipboard is None or not self.canPaste:
+    def read_clipboard(self, view=None):
+        if self.clipboard is None:
             return None
+        view = self.view if view is None else view
         content = self.clipboard.mimeData()
         if content is None:
             return None
@@ -517,13 +610,15 @@ class Workbench(QObject):
                 if payload.size() > fragments.CLIPBOARD_LIMIT:
                     raise project.ProjectError('对象剪贴板不能超过 32 MiB')
                 fragment = json.loads(bytes(payload))
-                if isinstance(fragment, dict) and fragment.get('view') != self.view:
-                    raise project.ProjectError('请切到剪贴板对象所属的编辑器再粘贴')
-                catalog, pages = fragments.read(fragment)
-                return fragment, catalog, pages
+                from_footprint = view == 'pcb' and isinstance(fragment, dict) and fragment.get('view') == 'footprint'
+                prepared = fragments.prepare(fragment, view, self.silk_layer if from_footprint else None)
+                if from_footprint and not self.shown_layers[self.silk_layer]:
+                    self.shown_layers[self.silk_layer] = True
+                    self.settingsChanged.emit()
+                return prepared
             except (ValueError, TypeError, KeyError, RecursionError) as error:
                 self._announce(str(error) if isinstance(error, project.ProjectError) else '读不出对象剪贴板', True)
-        elif self.view == 'schematic' and content.hasImage():
+        elif view == 'schematic' and content.hasImage():
             self.use_image(self.clipboard.image())
         return None
 
@@ -663,7 +758,7 @@ class Workbench(QObject):
         if self._find_document is not self.doc or self.view != 'schematic' or not self._find_result.get('replaceable'):
             return '没有可替换的结果，请重新查找'
         query = self._find_query
-        operation = {'op': 'search.replace', 'query': query, 'replacement': replacement}
+        operation = {'op': 'search.replace', 'query': query, 'replacement': replacement, 'local': True}
         if index >= 0:
             rows = self._find_result['rows']
             if index >= len(rows) or not rows[index]['replaceable']:
@@ -672,16 +767,78 @@ class Workbench(QObject):
         old, selected = self.doc, self.selection
         if not self.commit([operation], '已替换当前结果' if index >= 0 else '已替换所有匹配项'):
             return self.notice
-        references = {before['ref']: after['ref'] for before, after in zip(schematic.all_parts(old['schematic']), schematic.all_parts(self.doc['schematic']))
-                      if before['ref'] != after['ref']}
-        if references:
-            self.select_many(search.renamed_object(key, references) for key in selected)
+        names = {before['ref']: after['ref'] for before, after in zip(schematic.all_parts(old['schematic']), schematic.all_parts(self.doc['schematic']))
+                 if before['ref'] != after['ref']}
+        if names:
+            self.select_many(references.renamed_key(key, names) for key in selected)
             if 'objects' in query:
-                query = {**query, 'objects': [search.renamed_object(key, references) for key in query['objects']]}
+                query = {**query, 'objects': [references.renamed_key(key, names) for key in query['objects']]}
             if 'within' in query:
-                query = {**query, 'within': [(sheet, *search.renamed_object(key, references)) for sheet, *key in query['within']]}
+                query = {**query, 'within': [(sheet, *references.renamed_key(key, names)) for sheet, *key in query['within']]}
         self._store_find(query)
         return ''
+
+    @Property('QVariantMap', constant=True)
+    def designatorChoices(self):
+        def rows(values):
+            return [{'key': key, 'name': name} for key, name in values.items()]
+
+        return {'orders': rows(annotation.ORDERS), 'scopes': {mode: rows(scopes) for mode, scopes in annotation.SCOPES.items()},
+                'actions': rows(annotation.ACTIONS), 'maxStart': annotation.MAX_START, 'bomFields': rows(bom.FIELDS)}
+
+    @Property(int, notify=selectionChanged)
+    def designatorSelectionCount(self):
+        kind = 'part' if self.view == 'schematic' else 'placement'
+        return sum(selected == kind for selected, _ in self.selection)
+
+    @Slot('QVariantMap', result='QVariantMap')
+    def previewDesignators(self, options):
+        query = {**options, 'view': self.view, 'local': True}
+        if type(start := query.get('start')) is float and start.is_integer():
+            query['start'] = int(start)
+        if self.view == 'schematic':
+            query['sheet'] = self.sheet_id
+        if query.get('scope') == 'selection':
+            kind = 'part' if self.view == 'schematic' else 'placement'
+            query['refs'] = [identity for picked_kind, identity in self.selection if picked_kind == kind]
+        try:
+            report = project.designator_plan(self.doc, query, self.catalog)
+        except project.ProjectError as error:
+            self._designator_preview = None
+            return {'error': str(error), 'rows': [], 'count': 0, 'changed': 0}
+        self._designator_preview = self.doc, self.view_key(), self.selection, query, report
+        return report
+
+    @Slot()
+    def clearDesignatorPreview(self):
+        self._designator_preview = None
+
+    @Slot(result=str)
+    def applyDesignators(self):
+        if not self._designator_preview:
+            return '请先查看位号预览'
+        document, view_key, selected, query, report = self._designator_preview
+        if document is not self.doc or view_key != self.view_key() or (query.get('scope') == 'selection' and selected != self.selection):
+            self.clearDesignatorPreview()
+            return '工程或选择已变化，请重新查看预览'
+        if not report['changed']:
+            return ''
+        if not self.commit([{'op': 'designator.assign', **query}], f"已更新 {report['changed']} 个位号"):
+            return self.notice
+        self.clearDesignatorPreview()
+        names = {row['ref']: row['new_ref'] for row in report['rows'] if row['ref'] != row['new_ref']}
+        if names:
+            self.select_many(references.renamed_key(key, names) for key in selected)
+        return ''
+
+    @Slot('QVariantList', result='QVariantMap')
+    def previewBom(self, fields):
+        try:
+            rows = bom.grouped_rows(self.doc, bom.grouping(fields) if fields else None)
+            return {'rows': rows, 'parts': len(self.parts_by_ref),
+                    'pending': sum(references.PENDING in part for part in self.parts_by_ref.values())}
+        except project.ProjectError as error:
+            return {'error': str(error), 'rows': [], 'parts': 0, 'pending': 0}
 
     def use_image(self, image):
         try:
@@ -1082,9 +1239,8 @@ class Workbench(QObject):
                 _, collection, _ = COLLECTION[kind]
                 for item in section[collection]:
                     identity = self.object_identity(kind, item)
-                    if kind in ('part', 'placement') and identity in self.parts_by_ref:
-                        part = self.parts_by_ref[identity]
-                        detail = f"{self.catalog.symbols[part['symbol']].name}  {part['value']}"
+                    if kind in ('part', 'placement') and item.get('symbol'):
+                        detail = f"{self.catalog.symbols[item['symbol']].name}  {item.get('value', '')}"
                     elif kind == 'block':
                         detail = self.pages[item['child']]['name']
                     elif kind == 'busentry':
@@ -1094,7 +1250,8 @@ class Workbench(QObject):
                     sheet_id = section.get('id', '')
                     if sheet_id and len(self.sheets) > 1:
                         detail = f'{sheet_id} · {detail}'
-                    rows.append({'kind': kind, 'id': identity, 'name': identity, 'detail': detail, 'glyph': glyph, 'sheet': sheet_id})
+                    name = references.display(item) if kind in ('part', 'placement') else identity
+                    rows.append({'kind': kind, 'id': identity, 'name': name, 'detail': detail, 'glyph': glyph, 'sheet': sheet_id})
         return rows
 
     @Property(str, notify=settingsChanged)
@@ -1196,11 +1353,15 @@ class Workbench(QObject):
     def toolName(self):
         return TOOLS[self.tool][0]
 
+    @property
+    def active_shape_kind(self):
+        return self.silk_shape_kind if self.tool == 'silkshape' else self.shape_kind
+
     @Property(str, notify=settingsChanged)
     def hint(self):
-        if self.tool in SHAPE_TOOLS:
+        if self.tool in PROFILE_OBJECTS:
             return {'rect': '点击两个对角点', 'circle': '先点圆心，再点圆周',
-                    'polygon': '逐个点击顶点，点回起点或按 Enter 闭合'}[self.shape_kind]
+                    'polygon': '逐个点击顶点，点回起点或按 Enter 闭合'}[self.active_shape_kind]
         if self.selected and self.selected[0] in SHAPE_TOOLS:
             if self.profile_locked(self.selected):
                 return '铺铜轮廓已锁定，可在右侧解锁'
@@ -1324,7 +1485,13 @@ class Workbench(QObject):
         kind, identity = self.selected
         if kind == 'graphic':
             return schematic_graphics.TYPES[self.item(kind, identity)['type']] + f' · {identity}'
+        if kind in ('part', 'placement'):
+            identity = references.display(self.item(kind, identity))
         return OBJECTS[kind][0] + f' · {identity}'
+
+    @Property('QStringList', notify=selectionChanged)
+    def selectedObject(self):
+        return list(self.selected or ())
 
     @Property(bool, notify=selectionChanged)
     def canRemove(self):
@@ -1422,9 +1589,9 @@ class Workbench(QObject):
     def probeLabel(self):
         if self.selected:
             kind, identity = self.selected
-            if kind == 'part' and self.item('placement', identity):
+            if kind == 'part' and self.parts_by_ref[identity][references.UID] in self.places_by_uid:
                 return '在 PCB 定位'
-            if kind == 'placement' and identity in self.part_sheets:
+            if kind == 'placement' and self.item(kind, identity)[references.UID] in self.parts_by_uid:
                 return '在原理图定位'
             if kind == 'block':
                 return '展开子图页'
@@ -1435,12 +1602,54 @@ class Workbench(QObject):
         if self.probeLabel:
             kind, identity = self.selected
             if kind == 'part':
+                place = self.places_by_uid[self.parts_by_ref[identity][references.UID]]
                 self.setView('pcb')
-                self.focusObject('placement', identity)
+                self.focusObject('placement', place['ref'])
             elif kind == 'block':
                 self.setSheet(self.item('block', identity)['child'])
             else:
-                self.focusObject('part', identity, self.part_sheets[identity])
+                part = self.parts_by_uid[self.item(kind, identity)[references.UID]]
+                self.focusObject('part', part['ref'], self.part_sheets[part['ref']])
+
+    @Property(bool, notify=selectionChanged)
+    def canTransferLayout(self):
+        return self.view == 'schematic' and any(kind == 'part' for kind, _ in self.selection)
+
+    @Slot(result=bool)
+    def beginLayoutTransfer(self):
+        if not self.canTransferLayout:
+            return False
+        refs = [ref for kind, ref in self.selection if kind == 'part']
+        source = {'sheet': self.sheet_id, 'refs': refs}
+        try:
+            rows = layout_transfer.plan(self.doc, refs, self.sheet_id)
+        except project.ProjectError as error:
+            self._announce(str(error), True)
+            return False
+        self.setView('pcb')
+        self.transfer_data = source, rows
+        self.setTool('transfer')
+        self.select_many(('placement', row['ref']) for row in rows)
+        self._announce(f'已选中 {len(rows)} 个 PCB 元件，请点击放置')
+        return True
+
+    def preview_transfer(self, at):
+        _, rows = self.transfer_data
+        placements = []
+        try:
+            placements = layout_transfer.positioned(rows, at, self.places_by_uid)
+            layout_transfer.check(placements, self.keepouts, self.copper)
+        except project.ProjectError as error:
+            return placements, str(error)
+        return placements, ''
+
+    def finish_transfer(self, at):
+        source, rows = self.transfer_data
+        if not self.commit([{'op': 'pcb.transfer_layout', **source, 'at': at}], f'已传递 {len(rows)} 个元件的布局'):
+            return False
+        self.transfer_data = None
+        self.setTool('select')
+        return True
 
     @Property('QVariantList', notify=selectionChanged)
     def fields(self):
@@ -1525,8 +1734,11 @@ class Workbench(QObject):
             return graphic_fields(self.tool.removeprefix('graphic-'), self.graphic_options)
         if self.tool == 'paste':
             return []
-        if self.tool == 'silkline':
-            return [silk_layer(self.silk_layer), field('width', '线宽 (mm)', self.silk_width)]
+        if self.tool in ('silkline', 'silkshape'):
+            settings = [silk_layer(self.silk_layer), field('width', '线宽 (mm)', self.silk_width)]
+            if self.tool == 'silkshape':
+                settings.append(field('shapeKind', '形状', SHAPE_NAMES[self.silk_shape_kind], SILK_SHAPE_IDS))
+            return settings
         if self.tool == 'silktext':
             return [silk_layer(self.silk_layer), field('text', '内容', self.silk_value), field('size', '字高 (mm)', self.silk_size),
                     field('rotation', '角度', self.silk_rotation, ('0', '90', '180', '270'))]
@@ -1572,13 +1784,15 @@ class Workbench(QObject):
             return fields
         kind, identity = self.selected
         item = self.item(kind, identity)
-        if kind in SHAPE_TOOLS:
+        if kind in PROFILE_OBJECTS:
             outline = self.profile_item(self.selected)
             shape_type = outline['type']
             locked = self.profile_locked(self.selected)
             fields = pour_fields(item, False) if kind == 'pour' else []
             if kind == 'keepout':
                 fields.extend([field('name', '禁区名称', item['name']), *keepout_fields(item['layers'], item['blocks'])])
+            elif kind == 'silkshape':
+                fields.extend((silk_layer(item['layer']), field('width', '线宽 (mm)', item['width'])))
             fields.append(field('shape', '形状', SHAPE_NAMES[shape_type], readonly=True))
             if shape_type == 'rect':
                 left, top, right, bottom = outline['bounds']
@@ -1591,11 +1805,19 @@ class Workbench(QObject):
             return fields + [field('vertices', '顶点数', len(outline['points']), readonly=True)]
         fields = []
         if kind == 'part':
-            fields.extend((field('value', '数值 / 型号', item['value']),
+            fields.extend((field('ref', '位号', references.display(item)), field('value', '数值 / 型号', item['value']),
                            field('footprint', '封装', item['footprint'], self.catalog.choices[item['symbol']])))
         elif kind == 'placement':
-            fields.extend((field('footprint', '封装', item['footprint'], readonly=True),
+            part = self.parts_by_uid.get(item[references.UID])
+            symbol = item.get('symbol') or (part['symbol'] if part else '')
+            devices = [key for key in self.catalog.symbols if not symbol or exchange.compatible(self.catalog, symbol, key)]
+            footprints = self.catalog.choices.get(symbol, ())
+            fields.extend((field('ref', '位号', references.display(item)), field('symbol', '器件', symbol, devices),
+                           field('value', '数值 / 型号', item.get('value', ''), readonly=not symbol),
+                           field('footprint', '封装', item['footprint'], footprints, readonly=not footprints),
                            field('side', '面别', board.PLACEMENT_SIDES[item['side']], board.PLACEMENT_SIDES.values())))
+            if part and references.display(part) != references.display(item):
+                fields.append(field('sourceReference', '原理图位号', references.display(part), readonly=True))
         elif kind == 'label':
             fields.append(field('name', '网络名', item['name']))
         elif kind == 'connector':
@@ -1632,7 +1854,10 @@ class Workbench(QObject):
         elif kind == 'silktext':
             fields.extend((silk_layer(item['layer']), field('text', '内容', item['text']), field('size', '字高 (mm)', item['size'])))
         elif kind in ('track', 'via'):
-            fields.append(field('net', '网络', item['net'], readonly=True))
+            choices = self.pcb_nets()
+            if choices and item['net'] not in choices:
+                choices.insert(0, item['net'])
+            fields.append(field('net', '网络', item['net'], choices, readonly=not choices))
             if kind == 'track':
                 fields.extend((field('layer', '铜层', item['layer'], self.copper), field('width', '线宽 (mm)', item['width'])))
             else:
@@ -1731,7 +1956,10 @@ class Workbench(QObject):
             if self.tool in SILK_TOOLS:
                 if key == 'silkLayer':
                     self.setLayer(project.lookup(text, SILK_IDS, '丝印层'))
-                elif key == 'width' and self.tool == 'silkline':
+                elif key == 'shapeKind' and self.tool == 'silkshape':
+                    self.setSilkShapeKind(project.lookup(text, SILK_SHAPE_IDS, '丝印图形'))
+                    return True
+                elif key == 'width' and self.tool in ('silkline', 'silkshape'):
                     self.silk_width = project.number(float(text), '丝印线宽', 0.01, 20)
                 elif key == 'text' and self.tool == 'silktext':
                     self.silk_value = project.title(text, '丝印文本')
@@ -1819,7 +2047,18 @@ class Workbench(QObject):
                 return self.commit([{'op': 'keepout.update', 'id': identity, 'name': text}], '已重命名禁区')
             if self.selected is None:
                 return False
-            if kind in SHAPE_TOOLS:
+            if key == 'ref' and kind in ('part', 'placement'):
+                if text == references.display(self.item(kind, identity)):
+                    return True
+                if not self.commit([{'op': 'designator.rename', 'ref': identity, 'new_ref': text, 'view': self.view}], f'已将位号改为 {text}'):
+                    return False
+                self.select((kind, text))
+                return True
+            if kind == 'placement' and key in references.COMPONENT_FIELDS:
+                return self.commit([{'op': 'pcb.component.update', 'ref': identity, key: text}], f'已修改 {identity} 的 PCB 器件属性')
+            if kind in ('track', 'via') and key == 'net' and self.item(kind, identity)['net'] == text:
+                return True
+            if kind in SHAPE_TOOLS or (kind == 'silkshape' and key.startswith('shape')):
                 return self.edit_profile(key, float(text))
             action = {'part': 'part.update', 'placement': 'pcb.place', 'label': 'label.update', 'connector': 'connector.update',
                       'port': 'port.update', 'bus': 'bus.update', 'busentry': 'busentry.update', 'block': 'block.update',
@@ -1859,7 +2098,7 @@ class Workbench(QObject):
     def edit_graphic(self, key, text):
         item = self.item(*self.selected) if self.selected and self.selected[0] == 'graphic' else None
         if key == 'graphicWidth':
-            field, value = 'width', project.number(float(text), '图形线宽', 0.1, 80)
+            field, value = 'width', project.number(float(text), '图形线宽', *schematic_graphics.STROKE_RANGE)
         elif key == 'graphicColor':
             field, value = 'color', schematic_graphics.color(text.strip())
         elif key == 'graphicStyle':
@@ -1917,10 +2156,8 @@ class Workbench(QObject):
 
     @Slot(str)
     def setView(self, view):
-        if view not in VIEW_TOOLS or view == self.view:
-            return
-        self.view = view
-        self._enter_view()
+        if view in VIEW_TOOLS:
+            self.openDocument(BOARD if view == 'pcb' else SHEET + self.sheet_id)
 
     @Property(bool, notify=settingsChanged)
     def boardFlipped(self):
@@ -1934,15 +2171,17 @@ class Workbench(QObject):
 
     @Slot(str)
     def setSheet(self, identity):
-        if not identity or self.get_sheet(identity) is None or (self.view == 'schematic' and identity == self.sheet_id):
-            return
-        self.sheet_id = identity
-        self.view = 'schematic'
-        self._enter_view()
+        if identity:
+            self.openDocument(SHEET + identity)
+
+    def _select_design_view(self, view, identity):
+        if (view, identity) != (self.view, self.sheet_id):
+            self.view, self.sheet_id = view, identity
+            self._enter_view()
 
     def _enter_view(self):
         self.tool, self.selection, self.selection_mode = 'select', (), 'rect'
-        self.paste_data = self.image_draft = None
+        self.paste_data = self.image_draft = self.transfer_data = None
         if all(net['name'] != self.highlighted_net for net in self.view_nets()):
             self.highlighted_net = ''
         self.settingsChanged.emit()
@@ -1954,10 +2193,13 @@ class Workbench(QObject):
     def setTool(self, tool):
         if tool not in VIEW_TOOLS[self.view] or tool == self.tool:
             return
-        if tool not in ('select', 'pan', 'array', 'region'):
+        if tool not in ('select', 'pan', 'array', 'region', 'transfer'):
             self.selection = ()
         if tool != 'paste':
             self.paste_data = None
+        cancelled_transfer = tool != 'transfer' and self.transfer_data is not None
+        if tool != 'transfer':
+            self.transfer_data = None
         if tool != 'graphic-image':
             self.image_draft = None
         self.selection_mode = 'rect'
@@ -1970,6 +2212,15 @@ class Workbench(QObject):
         self.tool = tool
         self.settingsChanged.emit()
         self.selectionChanged.emit()
+        if cancelled_transfer:
+            self._announce('已取消布局传递')
+
+    @Slot(str)
+    def setSilkShapeKind(self, kind):
+        if kind in project.SILK_SHAPE_TYPES and kind != self.silk_shape_kind:
+            self.silk_shape_kind = kind
+            self.settingsChanged.emit()
+            self.selectionChanged.emit()
 
     @Slot(str)
     def useSymbol(self, symbol):
@@ -2022,10 +2273,90 @@ class Workbench(QObject):
     def cycleGrid(self):
         self.setGridChoice((self.gridChoice + 1) % len(self.grid_options[self.view]))
 
+    @Slot(str, result='QVariantMap')
+    def previewSync(self, target):
+        self.refresh_disk()
+        self._sync_preview = None
+        try:
+            if self.external:
+                raise project.ProjectError('磁盘工程已更新，请重新载入或另存为后再同步')
+            report = exchange.Transfer(self.doc, target, self.catalog).report()
+        except project.ProjectError as error:
+            return {'rows': [], 'count': 0, 'warnings': 0, 'blocked': True, 'error': str(error)}
+        self._sync_preview = self.doc, report
+        if report['warnings']:
+            entries = [{'message': f'{row["subject"]} · {row["detail"]}：{row["reason"]}' if row['detail'] else f'{row["subject"]}：{row["reason"]}',
+                        'error': row['kind'] == 'erc', 'focus': row['focus']}
+                       for row in report['rows'] if not row['allowed']]
+            self._announce(f"同步预览 · {report['warnings']} 项需要检查", report['blocked'], entries)
+        return report
+
     @Slot()
-    def syncBoard(self):
-        if self.commit([{'op': 'pcb.sync'}], '已从原理图更新 PCB'):
-            self.setView('pcb')
+    def clearSyncPreview(self):
+        self._sync_preview = None
+
+    @Slot('QVariantList', bool, result=str)
+    def applySync(self, changes, update_tracks):
+        self.refresh_disk()
+        if not self._sync_preview or self.external or self._sync_preview[0] is not self.doc:
+            return '工程已变化，请重新预览变更'
+        _, report = self._sync_preview
+        target = report['target']
+        operation = {'op': 'sync.apply', 'target': target, 'preview': report['preview'], 'changes': changes}
+        if target == 'pcb':
+            operation['update_track_nets'] = update_tracks
+        old = self.doc
+        old_items = self.places_by_uid if target == 'pcb' else self.parts_by_uid
+        selected = self.selection
+        was_target = self.view == target
+        message = f"已向{exchange.TARGETS[target]}导入 {len(changes)} 项变更" if changes else '没有需要应用的变更'
+        if not self.commit([operation], message):
+            return self.notice
+        self.clearSyncPreview()
+        self.setView(target)
+        if was_target and self.doc is not old:
+            new_items = self.places_by_uid if target == 'pcb' else self.parts_by_uid
+            names = {item['ref']: new_items[uid]['ref'] for uid, item in old_items.items() if uid in new_items}
+            self.select_many(references.renamed_key(key, names) for key in selected if self.item(*references.renamed_key(key, names)))
+        return ''
+
+    @Slot('QVariantMap', result=bool)
+    def focusSyncChange(self, focus):
+        view, kind, ref, sheet = (focus.get(key, '') for key in ('view', 'kind', 'ref', 'sheet'))
+        if view not in exchange.TARGETS:
+            return False
+        if uid := focus.get('uid'):
+            item = (self.parts_by_uid if view == 'schematic' else self.places_by_uid).get(uid)
+            if item is None:
+                return False
+            ref = item['ref']
+            sheet = self.part_sheets[ref] if view == 'schematic' else ''
+        self.setView(view)
+        if sheet:
+            self.setSheet(sheet)
+        if kind in VIEW_OBJECTS[view] and self.item(kind, ref, sheet):
+            self.focusObject(kind, ref, sheet)
+        elif at := focus.get('at'):
+            self.centerRequested.emit(*at)
+        else:
+            return False
+        return True
+
+    @Slot(QUrl, 'QVariantList', result=str)
+    def exportSyncReport(self, url, changes):
+        try:
+            if not self._sync_preview or self._sync_preview[0] is not self.doc:
+                raise project.ProjectError('请重新预览变更后再导出')
+            if not url.isLocalFile():
+                raise project.ProjectError('请选择本地 CSV 文件')
+            target = Path(url.toLocalFile()).resolve()
+            if target == self.path:
+                raise project.ProjectError('导出目标不能是工程文件本身')
+            exchange.write_report(self._sync_preview[1], target, changes)
+        except (OSError, project.ProjectError) as error:
+            return str(error)
+        self._announce(f'已导出变更报告 {target.name}')
+        return ''
 
     @Slot()
     def undo(self):
@@ -2083,6 +2414,28 @@ class Workbench(QObject):
     def fit(self):
         self.fitRequested.emit()
 
+    @Property('QVariantMap', constant=True)
+    def jumpFields(self):
+        return {view: [{'key': key, 'name': jump.FIELDS[key]} for key in fields] for view, fields in jump.VIEW_FIELDS.items()}
+
+    @Slot('QVariantMap', result='QVariantMap')
+    def jumpTargets(self, options):
+        query = {**options, 'view': self.view}
+        if query.get('kind') == 'point':
+            query['unit'] = self.displayUnit or 'drawing'
+        try:
+            return jump.report(self.doc, query, self.catalog, self.net_membership)
+        except project.ProjectError as error:
+            return {'error': str(error), 'count': 0, 'rows': []}
+
+    @Slot(str, result='QVariantMap')
+    def jumpCoordinate(self, text):
+        try:
+            value = jump.coordinate(text, jump.UNITS[self.view][self.displayUnit or 'drawing'])
+            return {'value': str(int(value)) if value == int(value) else str(value)}
+        except project.ProjectError as error:
+            return {'error': str(error)}
+
     @Slot(str)
     def focusPart(self, identity):
         if self.view == 'pcb' and self.item('placement', identity) is not None:
@@ -2131,6 +2484,10 @@ class Workbench(QObject):
             points = [item['at'], (item['at'][0] + width, item['at'][1] + height)]
         elif kind in ('track', 'silkline'):
             points = item['points']
+            self.shown_layers[item['layer']] = True
+        elif kind == 'silkshape':
+            left, top, right, bottom = profile.bounds(item['shape'])
+            points = [(left, top), (right, bottom)]
             self.shown_layers[item['layer']] = True
         else:
             points = [item['at']]
@@ -2356,7 +2713,8 @@ class Workbench(QObject):
             return False
 
     @Slot(str, QUrl, result=bool)
-    def exportProject(self, kind, url):
+    @Slot(str, QUrl, 'QVariantList', result=bool)
+    def exportProject(self, kind, url, grouping=()):
         try:
             target = Path(url.toLocalFile()).resolve()
             if target == self.path:
@@ -2365,8 +2723,10 @@ class Workbench(QObject):
                 from .paper import write_schematic_pdf
 
                 write_schematic_pdf(self.doc, target, self.sheet_id if kind == 'pdf-sheet' else None)
+            elif kind == 'bom':
+                write_bom(self.doc, target, grouping or None)
             else:
-                project.lookup(kind, {'gerber': write_gerber, 'bom': write_bom}, '导出格式')(self.doc, target)
+                project.lookup(kind, {'gerber': write_gerber}, '导出格式')(self.doc, target)
             self._announce(f'已导出 {target.name}')
             return True
         except (OSError, project.ProjectError) as error:

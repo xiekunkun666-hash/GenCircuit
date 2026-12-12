@@ -148,6 +148,7 @@ def run(output=None):
         click_item(window, 'zoomFit')
         capture(window, output, '03-parent-sheet.png')
         click_item(window, 'syncButton')
+        click_item(window, 'syncApply')
         assert editor.view == 'pcb' and not editor.statusError
         actual = {net['name']: net['pins'] for net in editor.doc['pcb']['nets']}
         assert actual['N$Module/WIRE'] == [['R1', '1'], ['TP3', '1']] and actual['N$P2/WIRE'] == [['R2', '1'], ['TP4', '1']]

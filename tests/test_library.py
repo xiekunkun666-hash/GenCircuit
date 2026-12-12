@@ -44,7 +44,7 @@ class LibraryTests(unittest.TestCase):
             del sheet['next_port_slot']
             for field in set(schematic.SHEET_CONTENTS) - set(schematic.LEGACY_CONTENTS):
                 del sheet[field]
-        for field in ('silk_lines', 'silk_texts'):
+        for field in project.PCB_SILK_FIELDS:
             del legacy['pcb'][field]
         for place in legacy['pcb']['placements']:
             del place['side']

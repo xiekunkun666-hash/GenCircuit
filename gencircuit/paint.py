@@ -2,9 +2,9 @@ from functools import lru_cache
 import math
 
 from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPainterPathStroker, QPen, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPainterPathStroker, QPen, QPolygonF, QTransform
 
-from . import board, bus, measurement, profile, schematic, schematic_graphics, silk
+from . import board, bus, library, measurement, profile, references, schematic, schematic_graphics, silk
 from .geometry import transform
 from .library import BUILTIN
 
@@ -13,7 +13,7 @@ BOARD_BACKGROUND = '#151b27'
 SHEET = '#fffefa'
 WIRE = '#275ba8'
 BUS = '#23447d'
-INK = '#ad342b'
+INK = library.SYMBOL_INK
 SHEET_TEXT = '#26457b'
 SELECT_BLUE = '#1873f1'
 TEXT = '#e5edf7'
@@ -118,6 +118,11 @@ def draw_grid(painter, view):
 
 def draw_graphic(painter, graphic, color, pixel, highlighted=False):
     stroke = max(graphic['width'], pixel * (2 if highlighted else 1))
+    color = color if highlighted else graphic.get('color', color)
+    if any(key in graphic for key in library.GRAPHIC_STYLE) or graphic['type'] in library.PATH_GRAPHICS:
+        draw_sheet_graphic(painter, {**schematic_graphics.DEFAULTS, **graphic, 'points': library.graphic_points(graphic),
+                                     'color': color, 'width': stroke}, pixel)
+        return
     if graphic['type'] == 'circle':
         circle(painter, graphic['center'], graphic['radius'], None, color, stroke)
     elif graphic['type'] == 'rect':
@@ -144,22 +149,33 @@ def draw_custom_pin(painter, pin, color, pixel):
         painter.restore()
 
 
-def draw_pad(painter, at, pad, pixel, chosen=False, show_number=True, x_direction=1):
-    color = '#e6b861' if pad.drill else board.layer_color(pad.side)
+def pad_path(at, pad):
+    width, height = pad.size
+    rect = QRectF(-width / 2, -height / 2, width, height)
+    path = QPainterPath()
+    if pad.shape == 'circle':
+        path.addEllipse(rect)
+    elif pad.radius:
+        path.addRoundedRect(rect, pad.radius, pad.radius, Qt.SizeMode.AbsoluteSize)
+    else:
+        path.addRect(rect)
+    return QTransform().translate(*at).rotate(pad.rotation).map(path)
+
+
+def draw_pad(painter, at, pad, pixel, chosen=False, show_number=True, x_direction=1, ghost=False):
+    color = '#5189cb' if ghost else '#e6b861' if pad.drill else board.layer_color(pad.side)
     border = ACCENT if chosen else ('#f7d490' if pad.drill else color)
     stroke = pixel * (2 if chosen else 0.65)
-    left, top, right, bottom = pad.bounds(at)
-    if pad.shape == 'rect':
-        box(painter, (left, top, right, bottom), color, border, stroke)
-    elif pad.shape == 'oval':
-        radius = min(pad.size) / 2
-        painter.setPen(pen(border, stroke))
-        painter.setBrush(QColor(color))
-        painter.drawRoundedRect(QRectF(left, top, right - left, bottom - top), radius, radius, Qt.SizeMode.AbsoluteSize)
-    else:
-        circle(painter, at, pad.diameter / 2, color, border, stroke)
+    painter.setPen(pen(border, stroke))
+    painter.setBrush(QColor(color))
+    painter.drawPath(pad_path(at, pad))
     if pad.drill:
-        circle(painter, at, pad.drill / 2, '#111722')
+        first, last = pad.drill_points(at)
+        bore = '#1a3354' if ghost else '#111722'
+        if first == last:
+            circle(painter, at, pad.drill / 2, bore)
+        else:
+            line(painter, first, last, bore, pad.drill)
     size = min(pad.size)
     if show_number and size / pixel > 17:
         text(painter, (at[0], at[1] + min(0.17, size / 8)), pad.number, min(0.52, size / 3),
@@ -169,7 +185,7 @@ def draw_pad(painter, at, pad, pixel, chosen=False, show_number=True, x_directio
 def symbol_labels(part, at, symbol):
     left, top, right, bottom = symbol.body
     half_y = max(abs(top), abs(bottom)) if part['rotation'] % 180 == 0 else max(abs(left), abs(right))
-    yield (at[0], at[1] - half_y - (16 if symbol.drawing == 'led' else 9)), part['ref'], 12, True, 'center'
+    yield (at[0], at[1] - half_y - (16 if symbol.drawing == 'led' else 9)), references.display(part), 12, True, 'center'
     if symbol.drawing == 'testpoint':
         yield (at[0] + 10, at[1] + 13), part['value'], 10.5, False, None
     else:
@@ -607,6 +623,7 @@ def handles(painter, outline, pixel):
 
 def draw_silk(painter, scene, pixel):
     lines, texts = scene['silk']
+    shapes = scene['doc']['pcb']['silk_shapes']
     selection, current = scene['selections'], scene['drawing_layer']
     for layer in sorted(board.SILK_LAYERS, key=lambda key: key == current):
         if not scene['layers'][layer]:
@@ -618,6 +635,10 @@ def draw_silk(painter, scene, pixel):
                 path(painter, item['points'], ACCENT if chosen else color, max(item['width'], pixel))
                 if scene['selection'] == ('silkline', item['id']):
                     point_handles(painter, item['points'], pixel)
+        for item in shapes:
+            if item['layer'] == layer:
+                chosen = ('silkshape', item['id']) in selection
+                painter.strokePath(profile_path(item['shape']), pen(ACCENT if chosen else color, max(item['width'], pixel)))
         for item, outline in texts:
             if item['layer'] == layer:
                 chosen = ('silktext', item['id']) in selection
@@ -640,9 +661,9 @@ def draw_pcb(painter, scene, pixel, outlines):
     copper = scene['copper']
     catalog = scene['catalog']
     x_direction = scene['x_direction']
-    pads = board.pad_positions(pcb, scene['drag'], catalog)
+    pads = board.pad_targets(pcb, catalog, scene['drag'], scene.get('pad_drag'))
+    floating = scene.get('floating', ())
     net = scene['highlighted_net']
-    pin_nets = board.pin_nets(pcb) if net else {}
     if show['Edge.Cuts']:
         for target, outline in outlines:
             chosen = target in selection
@@ -699,11 +720,14 @@ def draw_pcb(painter, scene, pixel, outlines):
                 handles(painter, outline, pixel)
     if show['Rats']:
         for first, second in scene['airwires']:
-            highlighted = net and pin_nets.get(first) == net
+            if any(len(endpoint) == 2 and endpoint[0] in floating for endpoint in (first, second)):
+                continue
+            highlighted = net and pads[first][2] == net
             path(painter, [pads[first][0], pads[second][0]], ACCENT if highlighted else '#879fe3', pixel * (2 if highlighted else 1.15), dashed=True)
-    values = {part['ref']: part['value'] for part in schematic.all_parts(scene['doc']['schematic'])} if show['Bodies'] else {}
     for place in pcb['placements']:
         identity = place['ref']
+        if identity in floating:
+            continue
         if identity in scene['drag']:
             place = {**place, 'at': scene['drag'][identity]}
         chosen = ('placement', identity) in selection
@@ -727,13 +751,15 @@ def draw_pcb(painter, scene, pixel, outlines):
             if pixel < 0.25:
                 center_x = (left + right) / 2
                 size = max(0.8, pixel * 11)
-                text(painter, (center_x, top - size * 0.5), identity, size, ACCENT if chosen else TEXT, True, 'center', x_direction)
-                text(painter, (center_x, bottom + size * 1.4), values.get(identity, ''), size * 0.8, MUTED, alignment='center', x_direction=x_direction)
+                text(painter, (center_x, top - size * 0.5), references.display(place), size, ACCENT if chosen else TEXT, True, 'center', x_direction)
+                text(painter, (center_x, bottom + size * 1.4), place.get('value', ''), size * 0.8, MUTED, alignment='center', x_direction=x_direction)
     if show['Pads']:
-        for (identity, number), (at, pad) in pads.items():
-            if not any(show[layer] for layer in board.pad_layers(pad, copper)):
+        for endpoint, (at, pad, pad_net) in pads.items():
+            identity = endpoint[0]
+            kind = 'placement' if len(endpoint) == 2 else 'pad'
+            if (kind == 'placement' and identity in floating) or not any(show[layer] for layer in board.pad_layers(pad, copper)):
                 continue
-            chosen = ('placement', identity) in selection or (net and pin_nets.get((identity, number)) == net)
+            chosen = (kind, identity) in selection or (net and pad_net == net)
             draw_pad(painter, at, pad, pixel, chosen, x_direction=x_direction)
         for via in pcb['vias']:
             span = board.via_layers(via, copper)
@@ -746,12 +772,20 @@ def draw_pcb(painter, scene, pixel, outlines):
             circle(painter, at, via['drill'] / 2, '#111722')
     if scene['outline'] is not None:
         outline = scene['outline']
-        color = board.layer_color(active) if scene['shape_tool'] == 'pour' else KEEPOUT if scene['shape_tool'] == 'keepout' else EDGE
-        painter.strokePath(profile_path(outline), pen(color, pixel * 1.6, dashed=True))
+        tool = scene['shape_tool']
+        color = {'pour': board.layer_color(active), 'keepout': KEEPOUT, 'silkshape': ACCENT}.get(tool, EDGE)
+        width = max(scene['silk_width'], pixel) if tool == 'silkshape' else pixel * 1.6
+        painter.strokePath(profile_path(outline), pen(color, width, dashed=True))
         if outline['type'] == 'polygon':
             for at in outline['points']:
                 circle(painter, at, pixel * 2.5, color)
     draw_silk(painter, scene, pixel)
+    if draft_pad := scene.get('pad_ghost'):
+        painter.save()
+        painter.setOpacity(0.7)
+        pad = library.make_pad(draft_pad)
+        draw_pad(painter, pad.at, pad, pixel, True, x_direction=x_direction, ghost=True)
+        painter.restore()
     if scene['shape_tool'] == 'route':
         path(painter, scene['draft'], BLOCKED if scene['route_blocked'] else board.layer_color(active),
              max(scene['route_width'], pixel * 1.75), dashed=True)
@@ -769,8 +803,11 @@ def draw_paste(painter, preview, pixel, x_direction):
             for item in items:
                 if kind == 'placement':
                     draw_placement_ghost(painter, item, catalog, pixel, x_direction)
+                elif kind == 'pad':
+                    draw_pad(painter, item['at'], library.make_pad(item), pixel, True, x_direction=x_direction, ghost=True)
                 elif 'shape' in item:
-                    painter.strokePath(profile_path(item['shape']), pen(ACCENT, pixel * 1.6, dashed=True))
+                    width = max(item['width'], pixel) if kind == 'silkshape' else pixel * 1.6
+                    painter.strokePath(profile_path(item['shape']), pen(ACCENT, width, dashed=True))
                 elif kind == 'silktext':
                     painter.fillPath(silk.text_path(item), QColor(ACCENT))
                 elif 'points' in item:
@@ -791,16 +828,7 @@ def draw_placement_ghost(painter, item, catalog, pixel, x_direction):
     painter.drawRect(area)
     footprint = catalog.footprints[item['footprint']]
     for at, pad in board.placed_pads(item, footprint):
-        shape = board.pad_shape(at, pad)
-        if shape.rectangle:
-            box(painter, shape.limits, '#5189cb', ACCENT, pixel * 0.8)
-        else:
-            painter.setPen(pen(ACCENT, pixel * 0.75))
-            painter.setBrush(QColor('#5189cb'))
-            limits = area_rect(shape.limits)
-            painter.drawRoundedRect(limits, shape.radius, shape.radius, Qt.SizeMode.AbsoluteSize)
-        if pad.drill:
-            circle(painter, at, pad.drill / 2, '#1a3354')
+        draw_pad(painter, at, pad, pixel, True, False, x_direction=x_direction, ghost=True)
     if area.width() > pixel * 21:
         text(painter, (area.center().x(), area.top() - 4 * pixel), item['ref'], pixel * 12,
              '#a9d5ff', True, 'center', x_direction)
@@ -968,3 +996,12 @@ def draw(painter, scene):
     if data := scene.get('measurements'):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         draw_measurements(painter, scene, data)
+    if (point := scene.get('jump_point')) and 0 <= point[0] <= width and 0 <= point[1] <= height:
+        x_coord, y_coord = point
+        path(painter, [(0, y_coord), (width, y_coord)], '#626196e7', 1, dashed=True)
+        path(painter, [(x_coord, 0), (x_coord, height)], '#626196e7', 1, dashed=True)
+        circle(painter, point, 11, None, '#b8dbff', 3.5)
+        circle(painter, point, 11, None, '#256fdf', 1.5)
+        for start, end in ((4, 18), (-18, -4)):
+            path(painter, [(x_coord + start, y_coord), (x_coord + end, y_coord)], '#256fdf', 2)
+            path(painter, [(x_coord, y_coord + start), (x_coord, y_coord + end)], '#256fdf', 2)
