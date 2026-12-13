@@ -1040,12 +1040,21 @@ def draw_silk(painter, scene, pixel):
             circle(painter, scene['draft'][0], pixel * 2.5, ACCENT)
 
 
-def draw_routing(painter, overlay, pixel):
+def draw_routing(painter, overlay, pixel, vias):
     plan, blocked = overlay['plan'], overlay['blocked']
     color = BLOCKED if blocked else ROUTING_COLORS[0]
+    if overlay.get('guide'):
+        path(painter, overlay['guide'], '#86bdff', pixel * 1.6, dashed=True)
     if overlay['tuning']:
         path(painter, overlay['anchors'], BLOCKED if blocked else '#64738a', pixel * 1.15, dashed=True)
     if plan:
+        if not blocked:
+            removed = set(plan.removed_vias)
+            for track in plan.removed_sections:
+                path(painter, track['points'], '#ff9c88', max(pixel * 2.2, track['width'] + pixel), dashed=True)
+            for via in vias:
+                if via['id'] in removed:
+                    circle(painter, via['at'], max(via['diameter'] / 2, pixel * 3) + pixel * 1.5, None, '#ff9c88', pixel * 1.6)
         nets = list(dict.fromkeys(track['net'] for track in plan.tracks))
         for track in plan.tracks:
             tint = BLOCKED if blocked else ROUTING_COLORS[nets.index(track['net']) % len(ROUTING_COLORS)]
@@ -1202,7 +1211,7 @@ def draw_pcb(painter, scene, pixel, outlines):
         draw_pad(painter, pad.at, pad, pixel, True, x_direction=x_direction, ghost=True)
         painter.restore()
     if overlay := scene.get('routing'):
-        draw_routing(painter, overlay, pixel)
+        draw_routing(painter, overlay, pixel, pcb['vias'])
     if overlay := scene.get('pad_outline'):
         draw_pad_outline(painter, overlay, pixel)
 

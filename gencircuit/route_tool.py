@@ -125,7 +125,8 @@ class RouteTool:
         draft = self.pair
         data = {'op': 'route.pair', 'pair': draft.definition['id'], 'start': draft.start, 'layer': draft.layer,
                 'steps': [*draft.steps, *([step] if step is not None else [])],
-                'angle': self.editor.route_angle, 'reverse': draft.reverse, 'mode': self.editor.route_mode}
+                'angle': self.editor.route_angle, 'reverse': draft.reverse, 'mode': self.editor.route_mode,
+                'remove_loop': self.editor.remove_route_loop}
         if self.editor.route_width is not None:
             data['width'] = self.editor.route_width
         if finish:
@@ -145,7 +146,7 @@ class RouteTool:
         draft = self.single
         return {'op': 'route.single', 'net': draft.net, 'layer': draft.layer, 'start': draft.start,
                 'steps': [*draft.steps, *([step] if step is not None else [])], 'angle': self.editor.route_angle,
-                'width': self.editor.width_for(draft.net), 'mode': self.editor.route_mode}
+                'width': self.editor.width_for(draft.net), 'mode': self.editor.route_mode, 'remove_loop': self.editor.remove_route_loop}
 
     def single_waypoint(self, at):
         return {'at': at, 'reverse': self.single.reverse, 'angle': self.editor.route_angle}

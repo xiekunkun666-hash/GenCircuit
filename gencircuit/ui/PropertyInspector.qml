@@ -70,6 +70,17 @@ ColumnLayout {
             x: 8
             y: 5
             spacing: 3
+            CheckBox {
+                objectName: "removeLoopInspector"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 28
+                visible: inspector.backend.mode === "pcb" && ["route", "route-diff"].includes(inspector.backend.activeTool)
+                text: "移除回路"
+                font.pixelSize: 12
+                palette.highlight: tones.accent
+                checked: inspector.backend.removeRouteLoop
+                onClicked: { inspector.backend.setRemoveRouteLoop(checked); inspector.focusLater() }
+            }
             ActionButton {
                 objectName: "editPcbPadOutline"
                 Layout.fillWidth: true; Layout.preferredHeight: 29; Layout.bottomMargin: 4

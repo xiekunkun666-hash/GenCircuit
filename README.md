@@ -126,13 +126,17 @@ Windows 把工程名和窗口按钮放进蓝色菜单栏。拖菜单栏空白处
 
 ### PCB 布线、拉伸和等长调节
 
-- 在 PCB **布线**菜单和默认工具栏中，依次是单路布线、拉伸导线、差分对布线、等长调节、差分对等长调节。`X` 从带网名的铜箔开始单路布线，单路和差分都能用空格换拐弯方向，`V`、`T` 或 `B` 预放过孔并换层。确认时整段走线和过孔一起写入；`Backspace` 退一步，`Esc` 取消未完成的草稿。
+- 在 PCB **布线**菜单和默认工具栏中，依次是单路布线、拉伸导线、差分对布线、等长调节、差分对等长调节。`W` 或 `X` 从带网名的铜箔开始单路布线，单路和差分都能用空格换拐弯方向，`V`、`T` 或 `B` 预放过孔并换层。确认时整段走线和过孔一起写入；`Backspace` 退一步，`Esc` 取消未完成的草稿。
 - 在**布线 → 布线模式**或画布右键切换：**推挤**把挡路的普通走线绕开，保住原焊盘、过孔和分支；**阻挡**标出能走到的最远位置，挡路的走线不能提交；**环绕**找路避开禁区、挖槽和其他网络的铜箔；**忽略**跳过与周围铜箔的间距检查，DRC 仍会报出冲突。四种模式都保护板边、挖槽和禁区；推挤不会移动焊盘、过孔或拆散差分对。
 - `Shift+W` 拉伸导线。点线段或拐点、移动看蓝色预览、再点一次确认；也可以选中走线后按住拖动。拉伸保留铜连接，需要时会加短线接回原来的分支。相邻的平行差分段可成对拉伸，保持铜间距。
 - 差分布线先在**设计 → 差分对管理器**配对；**设计规则**中可设默认差分线宽与铜间距，空白沿用板级和网络类。
 - `Alt+D` 开始差分布线。点当前层的一个端点，预览会找同层最近的另一根线的端点。点击空白处定拐点、空格换当前走向；`V` 走右侧设置的目标层，`T`／`B` 分别走顶／底层。点目标端点或按 `Enter` 提交，`Backspace` 退一步，`Esc` 取消。两根线和过孔一起撤销或重做。
 - `Shift+A` 单线等长；成对等长用菜单或顶栏。点一段直线，沿这段线移动选范围，鼠标偏向哪侧就往哪侧绕。`Tab` 或右键改增加长度、45°／直角／圆角、单边／双边、间距 W 和最小振幅 H；增加长度可输入 `5+2`，留空时按其他较长网络算。小键盘 `+`／`−` 微调间距。成对等长给两线增加相同长度，保留原来的长度差。
 - 布线、拉伸和等长都在光标旁显示走线长度和挡路的规则，成对操作也显示长度差。圆角等长以细折线保存和输出；长度按中心线累计。
+- **布线 → 扇出布线**打开可移动的设置面板。可在面板打开时框选元件、用 `Shift` 加选，或勾选「逐个点选焊盘」。可选 BGA、盘中孔、八个固定方向、向内、向外及交替扇出；设置间距、网络类或自定义线宽／孔径及盲孔跨度。蓝色是待新增的铜箔，橙色虚线是待移除的旧扇出。结果逐个列出跳过原因，应用后整批可撤销。无网焊盘目前会跳过；已接到其他走线或铺铜的扇出先用「清除布线」处理。
+- **布线 → 自动布线**可对所有网络、高亮／选中的网络或选中器件的网络生成 45°／90°候选走线。先看蓝色预览和逐条结果，再应用；每批能一次撤销。内置寻路按飞线连接关系避开异网铜箔、铺铜 DRC、板边和禁区；可选在端点焊盘内加通孔换层。关闭换层孔时，两端没有共同铜层的连接会留在报告里；当前不会在板内搜索中途过孔位置。JSON 和 CLI 可用 `route.auto`：`gencircuit route-preview 工程.gcp --query examples/autoroute.json`；示例默认处理所有网络，也可传入 `{"op":"route.auto","nets":["SIG"],"angle":45,"layer":"auto","allow_vias":true}` 只预览指定网络并允许端点落孔。应用仍走带 revision 检查的 `apply`。
+- **移除回路**在布线菜单、布线时右键和右侧属性里都能开关。新线接回同网时会移除可替换的旧线和旧过孔；旧路径上有焊盘、分支或铺铜接点时保留。**清除布线**是另一条命令：在顶部或走线右键按连接／网络删除，按连接时从点中的线段到焊盘或分支为止；清除全部会先确认。独立过孔和仍与焊盘或铺铜相连的过孔会保留。
+- **布线 → 导出自动布线文件 (DSN)**生成 Specctra 设计文件，可交给 FreeRouting 等外部工具；**导入自动布线结果 (SES)**会核对来源 DSN、网络、铜层、尺寸和新增 DRC 错误，再一次性导入且可撤销。命令行可用 `gencircuit export 工程.gcp --format dsn --out 板子.dsn` 和 `gencircuit import-ses 工程.gcp 板子.ses --dsn 板子.dsn`。
 
 ### 绘图、框选和复制
 
@@ -248,8 +252,11 @@ $py = '.\.venv\Scripts\python.exe'
 - `route.single` 指定 `net`、起始 `layer`、`start: [x,y]` 和 `steps`。每步可填坐标，或用 `{"at":[x,y],"angle":90,"reverse":true}` 指定拐点方向；加 `layer` 和可选的 `span` 在该点换层。`route.stretch` 指定走线 `track`、从 `0` 开始的 `segment` 或 `vertex`、位移 `offset: [dx,dy]`（mm）；成对拉伸加 `mate: {"track":"T2","segment":1}`。单路、差分和拉伸用 `mode: "push" | "block" | "walk" | "ignore"`，默认 `block`。
 - `route.pair` 指定 `pair`、起始 `layer` 和正负端点 `start: [[xP,yP],[xN,yN]]`，可传 `end` 指定落在目标铜箔上的正负端点。`steps` 每项是坐标或 `{"at":[x,y],"reverse":true}`，换层再加 `layer` 和可选 `span`。可选 `width`、`gap` 与 `angle` 用毫米和度（`45`、`90`、`0` 表示任意角度）；`pcb.rules` 中用 `diff_width`、`diff_gap` 设置板上默认值，或传 `null` 清除。
 - `route.tune` 的 `track` 是走线 ID，`segment` 从 `0` 开始，`range` 是这段线上的两个比例（`0` 到 `1`），`side` 是 `-1` 或 `1`。可传 `add`、`corner: "miter" | "square" | "round"`、`both_sides`、`spacing` 和 `amplitude`。带 `mate: {"track":"T2","segment":1}` 时两线一起调节；原走线 ID 和端点保留。
+- `route.fanout` 的目标是 `refs: ["U1"]` 和／或 `pads: [["J1","1"],["Pad1"]]`。`action` 默认为 `add`，也可用 `remove`。新增时可传 `type`、`direction: 45 | 90`、`distance_mode: "midpoint" | "gap"`、`gap`、`channel`、`span`、`width`、`via_diameter`、`via_drill`、`outer_rows` 和 `ignore_drc`。`schema` 列出类型名称；预览和提交报告均逐焊盘返回 `status`、几何或跳过原因。
+- `route.clear` 用 `scope: "connection" | "network" | "all"`。前两者可给 `objects: [["track","T1"],["via","V1"]]`，按连接选择单个对象时还可给拾取坐标 `at`；按网络也可以直接传 `nets`。单路和差分可显式传 `remove_loop: true`；预览返回 `removed_tracks`、`trimmed_tracks` 和 `removed_vias`。
 - 空板先应用 `examples/network-rules.json`，再应用 `examples/differential-routing.json`。第二批把手画的走线换成双面差分走线和圆角蛇形，方便检查和导出。
 - `examples/routing-edit.json` 也接在 `examples/network-rules.json` 后：差分线绕障并换层，再成对拉伸；单线地网绕过另一个禁区，生成可导出制板文件的双面样板。
+- `examples/pcb-fanout.json` 接在同一网络规则样板后：先清线，再生成顶面到内层一和底面到内层一的两组盲孔扇出，并从内层接通。`tests.verify_fanout_gerber` 用独立解析器核对输出铜层和孔跨度。
 
 ### 复用模块
 
@@ -266,7 +273,7 @@ $py = '.\.venv\Scripts\python.exe'
 
 ## 这版的范围
 
-Gerber ZIP 包含每层铜（含实际铺铜）、外层阻焊、贴片焊盘锡膏开口、顶底层丝印、板框和挖槽，以及按跨度分开的镀铜钻孔。打样前用独立 Gerber 查看器复核丝印、锡膏和钻孔，并向工厂确认叠层和盲埋孔工艺。项目导入、自动布线和 3D 器件模型等待补项见 `ROADMAP.md`。
+Gerber ZIP 包含每层铜（含实际铺铜）、外层阻焊、贴片焊盘锡膏开口、顶底层丝印、板框和挖槽，以及按跨度分开的镀铜钻孔。打样前用独立 Gerber 查看器复核丝印、锡膏和钻孔，并向工厂确认叠层和盲埋孔工艺。项目导入、自动布线进阶功能和 3D 器件模型等待补项见 `ROADMAP.md`。
 
 开发时，`python -m unittest discover -s tests` 跑工程回归。`python -m tests.gui_workspace`、`python -m tests.gui_pours`、`python -m tests.gui_sheets`、`python -m tests.gui_bus_hierarchy`、`python -m tests.gui_schematic_editing`、`python -m tests.gui_library`、`python -m tests.gui_assembly`、`python -m tests.gui_preview` 和 `python -m tests.gui_start` 用真实 Qt 窗口检查编辑布局和操作。安装 Gerbonara 后，可用 `python -m tests.verify_assembly_gerber 制造.zip` 验证 `examples/double-sided-assembly.json` 的制板文件。
 

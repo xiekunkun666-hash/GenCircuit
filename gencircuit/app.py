@@ -8,12 +8,13 @@ from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType, qmlRegisterUnc
 from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
 from PySide6.QtQuickControls2 import QQuickStyle
 
-from .canvas import DesignCanvas, LibraryPreview, ReferenceCanvas
+from .canvas import DesignCanvas, LibraryPreview
 from .editor import Workbench
 from .library_canvas import LibraryCanvas, LibraryReferenceCanvas
 from .library_editor import LibraryEditor
 from .panel_layout import PanelLayout
 from .preview_canvas import BoardFace, BoardOrbit
+from .reference_canvas import ReferenceCanvas
 from .workspace import DocumentLayout
 
 UI = Path(__file__).with_name('ui')

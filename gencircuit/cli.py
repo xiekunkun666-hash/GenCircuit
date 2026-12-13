@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import sys
 
-from . import __version__, annotation, arrange, arraying, board, bom, exchange, fragments, jump, layout_transfer, library, measurement, netgroups, network_marks, pad_outline, placement, pours, profile, project, references, region_layout, routing, schematic, schematic_graphics, schematic_masks, schematic_table, search, storage, testpoints, wire_markers
+from . import __version__, annotation, arrange, arraying, board, bom, exchange, fanout, fragments, jump, layout_transfer, library, measurement, netgroups, network_marks, pad_outline, placement, pours, profile, project, references, region_layout, route_cleanup, routing, schematic, schematic_graphics, schematic_masks, schematic_table, search, specctra, storage, testpoints, wire_markers
 from .demo import led_demo
 from .export import write_bom, write_gerber
 from . import reuse
@@ -34,9 +34,13 @@ def parser():
     probes = commands.add_parser('testpoints', help='List PCB test points or preview automatic generation')
     probes.add_argument('project', type=Path)
     probes.add_argument('--query', help='UTF-8 JSON generation options, or - for stdin')
-    route = commands.add_parser('route-preview', help='Preview a PCB route, stretch or length adjustment without writing')
+    route = commands.add_parser('route-preview', help='Preview PCB routing, fanout, cleanup or length adjustment without writing')
     route.add_argument('project', type=Path)
-    route.add_argument('--query', required=True, help='UTF-8 JSON route.single, route.pair, route.stretch or route.tune operation, or - for stdin')
+    route.add_argument('--query', required=True, help='UTF-8 JSON route.* operation (including route.fanout and route.clear), or - for stdin')
+    ses = commands.add_parser('import-ses', help='Import an external Specctra routing session')
+    ses.add_argument('project', type=Path)
+    ses.add_argument('session', type=Path)
+    ses.add_argument('--dsn', type=Path, required=True, help='The DSN file used to create this session')
     measure = commands.add_parser('measure', help='Measure two PCB coordinates without editing the project')
     measure.add_argument('project', type=Path)
     measure.add_argument('--from', dest='start', nargs=2, type=float, metavar=('X', 'Y'), required=True, help='Start in project millimeters')
@@ -126,7 +130,7 @@ def parser():
     preview.add_argument('--hide-silk', action='store_true')
     export = commands.add_parser('export', help='Export Gerber, BOM, schematic PDF, component coordinates or PCB test points')
     export.add_argument('project', type=Path)
-    export.add_argument('--format', choices=('gerber', 'bom', 'pdf', 'cpl', 'testpoints'), required=True)
+    export.add_argument('--format', choices=('gerber', 'bom', 'pdf', 'cpl', 'testpoints', 'dsn'), required=True)
     export.add_argument('--out', type=Path, required=True)
     export.add_argument('--sheet', help='Export only this schematic sheet ID (PDF only)')
     export.add_argument('--force', action='store_true', help='Export Gerber even when there are design errors')
@@ -240,6 +244,13 @@ def execute(args):
                       'pcb_routing': {'preview_command': 'route-preview', 'pair_operation': 'route.pair', 'tune_operation': 'route.tune',
                                       'single_operation': 'route.single', 'stretch_operation': 'route.stretch', 'modes': routing.MODES,
                                       'default_mode': routing.DEFAULT_MODE, 'stretch_indices': 'zero-based segment or vertex',
+                                      'remove_loop': 'optional boolean for route.single and route.pair',
+                                      'fanout': {'operation': 'route.fanout', 'actions': ['add', 'remove'], 'types': fanout.TYPES,
+                                                 'targets': {'refs': '[ref, ...]', 'pads': '[[pad_id], [ref, pad_number], ...]'},
+                                                 'distance_modes': ['midpoint', 'gap'], 'max_pads': fanout.MAX_PADS,
+                                                 'default_gap': fanout.DEFAULT_GAP, 'default_channel': fanout.DEFAULT_CHANNEL},
+                                      'cleanup': {'operation': 'route.clear', 'scopes': route_cleanup.CLEAR_SCOPES,
+                                                  'objects': '[["track", id], ["via", id], ...]'},
                                       'pair_rules': ['diff_width', 'diff_gap'], 'angles': routing.ANGLES, 'corners': routing.CORNERS,
                                       'tune_defaults': routing.DEFAULT_TUNE, 'unit': 'mm', 'tune_range': 'fraction along a zero-based track segment'},
                      'layout_transfer': {'apply_operation': 'pcb.transfer_layout', 'uid_field': references.UID,
@@ -342,11 +353,22 @@ def execute(args):
         case 'measure':
             start, end = project.point(args.start, '测量起点'), project.point(args.end, '测量终点')
             return {'revision': document['revision'], **measurement.report(start, end, args.unit)}, 0
+        case 'import-ses':
+            if args.session.resolve() == args.project.resolve():
+                raise project.ProjectError('SES 文件不能覆盖工程文件')
+            if args.dsn.suffix.lower() != '.dsn' or args.dsn.resolve() == args.project.resolve():
+                raise project.ProjectError('--dsn 必须指向对应的 .dsn 文件')
+            if not args.dsn.is_file():
+                raise project.ProjectError('请提供生成这个 SES 会话的 DSN 文件')
+            updated, operations = specctra.apply_session(document, args.session.read_text(encoding='utf-8-sig'), args.dsn.stem)
+            saved, _ = storage.save(args.project, updated, stamp)
+            return {'revision': saved['revision'], 'tracks': sum(item['op'] == 'track.add' for item in operations),
+                    'vias': sum(item['op'] == 'via.add' for item in operations)}, 0
         case 'route-preview':
             content = sys.stdin.buffer.read() if args.query == '-' else Path(args.query).read_bytes()
             operation = json.loads(content.decode('utf-8-sig'))
             result, context = project.plan_routing(document['pcb'], operation, library.Catalog(document['library']))
-            return {'revision': document['revision'], 'mode': result.mode, 'tracks': result.tracks, 'vias': result.vias,
+            return {'revision': document['revision'], 'mode': result.mode, 'tracks': result.tracks, 'vias': result.vias, **result.changes(),
                     'lengths': {net: {'before': before, 'after': after, 'added': after - before}
                                 for net, (before, after) in result.preview_lengths(context.totals, context.tracks).items()}}, 0
         case 'copy':
@@ -483,6 +505,8 @@ def execute(args):
             elif args.format == 'testpoints':
                 rows = testpoints.write_report(document['pcb'], args.out, file_type=args.file_type, unit=args.unit or 'mil')
                 return {'path': str(args.out.resolve()), 'format': args.format, 'revision': document['revision'], 'rows': rows}, 0
+            elif args.format == 'dsn':
+                specctra.write_dsn(document, args.out)
             else:
                 from PySide6.QtGui import QGuiApplication
 

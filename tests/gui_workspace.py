@@ -103,7 +103,7 @@ def run(output=None):
     click_item(window, 'pcbTab')
     assert editor.view == 'pcb' and window.property('rightPage') == 'layers'
     assert not exists(window, 'tool-wire')
-    ordered_row(window, ['menu-设计', 'menu-布局', 'menu-布线', 'menu-工具', 'menu-导出'])
+    ordered_row(window, ['menu-设计', 'menu-布线', 'menu-布局', 'menu-工具', 'menu-导出'])
     pcb_toolbar = ['fileSave', 'arrayButton', 'similarButton', 'filterButton', 'findButton', 'pcbPreviewButton', 'zoomFit', 'flipBoardViewButton', 'unitChoice', 'tool-via', 'tool-outline', 'tool-cutout', 'tool-pour',
                    'tool-keepout', 'tool-silkline', 'tool-silktext', 'syncButton', 'checkButton', 'tool-route', 'routeAngle',
                    'rotateButton', 'flipButton', 'gerberButton', 'cplButton', 'bomButton']

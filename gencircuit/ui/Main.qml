@@ -27,6 +27,10 @@ ApplicationWindow {
     readonly property bool tuningMode: boardMode && ["tune", "tune-diff"].includes(backend.activeTool)
     readonly property bool arrayMode: designMode && backend.activeTool === "array"
     readonly property bool regionMode: boardMode && backend.activeTool === "region"
+    onBoardModeChanged: {
+        if (!boardMode && pcbFanout.visible) pcbFanout.close()
+        if (!boardMode && pcbAutoRoute.visible) pcbAutoRoute.close()
+    }
     readonly property Theme colors: theme
     readonly property BoardPreview boardPreview: previewKind === "3d" ? orbitPreview : facePreview
     readonly property bool canvasFocused: designMode && surface.activeFocus || libraryMode && librarySurface.activeFocus || previewMode && boardPreview.canvasFocused
@@ -300,6 +304,7 @@ ApplicationWindow {
     function pickTool(tool) {
         if (tool === "array" && !arrayAction.enabled) return
         if (tool === "region" && (!boardMode || !backend.canPlaceInRegion)) return
+        if (tool !== "select" && pcbFanout.visible) pcbFanout.close()
         pendingAlignment = ""
         if (tool === "stretch") surface.startStretch()
         else backend.setTool(tool)
@@ -335,6 +340,25 @@ ApplicationWindow {
         if (arrayMode) arrayInspector.apply()
         else if (regionMode) regionInspector.apply()
         else surface.finish()
+    }
+    function clearRoutes(scope) {
+        if (pcbFanout.visible) pcbFanout.close()
+        if (surface.routeBatch.prepareClear(scope)) clearRoutingDialog.open()
+        else focusCanvas()
+    }
+    function openAutoRoute(scope) {
+        if (pcbFanout.visible) pcbFanout.close()
+        if (pcbAutoRoute.visible) pcbAutoRoute.close()
+        if (pcbSketchRoute.visible) pcbSketchRoute.close()
+        pickTool("select")
+        pcbAutoRoute.begin(scope)
+    }
+    function openSketchRoute() {
+        if (pcbFanout.visible) pcbFanout.close()
+        if (pcbAutoRoute.visible) pcbAutoRoute.close()
+        if (pcbSketchRoute.visible) pcbSketchRoute.close()
+        pickTool("select")
+        pcbSketchRoute.begin()
     }
     function chooseSelection(mode) {
         pendingAlignment = ""
@@ -631,7 +655,8 @@ ApplicationWindow {
         sequence: "Escape"; enabled: surface.activeFocus
         onActivated: {
             if (root.resetArrangementKeys()) return
-            if (jumpPanel.visible) jumpPanel.dismiss(true)
+            if (pcbFanout.visible) pcbFanout.close()
+            else if (jumpPanel.visible) jumpPanel.dismiss(true)
             else if (root.pendingAlignment) root.pendingAlignment = ""
             else surface.cancel()
         }
@@ -641,10 +666,10 @@ ApplicationWindow {
     Shortcut { sequence: "S"; enabled: (surface.activeFocus || librarySurface.activeFocus) && !root.homeMode; onActivated: docks.toggleZone("bottom") }
     Shortcut {
         sequence: "W"
-        enabled: root.canvasFocused && (root.arrangementStage === 1 || (root.arrangementStage === 0 && surface.activeFocus && !root.boardMode))
+        enabled: root.canvasFocused && (root.arrangementStage === 1 || (root.arrangementStage === 0 && surface.activeFocus && !pcbFanout.visible))
         onActivated: {
             if (root.arrangementStage === 1) { root.arrangementStage = 2; arrangementTimer.restart() }
-            else root.pickTool("wire")
+            else root.pickTool(root.boardMode ? "route" : "wire")
         }
     }
     Shortcut { sequence: "Alt+B"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("bus") }
@@ -1074,6 +1099,47 @@ ApplicationWindow {
             ModeItem { objectName: "schematicSettingsMenu"; text: "工程设置…"; onTriggered: sheetScopeDialog.open() }
         }
         Menu {
+            id: routingMenu
+            title: "布线"
+            delegate: MenuItem { objectName: subMenu ? subMenu.objectName + "Entry" : "" }
+            MenuItem { objectName: "routeSingleMenu"; text: "单路布线"; onTriggered: root.pickTool("route") }
+            MenuItem { objectName: "routeStretchMenu"; text: "拉伸导线"; onTriggered: root.pickTool("stretch") }
+            MenuItem { objectName: "routePairMenu"; text: "差分对布线"; onTriggered: root.pickTool("route-diff") }
+            MenuItem { objectName: "tuneSingleMenu"; text: "等长调节"; onTriggered: root.pickTool("tune") }
+            MenuItem { objectName: "tunePairMenu"; text: "差分对等长调节"; onTriggered: root.pickTool("tune-diff") }
+            Menu {
+                objectName: "autoRouteMenu"
+                title: "自动布线"
+                MenuItem { objectName: "autoRouteAllMenu"; text: "所有网络"; visible: root.boardMode; height: visible ? implicitHeight : 0; onTriggered: root.openAutoRoute("all") }
+                MenuItem { objectName: "autoRouteSelectedMenu"; text: "所选网络"; visible: root.boardMode; height: visible ? implicitHeight : 0; onTriggered: root.openAutoRoute("selected") }
+                MenuItem { objectName: "autoRouteDevicesMenu"; text: "所选器件网络"; visible: root.boardMode; height: visible ? implicitHeight : 0; onTriggered: root.openAutoRoute("devices") }
+                MenuSeparator { visible: root.boardMode; height: visible ? implicitHeight : 0 }
+                MenuItem { objectName: "autoRouteSettingsMenu"; text: "自动布线设置…"; visible: root.boardMode; height: visible ? implicitHeight : 0; onTriggered: root.openAutoRoute("all") }
+            }
+            MenuItem { objectName: "sketchAutoRouteMenu"; text: "草图自动布线"; visible: root.boardMode; height: visible ? implicitHeight : 0; onTriggered: root.openSketchRoute() }
+            MenuSeparator { visible: root.boardMode; height: visible ? implicitHeight : 0 }
+            MenuItem { objectName: "exportDsnMenu"; text: "导出自动布线文件 (DSN)…"; visible: root.boardMode; height: visible ? implicitHeight : 0; onTriggered: root.openExport("dsn") }
+            MenuItem { objectName: "importSesMenu"; text: "导入自动布线结果 (SES)…"; visible: root.boardMode; height: visible ? implicitHeight : 0; onTriggered: sesImportDialog.open() }
+            MenuItem { objectName: "pcbFanoutMenu"; text: "扇出布线…"; onTriggered: { root.pickTool("select"); pcbFanout.begin() } }
+            MenuSeparator {}
+            RoutingModeMenu { objectName: "routeModeMenu"; selectedMode: backend.routeMode; onRequested: mode => { backend.setRouteMode(mode); root.focusCanvas() } }
+            Menu {
+                objectName: "routeAngleMenu"
+                title: "布线角度"
+                MenuItem { text: "线条 45°"; checkable: true; checked: backend.angleChoice === 0; onTriggered: backend.setAngleChoice(0) }
+                MenuItem { text: "线条 90°"; checkable: true; checked: backend.angleChoice === 1; onTriggered: backend.setAngleChoice(1) }
+                MenuItem { text: "任意角度"; checkable: true; checked: backend.angleChoice === 2; onTriggered: backend.setAngleChoice(2) }
+            }
+            MenuItem { objectName: "routeWidthRulesMenu"; text: "布线宽度…"; onTriggered: boardRulesDialog.open() }
+            MenuSeparator {}
+            MenuItem { objectName: "removeLoopMenu"; text: "移除回路"; checkable: true; checked: backend.removeRouteLoop; onTriggered: { backend.setRemoveRouteLoop(checked); root.focusCanvas() } }
+            ClearRoutingMenu { objectName: "clearRoutingMenu"; hasSelection: backend.selectedRouting; onRequested: scope => root.clearRoutes(scope) }
+            MenuSeparator {}
+            MenuItem { text: "放置过孔 / 换层"; onTriggered: { surface.forceActiveFocus(); surface.insertVia() } }
+            MenuItem { text: "切到顶层铜"; onTriggered: if (root.copperRouteMode) surface.routeToLayer("F.Cu"); else backend.setLayer("F.Cu") }
+            MenuItem { text: "切到底层铜"; onTriggered: if (root.copperRouteMode) surface.routeToLayer("B.Cu"); else backend.setLayer("B.Cu") }
+        }
+        Menu {
             id: layoutMenu
             title: "布局"
             Instantiator {
@@ -1091,30 +1157,6 @@ ApplicationWindow {
             MenuItem { text: "选择 / 移动"; onTriggered: if (root.libraryMode) root.pickLibraryTool("select"); else root.pickTool("select") }
             MenuItem { text: "旋转 90°"; onTriggered: if (root.libraryMode) root.libraryEditor.rotate(); else backend.rotate() }
             ModeItem { objectName: "flipMenuItem"; text: "翻面"; boardOnly: true; enabled: visible && backend.canFlip; onTriggered: { backend.flipSelected(); surface.forceActiveFocus() } }
-        }
-        Menu {
-            id: routingMenu
-            title: "布线"
-            delegate: MenuItem { objectName: subMenu ? subMenu.objectName + "Entry" : "" }
-            MenuItem { objectName: "routeSingleMenu"; text: "单路布线"; onTriggered: root.pickTool("route") }
-            MenuItem { objectName: "routeStretchMenu"; text: "拉伸导线"; onTriggered: root.pickTool("stretch") }
-            MenuItem { objectName: "routePairMenu"; text: "差分对布线"; onTriggered: root.pickTool("route-diff") }
-            MenuItem { objectName: "tuneSingleMenu"; text: "等长调节"; onTriggered: root.pickTool("tune") }
-            MenuItem { objectName: "tunePairMenu"; text: "差分对等长调节"; onTriggered: root.pickTool("tune-diff") }
-            MenuSeparator {}
-            RoutingModeMenu { objectName: "routeModeMenu"; selectedMode: backend.routeMode; onRequested: mode => { backend.setRouteMode(mode); root.focusCanvas() } }
-            Menu {
-                objectName: "routeAngleMenu"
-                title: "布线角度"
-                MenuItem { text: "线条 45°"; checkable: true; checked: backend.angleChoice === 0; onTriggered: backend.setAngleChoice(0) }
-                MenuItem { text: "线条 90°"; checkable: true; checked: backend.angleChoice === 1; onTriggered: backend.setAngleChoice(1) }
-                MenuItem { text: "任意角度"; checkable: true; checked: backend.angleChoice === 2; onTriggered: backend.setAngleChoice(2) }
-            }
-            MenuItem { objectName: "routeWidthRulesMenu"; text: "布线宽度…"; onTriggered: boardRulesDialog.open() }
-            MenuSeparator {}
-            MenuItem { text: "放置过孔 / 换层"; onTriggered: { surface.forceActiveFocus(); surface.insertVia() } }
-            MenuItem { text: "切到顶层铜"; onTriggered: if (root.copperRouteMode) surface.routeToLayer("F.Cu"); else backend.setLayer("F.Cu") }
-            MenuItem { text: "切到底层铜"; onTriggered: if (root.copperRouteMode) surface.routeToLayer("B.Cu"); else backend.setLayer("B.Cu") }
         }
         Menu {
             id: toolsMenu
@@ -1349,7 +1391,8 @@ ApplicationWindow {
                             anchors.fill: parent
                             acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
                             hoverEnabled: true
-                            cursorShape: root.pendingAlignment ? Qt.CrossCursor : backend.activeTool === "pan" || (pressedButtons & Qt.MiddleButton) ? Qt.ClosedHandCursor :
+                            cursorShape: backend.activeTool === "pan" || (pressedButtons & Qt.MiddleButton) ? Qt.ClosedHandCursor :
+                                         root.pendingAlignment || surface.routeBatch.picking ? Qt.CrossCursor :
                                          surface.tableTool.cursorKind === "row" ? Qt.SizeVerCursor : surface.tableTool.cursorKind === "column" ? Qt.SizeHorCursor :
                                          surface.tableTool.cursorKind === "diagonal-back" ? Qt.SizeFDiagCursor : surface.tableTool.cursorKind === "diagonal-forward" ? Qt.SizeBDiagCursor :
                                          ["pick-row", "pick-column"].includes(surface.tableTool.cursorKind) ? Qt.PointingHandCursor : surface.tableTool.cursorKind === "move" ? Qt.SizeAllCursor :
@@ -1773,6 +1816,8 @@ ApplicationWindow {
         MenuItem { objectName: "routeContextFinish"; text: root.stretchMode ? "应用拉伸" : "完成布线"; enabled: !!surface.routingInfo.ready; onTriggered: surface.finish() }
         MenuItem { text: root.pairRouteMode ? "成对换层" : "放过孔 / 换层"; visible: root.copperRouteMode; height: visible ? implicitHeight : 0; enabled: !!surface.routingInfo.active; onTriggered: surface.insertVia() }
         RoutingModeMenu { objectName: "routeContextMode"; selectedMode: backend.routeMode; onRequested: mode => backend.setRouteMode(mode) }
+        MenuItem { objectName: "removeLoopContext"; text: "移除回路"; visible: root.copperRouteMode; height: visible ? implicitHeight : 0;
+            checkable: true; checked: backend.removeRouteLoop; onTriggered: backend.setRemoveRouteLoop(checked) }
         MenuItem { text: "取消"; onTriggered: surface.cancel() }
     }
     Menu {
@@ -1866,6 +1911,11 @@ ApplicationWindow {
     Menu {
         id: objectEditMenu
         objectName: "objectEditMenu"
+        delegate: MenuItem {
+            objectName: subMenu ? subMenu.objectName + "Entry" : ""
+            visible: !subMenu || (root.boardMode && backend.selectedRouting)
+            height: visible ? implicitHeight : 0
+        }
         onClosed: surface.forceActiveFocus()
         MenuItem { action: copyAction }
         MenuItem { action: pasteAction }
@@ -1880,6 +1930,7 @@ ApplicationWindow {
         MenuItem { objectName: "maskContextToggle"; text: backend.maskInfo.enabled ? "收起屏蔽区域" : "展开屏蔽区域"; visible: !!backend.maskInfo.id; height: visible ? implicitHeight : 0; onTriggered: backend.toggleMask() }
         MenuItem { objectName: "partContextShield"; text: "元件屏蔽…"; visible: !root.boardMode && backend.shieldDraft.selected > 0; height: visible ? implicitHeight : 0; onTriggered: partShieldDialog.begin() }
         MenuItem { objectName: "objectPickPadNet"; text: "拾取网络"; visible: backend.canPickPadNet; height: visible ? implicitHeight : 0; onTriggered: backend.beginPadNetPick() }
+        ClearRoutingMenu { objectName: "clearRoutingContext"; hasSelection: backend.selectedRouting; onRequested: scope => root.clearRoutes(scope) }
         MenuItem { objectName: "objectSimilarMenu"; action: similarAction; enabled: backend.selectionCount > 0 }
         MenuItem { text: "删除选中对象"; enabled: backend.canRemove; onTriggered: backend.remove() }
     }
@@ -2129,11 +2180,20 @@ ApplicationWindow {
         objectName: "exportDialog"
         readonly property bool pdf: root.exportKind.startsWith("pdf")
         title: pdf ? (root.exportKind === "pdf-sheet" ? "导出当前图页 PDF" : "导出整份原理图 PDF") :
-            root.exportKind === "gerber" ? "导出 Gerber ZIP" : "导出 BOM CSV"
+            root.exportKind === "gerber" ? "导出 Gerber ZIP" : root.exportKind === "dsn" ? "导出自动布线 DSN" : "导出 BOM CSV"
         fileMode: SystemDialogs.FileDialog.SaveFile
-        defaultSuffix: pdf ? "pdf" : root.exportKind === "gerber" ? "zip" : "csv"
-        nameFilters: pdf ? ["PDF (*.pdf)"] : root.exportKind === "gerber" ? ["Gerber ZIP (*.zip)"] : ["BOM CSV (*.csv)"]
+        defaultSuffix: pdf ? "pdf" : root.exportKind === "gerber" ? "zip" : root.exportKind === "dsn" ? "dsn" : "csv"
+        nameFilters: pdf ? ["PDF (*.pdf)"] : root.exportKind === "gerber" ? ["Gerber ZIP (*.zip)"] :
+            root.exportKind === "dsn" ? ["Specctra DSN (*.dsn)"] : ["BOM CSV (*.csv)"]
         onAccepted: { backend.exportProject(root.exportKind, selectedFile, root.bomExportFields); root.resumeCanvas() }
+        onRejected: root.resumeCanvas()
+    }
+    SystemDialogs.FileDialog {
+        id: sesImportDialog
+        objectName: "importSesDialog"
+        title: "导入自动布线 SES 结果"
+        nameFilters: ["Specctra 会话 (*.ses)", "所有文件 (*)"]
+        onAccepted: { backend.importRouteSession(selectedFile); root.resumeCanvas() }
         onRejected: root.resumeCanvas()
     }
     Connections {
@@ -2218,6 +2278,45 @@ ApplicationWindow {
         anchors.centerIn: parent
         backend: root.backend
         onClosed: root.resumeCanvas()
+    }
+    PcbFanoutDialog {
+        id: pcbFanout
+        parent: root.contentItem
+        tool: surface.routeBatch
+        onFocusCanvas: if (!clearRoutingDialog.visible && !boardRulesDialog.visible) root.focusCanvas()
+        onRulesRequested: boardRulesDialog.open()
+    }
+    PcbAutoRouteDialog {
+        id: pcbAutoRoute
+        parent: root.contentItem
+        tool: surface.autoRoute
+        onFocusCanvas: root.focusCanvas()
+    }
+    PcbSketchRouteDialog {
+        id: pcbSketchRoute
+        parent: root.contentItem
+        tool: surface.sketchRoute
+        onFocusCanvas: root.focusCanvas()
+    }
+    Dialog {
+        id: clearRoutingDialog
+        objectName: "clearRoutingDialog"
+        title: "清除全部布线"
+        anchors.centerIn: parent
+        width: 406
+        modal: true
+        onClosed: { surface.routeBatch.invalidate(); root.focusCanvas() }
+        contentItem: Label {
+            text: "将清除 " + (surface.routeBatch.report.tracks || 0) + " 条走线、" + (surface.routeBatch.report.vias || 0) + " 个过孔。\n可以撤销这次操作。"
+            color: theme.text; lineHeight: 1.3; wrapMode: Text.WordWrap; padding: 10
+        }
+        footer: RowLayout {
+            spacing: 7
+            Item { Layout.fillWidth: true }
+            ActionButton { objectName: "clearRoutingConfirm"; text: "清除"; solid: true; onClicked: { surface.routeBatch.applyClear(); clearRoutingDialog.close() } }
+            ActionButton { objectName: "clearRoutingCancel"; text: "取消"; outlined: true; onClicked: clearRoutingDialog.close() }
+            Item { Layout.preferredWidth: 7 }
+        }
     }
     SystemDialogs.FileDialog {
         id: previewPngDialog

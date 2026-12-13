@@ -4,7 +4,7 @@ from heapq import heappop, heappush
 from shapely.geometry import LineString
 from shapely.ops import nearest_points
 
-from . import board, profile, routing
+from . import board, fanout, profile, route_cleanup, routing
 from .geometry import bend, distance, point_segment_distance, project_point
 from .routing import TOLERANCE, advance, checked_path, dot, normal, track_shapes, unit, vector
 from .validation import ProjectError, array, lookup, mapping, number, point
@@ -13,7 +13,10 @@ from .validation import ProjectError, array, lookup, mapping, number, point
 MAX_OBSTACLES, MAX_SHOVED = 10, 8
 PADDING = 0.00004
 PLANNERS = {'route.single': routing.SINGLE_FIELDS, 'route.stretch': routing.STRETCH_FIELDS,
-            'route.pair': routing.PAIR_FIELDS, 'route.tune': routing.TUNE_FIELDS}
+            'route.pair': routing.PAIR_FIELDS, 'route.tune': routing.TUNE_FIELDS,
+            'route.fanout': fanout.FIELDS, 'route.clear': route_cleanup.CLEAR_FIELDS,
+            'route.auto': ((), ('nets', 'angle', 'layer', 'allow_vias')),
+            'route.sketch': (('connections', 'guide'), ('angle', 'layer', 'allow_vias'))}
 
 
 def angle_choice(angle):
@@ -462,6 +465,21 @@ def preview(operation, context):
     required, optional = lookup(kind, PLANNERS, '走线操作')
     mapping(operation, kind, ('op', *required), optional)
     data = {key: value for key, value in operation.items() if key != 'op'}
+    if kind == 'route.fanout':
+        return fanout.preview(data, context)
+    if kind == 'route.clear':
+        return route_cleanup.cleanup(data, context)
+    if kind == 'route.auto':
+        from . import autoroute
+
+        return autoroute.preview(data, context)
+    if kind == 'route.sketch':
+        from . import sketch_autoroute
+
+        return sketch_autoroute.preview(data, context)
+    remove_loop = data.get('remove_loop', False)
+    if type(remove_loop) is not bool:
+        raise ProjectError('remove_loop 必须是布尔值')
     mode = choice(data.get('mode', routing.DEFAULT_MODE), routing.MODES, '布线模式')
     if kind == 'route.single':
         plan = single(data, context, mode)
@@ -476,4 +494,8 @@ def preview(operation, context):
         plan.pair_nets = frozenset(track['net'] for track in plan.tracks)
     else:
         plan = routing.tune(data, context)
-    return shove(context, plan, data.get('angle', 45)) if mode == 'push' else plan
+    if mode == 'push':
+        shove(context, plan, data.get('angle', 45))
+    if remove_loop:
+        route_cleanup.remove_loops(context, plan)
+    return plan

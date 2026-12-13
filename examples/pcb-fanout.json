@@ -1,0 +1,12 @@
+{
+  "base_revision": 2,
+  "ops": [
+    {"op": "project.rename", "name": "双面贴片焊盘扇出样板"},
+    {"op": "route.clear", "scope": "all"},
+    {"op": "pcb.stackup", "count": 4},
+    {"op": "route.fanout", "refs": ["J1", "J3"], "type": "right", "distance_mode": "gap", "span": ["F.Cu", "In1.Cu"]},
+    {"op": "route.fanout", "refs": ["J2", "J4"], "type": "left", "distance_mode": "gap", "span": ["In1.Cu", "B.Cu"]},
+    {"op": "route.single", "net": "DATA_P", "layer": "In1.Cu", "start": [9.300003, 10], "steps": [[40.699997, 10]]},
+    {"op": "route.single", "net": "DATA_N", "layer": "In1.Cu", "start": [9.300003, 18], "steps": [[40.699997, 18]]}
+  ]
+}

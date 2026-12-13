@@ -1451,6 +1451,33 @@ def plan_routing(layout, operation, catalog):
     return context.verify(route_edit.preview(operation, context)), context
 
 
+def apply_route_plan(layout, plan):
+    def available(records, prefix):
+        used = {item['id'] for item in records}
+        index = 1
+        while True:
+            identity = f'{prefix}{index}'
+            if identity not in used:
+                yield identity
+            index += 1
+
+    track_ids, via_ids = (available(layout[field], prefix) for field, prefix in (('tracks', 'T'), ('vias', 'V')))
+    changed = {track['id']: track for track in plan.tracks if 'id' in track}
+    updated = []
+    for track in layout['tracks']:
+        identity = track['id']
+        if identity in plan.cuts:
+            for index, path in enumerate(plan.cuts[identity]):
+                updated.append({**track, 'id': next(track_ids) if index else identity, 'points': path})
+        else:
+            updated.append(changed.get(identity, track))
+    updated.extend({'id': next(track_ids), **track} for track in plan.tracks if 'id' not in track)
+    gone = set(plan.removed_vias)
+    layout['tracks'] = updated
+    layout['vias'] = [*(via for via in layout['vias'] if via['id'] not in gone),
+                      *({'id': next(via_ids), **via} for via in plan.vias)]
+
+
 def apply(project, operations, *, reports=None):
     from . import exchange, fragments, reuse, search
 
@@ -1624,16 +1651,11 @@ def apply(project, operations, *, reports=None):
             elif entity == 'route':
                 plan, context = plan_routing(layout, operation, catalog)
                 additions = plan.additions(context.tracks)
-                for track in plan.tracks:
-                    if 'id' in track:
-                        find(layout['tracks'], 'id', track['id']).update(track)
-                    else:
-                        layout['tracks'].append({'id': next_id(layout['tracks'], 'T'), **track})
-                for via in plan.vias:
-                    layout['vias'].append({'id': next_id(layout['vias'], 'V'), **via})
+                apply_route_plan(layout, plan)
                 if reports is not None:
                     generated_reports.append({'op': kind, 'mode': plan.mode, 'added_lengths': additions, 'tracks': len(plan.tracks),
-                                              'vias': len(plan.vias), 'changed_tracks': [item['id'] for item in plan.tracks if 'id' in item]})
+                                              'vias': len(plan.vias), 'changed_tracks': [item['id'] for item in plan.tracks if 'id' in item],
+                                              **plan.changes()})
             elif kind in ('track.add', 'track.update', 'via.add', 'via.update'):
                 collection, prefix = (layout['tracks'], 'T') if kind.startswith('track') else (layout['vias'], 'V')
                 if 'net' in data:

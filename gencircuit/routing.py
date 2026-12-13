@@ -21,8 +21,8 @@ MODES = {'push': '推挤', 'block': '阻挡', 'walk': '环绕', 'ignore': '忽�
 DEFAULT_MODE = 'block'
 CORNERS = {'miter': '线条 45°', 'square': '线条 90°', 'round': '圆弧 90°'}
 DEFAULT_TUNE = {'corner': 'round', 'both_sides': False, 'spacing': 0.3, 'amplitude': 0.5}
-PAIR_FIELDS = (('pair', 'layer', 'start', 'steps'), ('end', 'angle', 'reverse', 'width', 'gap', 'mode'))
-SINGLE_FIELDS = (('net', 'layer', 'start', 'steps'), ('width', 'angle', 'reverse', 'mode'))
+PAIR_FIELDS = (('pair', 'layer', 'start', 'steps'), ('end', 'angle', 'reverse', 'width', 'gap', 'mode', 'remove_loop'))
+SINGLE_FIELDS = (('net', 'layer', 'start', 'steps'), ('width', 'angle', 'reverse', 'mode', 'remove_loop'))
 STRETCH_FIELDS = (('track', 'offset'), ('segment', 'vertex', 'mate', 'angle', 'mode'))
 TUNE_FIELDS = (('track', 'segment', 'range', 'side'), ('mate', 'add', *DEFAULT_TUNE))
 TOLERANCE = board.COPPER_TOLERANCE
@@ -115,6 +115,18 @@ class Plan:
     mode: str = DEFAULT_MODE
     pair_gap: float = 0
     pair_nets: frozenset = frozenset()
+    cuts: dict = field(default_factory=dict)
+    removed_vias: list = field(default_factory=list)
+    removed_sections: list = field(default_factory=list)
+    details: dict = field(default_factory=dict)
+
+    def has_edits(self):
+        return bool(self.tracks or self.vias or self.cuts or self.removed_vias)
+
+    def changes(self):
+        return {'removed_tracks': [identity for identity, paths in self.cuts.items() if not paths],
+                'trimmed_tracks': {identity: paths for identity, paths in self.cuts.items() if paths},
+                'removed_vias': self.removed_vias, **self.details}
 
     def preview_lengths(self, totals, original):
         return {net: (totals.get(net, 0), totals.get(net, 0) + amount)
@@ -127,6 +139,10 @@ class Plan:
             result[net] = result.get(net, 0) + length(track['points'])
             if track.get('id') in original:
                 result[net] -= length(original[track['id']]['points'])
+        for identity, paths in self.cuts.items():
+            track = original[identity]
+            net = track['net']
+            result[net] = result.get(net, 0) + sum(map(length, paths)) - length(track['points'])
         return result
 
 
