@@ -119,6 +119,12 @@ Canvas {
         case "diffmarker":
             trace([[2,7],[6,7],[9,4.5],[12,4.5],[15,7],[18,7]], false)
             trace([[2,12],[6,12],[9,15],[12,15],[15,12],[18,12]], false); break
+        case "netclass":
+            trace([[3,16],[3,5],[8,5],[10,7],[17,7],[17,16]], true)
+            trace([[6,12],[14,12]], false); ring(10,12,1.2); break
+        case "lengthgroup":
+            trace([[2,10],[5,10],[5,5],[9,5],[9,15],[13,15],[13,10],[18,10]], false)
+            ring(2,10,1); ring(18,10,1); break
         case "probe":
             ring(4, 16.5, 1.6)
             trace([[5,15],[8,10],[10.2,4.8],[12.6,5.9],[10.3,11.5],[8,12],[5,15]], false)
@@ -138,6 +144,18 @@ Canvas {
             trace([[4,6],[4,3],[16,3],[16,6]], false); trace([[10,3],[10,17]], false); trace([[7,17],[13,17]], false); break
         case "route":
             ring(4,15,1.8); ring(16,5,1.8); trace([[6,15],[8,15],[13,9],[13,5],[14.4,5]], false); break
+        case "stretchRoute":
+            trace([[2,15],[5,15],[9,11],[13,11],[17,15],[19,15]], false)
+            trace([[11,8],[11,2]], false); trace([[8,5],[11,2],[14,5]], false); break
+        case "diffRoute":
+            ring(3.7,7,1.25); ring(3.7,13,1.25)
+            trace([[5,7],[8,7],[12,3.5],[17,3.5]], false)
+            trace([[5,13],[10,13],[14,9.5],[17,9.5]], false); break
+        case "tuneLength":
+            trace([[2,14],[5,14],[5,6],[9,6],[9,14],[12,14],[12,6],[16,6],[16,14],[18,14]], false); break
+        case "tunePair":
+            trace([[2,9],[5,9],[5,3],[15,3],[15,9],[18,9]], false)
+            trace([[2,16],[8,16],[8,7],[12,7],[12,16],[18,16]], false); break
         case "via": ring(10,10,6.5); ring(10,10,2.2); break
         case "terminal": ring(5,10,2.4); trace([[7.5,10],[17,10]], false); break
         case "pad": trace([[6,3],[14,3],[17,6],[17,14],[14,17],[6,17],[3,14],[3,6]], true); ring(10,10,2.5); break
@@ -307,6 +325,8 @@ Canvas {
         case "plus": trace([[4,10],[16,10]], false); trace([[10,4],[10,16]], false); break
         case "minus": trace([[4,10],[16,10]], false); break
         case "arrow": trace([[7,5],[12,10],[7,15]], false); break
+        case "moveRight": trace([[3,10],[16,10]], false); trace([[11,5],[16,10],[11,15]], false); break
+        case "moveLeft": trace([[4,10],[17,10]], false); trace([[9,5],[4,10],[9,15]], false); break
         case "down": trace([[5,8],[10,13],[15,8]], false); break
         case "tabPrev": trace([[12,5],[7,10],[12,15]], false); break
         case "tabNext": trace([[8,5],[13,10],[8,15]], false); break

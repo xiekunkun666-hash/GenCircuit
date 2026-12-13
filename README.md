@@ -34,11 +34,11 @@ Windows 把工程名和窗口按钮放进蓝色菜单栏。拖菜单栏空白处
 
 1. 切到**原理图**，用顶部的元件按钮或底部的**元件库**打开库。搜索器件后，右边可以预览符号和封装；双击表格或点**放置**，再点画布。选中对象后，右侧可修改元件值、位置、旋转和兼容封装。
 2. `W` 画导线：点引脚开始，点空白处加拐点，点另一个引脚或已有导线连接。`L` 放网络标签，先在属性栏填网名。同名标签会把不同位置的导线接到同一网络。
-3. 在原理图选 **设计 → 更新/转换原理图到PCB**，在 PCB 选 **设计 → 从原理图导入变更**，也可以按 `Alt+I`。确认窗口里可以分组、过滤、逐项勾选和导出报告。应用后保留原封装的位置、面别、旋转和走线路径；勾选**同时更新导线的网络**时，焊盘一一对应的网名会同步到走线、过孔和铺铜。网络拆分或合并后，按 `F8` 检查板面，需要时在右侧给走线重新选网。
+3. 在原理图选 **设计 → 更新/转换原理图到PCB**，在 PCB 选 **设计 → 从原理图导入变更**，也可以按 `Alt+I`。确认窗口里可以分组、过滤、逐项勾选和导出报告。封装位置、旋转和走线路径会保留；要同步面别，在原理图选中元件设置右侧的 **PCB 面别**，导入时勾选翻面项。勾选**同时更新导线的网络**时，焊盘一一对应的网名会同步到走线、过孔和铺铜。翻面、拆分或合并网络后，按 `F8` 检查需要重接的线路。
 4. 用 **板框** 和 **挖槽区域** 工具选矩形、圆形或多边形。矩形点对角，圆形点圆心和圆周，多边形点完按 `Enter` 闭合；选中多边形轮廓，可拖动方形顶点。矩形尺寸和圆形半径也可在右侧直接输入。
 5. 在 PCB 按 `E` 绘制**铺铜区域**。画之前可选铜层、网络、全填充或两种网格、直连或热焊盘。铺铜可以画到板外，生成时会按板框、挖槽、异网间距和禁区裁剪。选中后可以调优先级、保留孤岛或锁定轮廓。**工具 → 铺铜管理器**可按层调整顺序；移动器件或布线会自动重建，也可按 `Shift+B` 手动重建。
 6. 用**放置 → 禁止区域**绘制禁区，在右侧选择适用铜层和禁止放置的对象：走线、过孔、铺铜、元件或独立焊盘。给已有线路画上禁区，会在检查里标出来。
-7. **设计 → 网络类管理器**可编辑默认规则，也能创建网络类、勾选成员并单独设线宽、间距和默认过孔尺寸。走线工具不手填线宽时会自动用该网络的规则。异网之间检查两边更大的间距，板级最小值始终适用。
+7. **设计 → 设计规则**修改 PCB 默认规则。**设计 → 网络类管理器**可创建网络类，单独设线宽、间距和默认过孔尺寸。走线工具不手填线宽时会自动用该网络的规则；异网铜箔按两边较大的间距检查，板级最小值始终适用。
 8. `F8` 在原理图检查所有图页，在 PCB 检查当前板。点检查结果可定位到对象或图页。铺铜参与连通性和飞线计算；Gerber 导出遇到错误会停下。
 
 滚轮缩放，中键拖动平移；原理图按 `F` 看全图，PCB 按 `Home`。`R` 旋转，`Delete` 删除，`Enter` 结束当前导线或走线，`Esc` 取消。工程用 `.gcp` 保存。
@@ -114,8 +114,25 @@ Windows 把工程名和窗口按钮放进蓝色菜单栏。拖菜单栏空白处
 - **放置 → 复用模块 / 层次图**：填名称，在画布点一下创建模块。双击模块进子图页，放置网络端口就能生成模块引脚；右侧点**返回父图页**回到原符号。已有子图页可在左侧右键选**放置模块符号**。重复放置会复制出独立图页和位号，删除符号时子图页保留。
 - **文件 → 另存为 → 复用模块另存为**把根图页、子图页和用到的器件库存成 `.gcm`。其他工程从底部**元件库 → 复用模块**搜索、导入和放置；导入后可独立改图，同名但定义不同的库条目会另取 ID。模块库记住本地文件位置，移出列表不会删除文件。
 - 用专用工程做模板时，先同步 PCB，保存 `.gcm` 时勾选**保留 PCB 的布局和布线**。在目标工程放置模块并导入原理图变更，然后在 PCB 选**设计 → 从复用模板更新布局布线**。鼠标跟随预览封装、走线、过孔和焊盘，点击时检查板框、禁区和铜箔冲突；每个实例放置一份，整批可以撤销。
+
+### 网络分组与面别同步
+
+- 原理图和 PCB 的**设计**菜单依次是**网络类管理器、差分对管理器、等长网络组管理器**。左侧**网络**也能展开分组、点选网络高亮，或点组标题右边的 `+` 新建。PCB 可在分组右键菜单按布线长度排序。
+- 管理器左栏新建或选组，中栏选网络，点 `→` 加到右栏；从右栏选网络后点 `←` 移出。三栏各有过滤框。**应用**保存并留在窗口，**确认**保存关闭，**取消**放弃尚未应用的修改。
+- 等长组设置最大长度差。PCB 右栏显示每个网络的累计铜走线长度，布完后 `F8` 会检查组内差值。长度按走线中心线累计，不含过孔深度。
+- 原理图里的网络类和等长组，在导入窗口顶部勾选**包含设计规则**后可逐组同步。板上手工分组保留；重名或占用同一网络会出现在预览里。同步过来的分组从原理图修改。元件面别是单独的翻面项，不需要勾选设计规则；原理图属性选**跟随 PCB**可清除面别要求。
 - `N` 在故意留空的引脚上放非连接标识；已标记的引脚再接线会报错。`T` 放说明文字，可改字高、旋转和位置。选中元件后，右侧的**在 PCB 定位**／**在原理图定位**可在两边互跳。
 - **导出 → 导出整份原理图 PDF**按图页顺序输出 A4 横版；也可以只导出当前图页。导出不会带上编辑网格和选中高亮。
+
+### PCB 布线、拉伸和等长调节
+
+- 在 PCB **布线**菜单和默认工具栏中，依次是单路布线、拉伸导线、差分对布线、等长调节、差分对等长调节。`X` 从带网名的铜箔开始单路布线，单路和差分都能用空格换拐弯方向，`V`、`T` 或 `B` 预放过孔并换层。确认时整段走线和过孔一起写入；`Backspace` 退一步，`Esc` 取消未完成的草稿。
+- 在**布线 → 布线模式**或画布右键切换：**推挤**把挡路的普通走线绕开，保住原焊盘、过孔和分支；**阻挡**标出能走到的最远位置，挡路的走线不能提交；**环绕**找路避开禁区、挖槽和其他网络的铜箔；**忽略**跳过与周围铜箔的间距检查，DRC 仍会报出冲突。四种模式都保护板边、挖槽和禁区；推挤不会移动焊盘、过孔或拆散差分对。
+- `Shift+W` 拉伸导线。点线段或拐点、移动看蓝色预览、再点一次确认；也可以选中走线后按住拖动。拉伸保留铜连接，需要时会加短线接回原来的分支。相邻的平行差分段可成对拉伸，保持铜间距。
+- 差分布线先在**设计 → 差分对管理器**配对；**设计规则**中可设默认差分线宽与铜间距，空白沿用板级和网络类。
+- `Alt+D` 开始差分布线。点当前层的一个端点，预览会找同层最近的另一根线的端点。点击空白处定拐点、空格换当前走向；`V` 走右侧设置的目标层，`T`／`B` 分别走顶／底层。点目标端点或按 `Enter` 提交，`Backspace` 退一步，`Esc` 取消。两根线和过孔一起撤销或重做。
+- `Shift+A` 单线等长；成对等长用菜单或顶栏。点一段直线，沿这段线移动选范围，鼠标偏向哪侧就往哪侧绕。`Tab` 或右键改增加长度、45°／直角／圆角、单边／双边、间距 W 和最小振幅 H；增加长度可输入 `5+2`，留空时按其他较长网络算。小键盘 `+`／`−` 微调间距。成对等长给两线增加相同长度，保留原来的长度差。
+- 布线、拉伸和等长都在光标旁显示走线长度和挡路的规则，成对操作也显示长度差。圆角等长以细折线保存和输出；长度按中心线累计。
 
 ### 绘图、框选和复制
 
@@ -217,11 +234,22 @@ $py = '.\.venv\Scripts\python.exe'
 - `power.add` / `.update` / `.remove` 编辑电源符号，`style` 可用 `vcc`、`5v`、`gnd`、`agnd`、`pe`，传 `anchor` 和可选的 `name`、`rotation`。`diffmarker.add` / `.update` / `.remove` 编辑差分对标识，传 `anchor`、可选的显示 `name` 和 `rotation`。
 - `schematic.settings` 的 `wire_mode` 可设 `strict` 或 `flexible`。`wire.name` 给导线 `id` 添加 `name`；`netlist --objects` 的 `wire_names` 返回每根导线的名称，`wire_conflicts` 列出冲突和候选网名。用 `network.merge` 传其中一个标识的 `sheet`、`kind`、`id` 和最终 `name` 来确认合并。`net_aliases` 返回 PCB 同步会识别的网名映射。
 - `diffpairs 工程.gcp --view schematic` 列出自动配对和手工配对；`--view pcb` 读取板上配对和铜走线累计长度。用 `diffpair.set` 按 `view` 写入完整手工列表 `pairs`，每项有 `id`、`name`、`positive`、`negative`，传空数组清除手工项。
-- `sync-preview 工程.gcp --to pcb --include-rules` 预览线宽和差分对，`sync.apply` 或 `pcb.sync` 传 `include_rules: true` 应用。`schematic.pcb_widths` 的 `widths` 传最小 `track_width`、默认 `route_width`、最大 `max_track_width`（mm）；传 `null` 取消从原理图同步线宽。PCB 上可用 `pcb.rules` 直接改规则。
+- `sync-preview 工程.gcp --to pcb --include-rules` 预览线宽、网络类、差分对和等长组，`sync.apply` 或 `pcb.sync` 传 `include_rules: true` 应用。`schematic.pcb_widths` 的 `widths` 传最小 `track_width`、默认 `route_width`、最大 `max_track_width`（mm）；传 `null` 取消从原理图同步线宽。PCB 上可用 `pcb.rules` 直接改规则。
+- `netgroups 工程.gcp --view schematic` 或 `--view pcb` 查看网络类、等长组、缺失成员与 PCB 长度。`netclass.set` 和 `lengthgroup.set` 用 `view` 指定编辑器、`groups` 提交该编辑器的完整手工分组列表；每组有 `id`、`name`、`nets`，再填网络类的四个规则字段或等长组的 `max_delta`（mm）。来自原理图的 PCB 分组由同步处理，不传 `source`。
+- `part.add`、`part.update` 和 `selection.properties` 可以设 `pcb_side: "top"` 或 `"bottom"`，`null` 清除偏好。新元件按指定面放置；已放置的元件在预览里单独出现翻面项。`examples/network-rules.json` 生成双面样板，四段规则线宽走线和两个规则尺寸的镀通孔连接偏心贴片焊盘。
 - `examples/schematic-networks.json` 应用于新建的空白工程，生成两页图纸和双面 PCB 样板，包含五种电源标识、差分对和线宽规则。
 - `part.testpoint` 用 `anchor` 指定探针接线端，可传 `sheet`、`ref`、`value` 和 `rotation`。`netlist` 的 `testpoints` 返回位号、图页、接线坐标、网络和 `to_pcb`；像普通元件一样用 `part.update` 编辑，`pcb.sync` 生成封装。
 - `mask.add` 的 `points` 为两个对角坐标，可传 `enabled`、`width`、`style`、`color` 和 `fill`；`mask.update` 传 `id` 和要改的字段，`enabled: false` 收起。`mask.remove` 删除区域。`netlist` 只列出仍参与电气计算的对象，`masked_sheets` 列出被父级屏蔽的子图页。
 - `part.shield` 用 `refs` 指定同页元件，`in_bom`、`to_pcb` 分别为布尔值；单个元件也可以用 `part.update`。`schematic.settings` 可传 `shield_style: {"color":"#77869a","pattern":"cross"}`，图样还可选 `diagonal` 和 `solid`。`examples/schematic-shields.json` 演示两个探针、元件不加入 BOM，以及屏蔽备用电路后如何同步和导出。
+
+### 脚本布线、拉伸和等长
+
+- `route-preview 工程.gcp --query 操作.json` 使用和桌面一样的几何与规则检查，返回走线、过孔、修改前后长度和当前 `revision`。把同一条操作放入 `apply --ops` 的事务中写入。
+- `route.single` 指定 `net`、起始 `layer`、`start: [x,y]` 和 `steps`。每步可填坐标，或用 `{"at":[x,y],"angle":90,"reverse":true}` 指定拐点方向；加 `layer` 和可选的 `span` 在该点换层。`route.stretch` 指定走线 `track`、从 `0` 开始的 `segment` 或 `vertex`、位移 `offset: [dx,dy]`（mm）；成对拉伸加 `mate: {"track":"T2","segment":1}`。单路、差分和拉伸用 `mode: "push" | "block" | "walk" | "ignore"`，默认 `block`。
+- `route.pair` 指定 `pair`、起始 `layer` 和正负端点 `start: [[xP,yP],[xN,yN]]`，可传 `end` 指定落在目标铜箔上的正负端点。`steps` 每项是坐标或 `{"at":[x,y],"reverse":true}`，换层再加 `layer` 和可选 `span`。可选 `width`、`gap` 与 `angle` 用毫米和度（`45`、`90`、`0` 表示任意角度）；`pcb.rules` 中用 `diff_width`、`diff_gap` 设置板上默认值，或传 `null` 清除。
+- `route.tune` 的 `track` 是走线 ID，`segment` 从 `0` 开始，`range` 是这段线上的两个比例（`0` 到 `1`），`side` 是 `-1` 或 `1`。可传 `add`、`corner: "miter" | "square" | "round"`、`both_sides`、`spacing` 和 `amplitude`。带 `mate: {"track":"T2","segment":1}` 时两线一起调节；原走线 ID 和端点保留。
+- 空板先应用 `examples/network-rules.json`，再应用 `examples/differential-routing.json`。第二批把手画的走线换成双面差分走线和圆角蛇形，方便检查和导出。
+- `examples/routing-edit.json` 也接在 `examples/network-rules.json` 后：差分线绕障并换层，再成对拉伸；单线地网绕过另一个禁区，生成可导出制板文件的双面样板。
 
 ### 复用模块
 
@@ -265,3 +293,7 @@ Gerber ZIP 包含每层铜（含实际铺铜）、外层阻焊、贴片焊盘锡
 `python -m tests.gui_schematic_shields` 实测原理图测试点、屏蔽区域、元件屏蔽、菜单顺序和 PCB 同步。`python -m tests.verify_schematic_shields_gerber 样板.zip` 用 Gerbonara 核对 `examples/schematic-shields.json` 导出的焊盘、阻焊和走线。
 
 `python -m tests.gui_reuse .artifacts/reuse-modules-ui` 实测复用模块菜单、文件选择、底部库、原理图和 PCB 两边落位、撤销和保存重开。`python -m unittest tests.test_reuse` 检查跨工程依赖重名、多个实例的 UID 和网络区分、PCB 规则和 CLI 版本校验。
+
+`python -m tests.gui_netgroups .artifacts/design-rules-ui` 检查两边菜单和三栏位置、筛选、分组、逐项导入、面别、等长检查、撤销和重开。`python -m unittest tests.test_netgroups` 验证网络改名与冲突、格式 20 迁移和规则生效。安装 Gerbonara 后可用 `python -m tests.verify_network_rules_gerber 样板.zip` 核对样板的双面铜、阻焊、锡膏及镀孔。
+
+`python -m tests.gui_routing .artifacts/routing-ui` 实测 PCB 菜单、顶栏、成对换层、两种等长、阻挡提示、撤销和重开。`python -m unittest tests.test_routing` 核对长度差、铜间距、禁止区域、盲孔和旧格式。`python -m tests.verify_differential_gerber 样板.gcp 样板.zip` 独立核对差分制板文件。

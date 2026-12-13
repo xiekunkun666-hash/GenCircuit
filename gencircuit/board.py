@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.strtree import STRtree
 
-from . import pours, profile
+from . import netgroups, network_marks, pours, profile
 from .geometry import Groups, distance, point_segment_distance, segment_distance, transform
 from .library import BUILTIN, PAD_STACK_LAYERS, extent, make_pad
 from .profile import Boundary
@@ -17,7 +17,8 @@ LAYER_COUNTS = tuple(range(2, 33, 2))
 COPPER_COLORS = {'F.Cu': '#ff6478', 'B.Cu': '#57a6ff'}
 INNER_COLORS = ('#bc8dff', '#eeb064', '#8ca5ff', '#e994cc', '#e5ce72', '#ec967f', '#9a97ef', '#83c3ff')
 DEFAULT_RULES = {'clearance': 0.2, 'edge_clearance': 0.25, 'track_width': 0.2, 'via_ring': 0.15}
-OPTIONAL_RULES = ('route_width', 'max_track_width')
+OPTIONAL_RULES = ('route_width', 'max_track_width', 'diff_width', 'diff_gap')
+COPPER_TOLERANCE = 0.000003
 DEFAULT_VIA = {'diameter': 0.65, 'drill': 0.3}
 KEEPOUT_BLOCKS = {'track': '走线', 'via': '过孔', 'pour': '铺铜', 'placement': '元件', 'pad': '焊盘'}
 
@@ -27,6 +28,8 @@ def validate_width_limits(rules):
     maximum = rules.get('max_track_width', 20)
     if not minimum <= rules.get('route_width', minimum) <= maximum:
         raise ProjectError('线宽必须满足：最小值 ≤ 默认值 ≤ 最大值')
+    if not minimum <= rules.get('diff_width', minimum) <= maximum:
+        raise ProjectError('差分线宽必须在最小线宽与最大线宽之间')
 
 
 class CopperRules:
@@ -34,11 +37,17 @@ class CopperRules:
         self.default = layout['rules']
         self.net_names = net_names(layout)
         self.classes = {net: group for group in layout['net_classes'] for net in group['nets']}
-        self.maximum_clearance = max([self.default['clearance'], *(group['clearance'] for group in layout['net_classes'])])
+        self.diff_gap = self.default.get('diff_gap', 0)
+        self.pairs = {frozenset(network_marks.pair_nets(pair)) for pair in layout.get('diff_pairs', ())} if self.diff_gap else set()
+        self.maximum_clearance = max([self.default['clearance'], self.diff_gap, *(group['clearance'] for group in layout['net_classes'])])
 
     def clearance(self, first, second):
         return max(self.default['clearance'], self.classes.get(first, {}).get('clearance', 0),
                    self.classes.get(second, {}).get('clearance', 0))
+
+    def between(self, first, second):
+        return max(self.clearance(first.net, second.net), self.diff_gap if self.pairs and first.key[0] == second.key[0] == 'track'
+                   and frozenset((first.net, second.net)) in self.pairs else 0)
 
     def minimum_width(self, net):
         return max(self.default['track_width'], self.classes.get(net, {}).get('track_width', 0))
@@ -418,10 +427,10 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
     for index, (bounds, first) in enumerate(shapes):
         if first.net is not None and first.net not in valid_nets:
             report('unknown-net', f'{first.key[1]} 使用了已不存在的网络 {first.net}', first.center, first.key)
-        if first.inside_gap(boundary) + 1e-8 < edge:
+        if first.inside_gap(boundary) + COPPER_TOLERANCE < edge:
             report('board-edge', f'{first.key[1]} 超出板框或距板边不足 {edge:g} mm', first.center, first.key)
         for identity, cutout in cutouts:
-            if first.outside_gap(cutout) + 1e-8 < edge:
+            if first.outside_gap(cutout) + COPPER_TOLERANCE < edge:
                 report('board-cutout', f'{first.key[1]} 与挖槽 {identity} 的距离不足 {edge:g} mm', first.center, first.key, other=identity)
         for identity in keepouts.copper(first):
             kind, name = first.key
@@ -430,7 +439,7 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
             other_bounds, second = shapes[other_index]
             if other_bounds[0] > bounds[2] + rules.maximum_clearance + 1e-8:
                 break
-            clearance = rules.clearance(first.net, second.net)
+            clearance = rules.between(first, second)
             if first.key == second.key or other_bounds[1] > bounds[3] + clearance or bounds[1] > other_bounds[3] + clearance:
                 continue
             if not any(layer in second.layers for layer in first.layers):
@@ -444,7 +453,7 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
             first_key, second_key = sorted((first.key, second.key))
             if gap <= 1e-8:
                 report('short', f'{names} 铜箔相接，网络不同', first.center, first_key, other=second_key)
-            elif gap + 1e-8 < clearance:
+            elif gap + COPPER_TOLERANCE < clearance:
                 report('clearance', f'{names} 间距 {gap:.3f} mm，小于 {clearance:g} mm', first.center, first_key, other=second_key)
 
     fills = fill_pours(board, conductors) if fills is None else fills
@@ -468,16 +477,18 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
     for endpoint, (_, _, net) in pads.items():
         if len(endpoint) == 1 and net in valid_nets:
             independent[net].append(endpoint)
-    airwires = []
+    airwires, unrouted = [], set()
     for net in networks(board):
         members = defaultdict(list)
         for pin in (*map(tuple, net['pins']), *independent[net['name']]):
             if pin not in pads:
+                unrouted.add(net['name'])
                 report('missing-pad', f'{net["name"]} 网络缺少焊盘 {".".join(pin)}')
                 continue
             members[connected.root(pad_key(pin))].append(pin)
         if len(members) < 2:
             continue
+        unrouted.add(net['name'])
         root_keys = list(members)
         candidates = []
         for index, first_root in enumerate(root_keys):
@@ -493,4 +504,6 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
                 airwires.append((first_pin, second_pin))
         pin = next(iter(members.values()))[0]
         report('unrouted', f'{net["name"]} 网络还有 {len(members) - 1} 处未布线', pads[pin][0], pad_key(pin))
+    for message, track in netgroups.length_violations(board, unrouted):
+        report('length-group-delta', message, track['points'][0], ('track', track['id']))
     return issues, airwires

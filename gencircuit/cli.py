@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import sys
 
-from . import __version__, annotation, arrange, arraying, board, bom, exchange, fragments, jump, layout_transfer, library, measurement, network_marks, pad_outline, placement, pours, profile, project, references, region_layout, schematic, schematic_graphics, schematic_masks, schematic_table, search, storage, testpoints, wire_markers
+from . import __version__, annotation, arrange, arraying, board, bom, exchange, fragments, jump, layout_transfer, library, measurement, netgroups, network_marks, pad_outline, placement, pours, profile, project, references, region_layout, routing, schematic, schematic_graphics, schematic_masks, schematic_table, search, storage, testpoints, wire_markers
 from .demo import led_demo
 from .export import write_bom, write_gerber
 from . import reuse
@@ -34,6 +34,9 @@ def parser():
     probes = commands.add_parser('testpoints', help='List PCB test points or preview automatic generation')
     probes.add_argument('project', type=Path)
     probes.add_argument('--query', help='UTF-8 JSON generation options, or - for stdin')
+    route = commands.add_parser('route-preview', help='Preview a PCB route, stretch or length adjustment without writing')
+    route.add_argument('project', type=Path)
+    route.add_argument('--query', required=True, help='UTF-8 JSON route.single, route.pair, route.stretch or route.tune operation, or - for stdin')
     measure = commands.add_parser('measure', help='Measure two PCB coordinates without editing the project')
     measure.add_argument('project', type=Path)
     measure.add_argument('--from', dest='start', nargs=2, type=float, metavar=('X', 'Y'), required=True, help='Start in project millimeters')
@@ -85,6 +88,9 @@ def parser():
     pairs = commands.add_parser('diffpairs', help='List manual and generated differential pairs')
     pairs.add_argument('project', type=Path)
     pairs.add_argument('--view', choices=exchange.TARGETS, default='schematic')
+    groups = commands.add_parser('netgroups', help='List network classes, length groups and measured PCB lengths')
+    groups.add_argument('project', type=Path)
+    groups.add_argument('--view', choices=exchange.TARGETS, default='pcb')
     transfer = commands.add_parser('layout-transfer', help='Preview selected schematic components on the PCB without editing')
     transfer.add_argument('project', type=Path)
     transfer.add_argument('--ref', dest='refs', action='append', required=True, help='Schematic designator; repeat for each component')
@@ -223,7 +229,19 @@ def execute(args):
                       'differential_pairs': {'suffixes': [['_P', '_N'], ['+', '-']], 'marker_operation': 'diffmarker.add',
                                              'set_operation': 'diffpair.set', 'list_command': 'diffpairs',
                                              'manual_fields': ['id', *network_marks.PAIR_FIELDS]},
+                      'network_groups': {'list_command': 'netgroups', 'views': list(exchange.TARGETS),
+                                         'kinds': {kind: {'collection': field, 'set_operation': f'{kind}.set',
+                                                          'fields': ['id', 'name', 'nets', *rules]}
+                                                   for kind, (field, _, _, rules) in netgroups.KINDS.items()},
+                                         'unit': 'mm', 'length_metric': 'cumulative track centerline length',
+                                         'default_max_delta': netgroups.DEFAULT_DELTA,
+                                         'schematic_side': {'field': netgroups.SIDE_FIELD, 'choices': [None, *board.PLACEMENT_SIDES]}},
                       'pcb_width_rules': {'source_operation': 'schematic.pcb_widths', 'fields': list(network_marks.WIDTH_FIELDS)},
+                      'pcb_routing': {'preview_command': 'route-preview', 'pair_operation': 'route.pair', 'tune_operation': 'route.tune',
+                                      'single_operation': 'route.single', 'stretch_operation': 'route.stretch', 'modes': routing.MODES,
+                                      'default_mode': routing.DEFAULT_MODE, 'stretch_indices': 'zero-based segment or vertex',
+                                      'pair_rules': ['diff_width', 'diff_gap'], 'angles': routing.ANGLES, 'corners': routing.CORNERS,
+                                      'tune_defaults': routing.DEFAULT_TUNE, 'unit': 'mm', 'tune_range': 'fraction along a zero-based track segment'},
                      'layout_transfer': {'apply_operation': 'pcb.transfer_layout', 'uid_field': references.UID,
                                          'default_scale': layout_transfer.DEFAULT_SCALE, 'max_components': layout_transfer.MAX_PARTS,
                                          'anchor': 'minimum schematic X and Y mapped to PCB X and Y in mm'},
@@ -324,6 +342,13 @@ def execute(args):
         case 'measure':
             start, end = project.point(args.start, '测量起点'), project.point(args.end, '测量终点')
             return {'revision': document['revision'], **measurement.report(start, end, args.unit)}, 0
+        case 'route-preview':
+            content = sys.stdin.buffer.read() if args.query == '-' else Path(args.query).read_bytes()
+            operation = json.loads(content.decode('utf-8-sig'))
+            result, context = project.plan_routing(document['pcb'], operation, library.Catalog(document['library']))
+            return {'revision': document['revision'], 'mode': result.mode, 'tracks': result.tracks, 'vias': result.vias,
+                    'lengths': {net: {'before': before, 'after': after, 'added': after - before}
+                                for net, (before, after) in result.preview_lengths(context.totals, context.tracks).items()}}, 0
         case 'copy':
             objects = [value.split(':', 1) for value in args.objects]
             return fragments.capture(document, args.view, objects, args.sheet, entry_id=args.entry), 0
@@ -360,6 +385,12 @@ def execute(args):
                 names, generated = {net['name'] for net in nets}, details['pairs']
             return {'revision': document['revision'], 'view': args.view, 'networks': sorted(names),
                     'pairs': network_marks.pair_rows(section, names, generated, pcb=args.view == 'pcb')}, 0
+        case 'netgroups':
+            section = document[args.view]
+            is_pcb = args.view == 'pcb'
+            names = (board.net_names(section) if is_pcb else
+                     {net['name'] for net in schematic.analyze(section, catalog=library.Catalog(document['library']))[0]})
+            return {'revision': document['revision'], 'view': args.view, **netgroups.report(section, names, pcb=is_pcb)}, 0
         case 'layout-transfer':
             rows = layout_transfer.plan(document, args.refs, args.sheet, args.scale)
             if args.at is not None:

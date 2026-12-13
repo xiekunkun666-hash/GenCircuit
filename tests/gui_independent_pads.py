@@ -84,6 +84,7 @@ def run(output=None):
         key(window, KEY.Key_Y, CONTROL)
         assert not editor.airwires
         click_item(window, 'nav-tab-1')
+        click_item(window, 'nav-branch-@nets')
         click_item(window, 'nav-item-TEST')
         assert editor.highlightedNet == 'TEST' and '2 焊盘' in editor.navigatorNets[0]['detail']
         click_item(window, 'clearNet')

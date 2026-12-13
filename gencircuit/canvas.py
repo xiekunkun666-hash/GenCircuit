@@ -5,11 +5,12 @@ from PySide6.QtGui import QColor, QPainter
 from PySide6.QtQuick import QQuickPaintedItem
 from shapely.geometry import Point
 
-from . import arrange, arraying, board, bus, fragments, measurement, paint, profile, project, region_layout, schematic, schematic_graphics, schematic_masks, schematic_table, selection_area, silk, wire_markers
+from . import arrange, arraying, board, bus, fragments, measurement, paint, profile, project, region_layout, routing, schematic, schematic_graphics, schematic_masks, schematic_table, selection_area, silk, wire_markers
 from .editor import GRAPHIC_TOOLS, MM_PER_MIL, PROFILE_OBJECTS, SHAPE_TOOLS, Workbench
 from .geometry import bend, distance, point_segment_distance, project_point, snap, transform
 from .library import BUILTIN, make_pad
 from .pad_outline_tool import DRAW_OUTLINE, EDIT_OUTLINE, PadOutlineTool
+from .route_tool import RouteTool
 from .table_tool import TableTool
 from .workspace import BOARD, SHEET
 
@@ -104,6 +105,8 @@ class DesignCanvas(QQuickPaintedItem):
     transferChanged = Signal()
     signalTextRequested = Signal()
     wireNameRequested = Signal(str, str)
+    diffPairRequested = Signal()
+    routingChanged = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -131,8 +134,9 @@ class DesignCanvas(QQuickPaintedItem):
         self._entry_draft = None
         self._fanout_context = None
         self._fanout_ghosts = ()
-        self._route_net = None
-        self._route_layer = None
+        self._routing = RouteTool(self)
+        self._routing_info = {}
+        self._track_hit = None
         self._fill = None
         self._fill_paths = {}
         self._measure = measurement.Session()
@@ -186,6 +190,10 @@ class DesignCanvas(QQuickPaintedItem):
         self.settings_changed()
 
     def document_changed(self):
+        self._routing.refresh()
+        self._track_hit = None
+        if self._press and self._press[0] == 'stretch-track':
+            self._reset_press()
         valid = {('pcb', ''), *(('schematic', sheet['id']) for sheet in self._editor.sheets)}
         self._viewports = {key: frame for key, frame in self._viewports.items() if key in valid}
         self._fit_sizes = {key: size for key, size in self._fit_sizes.items() if key in valid}
@@ -206,7 +214,8 @@ class DesignCanvas(QQuickPaintedItem):
         if tool in ('silkline', 'silkshape'):
             option = (option, self._editor.silk_layer)
         key = (self._editor.view_key(), tool, option, self._editor.selection_mode)
-        if key != self._key or (self._route_layer and self._route_layer != self._editor.active_layer):
+        route_layer = self._routing.layer
+        if key != self._key or (route_layer and route_layer != self._editor.active_layer):
             if self._key and self._key[1] == 'measure' and tool != 'measure':
                 self._measure.settle()
             self._clear()
@@ -227,7 +236,7 @@ class DesignCanvas(QQuickPaintedItem):
         self._pad_outline.reset()
         self._table.reset()
         self._draft = []
-        self._route_net, self._route_layer = None, None
+        self._routing.clear()
         self._bus_start = self._entry_draft = None
         self._clear_array()
         self._clear_region()
@@ -681,14 +690,14 @@ class DesignCanvas(QQuickPaintedItem):
             return self._extend(endpoint, position), self._entry_draft, terminal and not hit, position if terminal else None
         return [], None, False, hit[2] if hit else position if terminal else None
 
-    def _copper_target(self, at):
+    def _copper_target(self, at, *, include_pours=True):
         pcb, layer = self._editor.doc['pcb'], self._editor.active_layer
         layers = self._editor.copper
-        pads = board.pad_targets(pcb, self._editor.catalog)
+        context = self._routing.context
         margin = min(1.5, 8 / self.viewport()[0])
         nearby = []
         if self._editor.shown_layers['Pads']:
-            for center, pad, net in pads.values():
+            for center, pad, net in self._routing.pads.values():
                 if layer not in board.pad_layers(pad, layers):
                     continue
                 pad = pad.at_layer(layer, layers)
@@ -707,22 +716,21 @@ class DesignCanvas(QQuickPaintedItem):
                 if layer in board.via_layers(via, layers) and separation <= max(margin, via['diameter'] / 2):
                     nearby.append((separation, tuple(via['at']), via['net']))
         if not nearby:
-            for track in pcb['tracks']:
-                if track['layer'] != layer:
+            for shape in context.neighbors((*at, *at), margin):
+                if shape.key[0] != 'track' or layer not in shape.layers:
                     continue
-                for start, end in zip(track['points'], track['points'][1:]):
-                    center = project_point(at, start, end)
-                    separation = distance(at, center)
-                    if separation <= max(margin, track['width'] / 2):
-                        nearby.append((separation, project_point(self._snapped(center), start, end), track['net']))
+                center = project_point(at, shape.start, shape.end)
+                separation = distance(at, center)
+                if separation <= max(margin, shape.radius):
+                    nearby.append((separation, project_point(self._snapped(center), shape.start, shape.end), shape.net))
         if nearby:
             _, position, net = min(nearby, key=lambda entry: entry[0])
             return tuple(round(value, 6) for value in position), net, True
-        if self._editor.shown_layers['Pours'] and self._editor.shown_layers[layer]:
+        if include_pours and self._editor.shown_layers['Pours'] and self._editor.shown_layers[layer]:
             point = Point(at)
             for zone in sorted(pcb['pours'], key=lambda item: -item['priority']):
                 net = zone['net']
-                if zone['layer'] == layer and net is not None and self._route_net in (None, net):
+                if zone['layer'] == layer and net is not None and (not self._routing.single or self._routing.single.net == net):
                     for island in self._editor.fill.get(zone['id'], ()):
                         if island.polygon.covers(point):
                             snapped = self._snapped(at)
@@ -1076,28 +1084,63 @@ class DesignCanvas(QQuickPaintedItem):
             self._clear()
             self.redraw()
 
-    def _extend(self, endpoint, current_at, is_pcb=False):
-        start = self._draft[-1]
-        if not is_pcb:
-            start = schematic.anchor_at(self._editor.schematic_pins(), start)
+    def _extend(self, endpoint, current_at):
+        start = schematic.anchor_at(self._editor.schematic_pins(), self._draft[-1])
         if distance(start, current_at) < 1e-6:
             return self._draft
-        return self._draft + bend(start, current_at, self._editor.route_angle if is_pcb else 90) + [endpoint]
+        return self._draft + bend(start, current_at, 90) + [endpoint]
 
-    def _route_operation(self, points):
-        return {'op': 'track.add', 'net': self._route_net, 'layer': self._route_layer,
-                'points': points, 'width': self._editor.width_for(self._route_net)}
+    @Property('QVariantMap', notify=routingChanged)
+    def routingInfo(self):
+        return self._routing_info
 
-    def _route_block(self, points):
-        keepouts = self._editor.keepouts
-        if not keepouts.regions.get('track'):
-            return None
-        radius = self._editor.width_for(self._route_net) / 2
-        for start, end in zip(points, points[1:]):
-            shape = board.Copper(('track', ''), self._route_net, (self._route_layer,), tuple(start), tuple(end), radius)
-            if (blocked := next(keepouts.copper(shape), None)) is not None:
-                return blocked
-        return None
+    @Slot(result='QVariantMap')
+    def tuningDraft(self):
+        return {**self._routing.settings, 'step': self._routing.step,
+                'corners': [{'id': key, 'name': label} for key, label in routing.CORNERS.items()]}
+
+    @Slot('QVariantMap', result=str)
+    def saveTuning(self, settings):
+        error = self._routing.save_tuning(settings)
+        if not error:
+            self.redraw()
+        return error
+
+    @Slot(int)
+    def nudgeTuning(self, direction):
+        if self._editor.tool in routing.TUNE_TOOLS:
+            self._routing.spacing(direction)
+            self._editor._announce(f'等长间距 W：{self._routing.settings["spacing"]:g} mm')
+            self.redraw()
+
+    @Slot()
+    def reverseRoute(self):
+        if draft := self._routing.single or self._routing.pair:
+            draft.reverse = not draft.reverse
+            self.redraw()
+
+    @Slot(str)
+    def routeToLayer(self, layer):
+        if self._editor.tool in ('route', routing.PAIR_TOOL) and layer in self._editor.copper:
+            self._try_routing(self._routing.insert_vias, self._routing.cursor, layer)
+
+    @Slot()
+    def startStretch(self):
+        if self._editor.view != 'pcb':
+            return
+        self._editor.setTool(routing.STRETCH_TOOL)
+        selected = self._editor.selected
+        if self._routing.stretch is None and selected and selected[0] == 'track' and self._track_hit and self._track_hit[0] == selected[1]:
+            self._routing.stretch = self._routing.stretch_selection(self._track_hit[1], selected[1])
+            self._routing.cursor = self._track_hit[1]
+            self.redraw()
+
+    def _try_routing(self, action, *args):
+        try:
+            action(*args)
+        except project.ProjectError as error:
+            self._editor._announce(str(error), True)
+        self.redraw()
 
     def _graphic(self, points):
         editor = self._editor
@@ -1160,7 +1203,10 @@ class DesignCanvas(QQuickPaintedItem):
 
     @Slot()
     def backPoint(self):
-        if self._table.cellMode:
+        if self._editor.tool in routing.TOOLS:
+            self._routing.back()
+            self.redraw()
+        elif self._table.cellMode:
             self._table.command('clearText')
         elif self._editor.tool == DRAW_OUTLINE:
             self._pad_outline.back()
@@ -1171,6 +1217,9 @@ class DesignCanvas(QQuickPaintedItem):
     @Slot()
     def finish(self):
         kind = self._editor.tool
+        if kind in routing.TOOLS:
+            self._try_routing(self._routing.finish, self._routing.cursor)
+            return
         if kind == DRAW_OUTLINE:
             self._pad_outline.finish()
             return
@@ -1206,8 +1255,6 @@ class DesignCanvas(QQuickPaintedItem):
             done = done or self._editor.wire_merge_pending
         elif kind == 'bus':
             done = self._editor.commit([{'op': 'bus.add', 'name': self._editor.bus_name, 'points': self._draft}], '已画总线')
-        elif kind == 'route':
-            done = self._editor.commit([self._route_operation(self._draft)], '已完成走线')
         elif kind == 'silkline':
             done = self._editor.commit([{'op': 'silkline.add', 'points': self._draft, 'layer': self._editor.silk_layer,
                                          'width': self._editor.silk_width}], '已放置丝印折线')
@@ -1232,7 +1279,7 @@ class DesignCanvas(QQuickPaintedItem):
             self._editor.setTool('select')
         elif self._editor.tool == 'graphic-bezier' and len(self._draft) >= 4:
             self.finish()
-        elif self._draft or self._press:
+        elif self._draft or self._press or self._routing.active:
             self._clear()
             self.redraw()
         elif self._editor.tool != 'select':
@@ -1248,23 +1295,17 @@ class DesignCanvas(QQuickPaintedItem):
         editor = self._editor
         if editor.view != 'pcb':
             return
-        if editor.tool != 'route' or not self._draft or not self._cursor:
+        if editor.tool == routing.PAIR_TOOL or (editor.tool == 'route' and self._routing.single):
+            self.routeToLayer(editor.next_layer)
+        else:
             editor.setTool('via')
-            return
-        position = self._snapped(self.world(self._cursor))
-        points = self._extend(list(position), position, True)
-        operations = [self._route_operation(points)] if len(points) >= 2 else []
-        operations.append({'op': 'via.add', 'at': position, 'net': self._route_net, 'span': editor.new_via_span()})
-        if editor.commit(operations, f'已添加过孔，继续在 {editor.next_layer} 布线'):
-            self._draft = [list(position)]
-            self._route_layer = editor.next_layer
-            editor.setLayer(self._route_layer)
-            self.redraw()
 
     def _click(self, at, modifiers=0):
         editor = self._editor
         tool = editor.tool
-        if tool == 'table':
+        if tool in routing.TOOLS:
+            self._try_routing(self._routing.click, at, bool(modifiers & CONTROL))
+        elif tool == 'table':
             self._table.place(self._snapped(at))
         elif tool == 'measure':
             self._measure.pick(self._measurement_candidates(at))
@@ -1379,26 +1420,6 @@ class DesignCanvas(QQuickPaintedItem):
                 candidates = board.nets_at(editor.doc['pcb'], at, layers, editor.catalog, fills=editor.fill)
                 hit = next(iter(candidates)) if len(candidates) == 1 else None
             editor.assign_pad_net(hit)
-        elif tool == 'route':
-            if not editor.shown_layers[editor.active_layer]:
-                editor.setLayer(editor.active_layer)
-            position, net, terminal = self._copper_target(at)
-            if not self._draft:
-                if net not in editor.pcb_nets():
-                    editor._announce('请从带网络的焊盘或走线开始；刚改完原理图要先更新 PCB', True)
-                    return
-                self._route_net, self._route_layer, self._draft = net, editor.active_layer, [list(position)]
-                editor._announce(f'正在布线：{net} · {editor.active_layer} · {editor.width_for(net):g} mm')
-            elif terminal and net != self._route_net:
-                editor._announce('目标不属于当前网络；请改选焊盘', True)
-            else:
-                draft = self._extend(list(position), position, True)
-                if blocked := self._route_block(draft):
-                    editor._announce(f'走线碰到禁止区域 {blocked}，请绕开', True)
-                    return
-                self._draft = draft
-                if terminal:
-                    self.finish()
         elif tool == 'via':
             position, net, _ = self._copper_target(at)
             if net is None:
@@ -1542,7 +1563,11 @@ class DesignCanvas(QQuickPaintedItem):
                     self.redraw()
                     return
             editor.select(target)
-            if target[0] in ('table', 'graphic', 'short', 'mask', 'track', 'silkshape', 'cutout', 'pour', 'keepout') and not editor.profile_locked(target):
+            if target[0] == 'track':
+                self._track_hit = target[1], at
+                if stretch := self._routing.stretch_selection(at, target[1]):
+                    self._press = ('stretch-track', self._cursor, stretch)
+            if target[0] in ('table', 'graphic', 'short', 'mask', 'silkshape', 'cutout', 'pour', 'keepout') and not editor.profile_locked(target):
                 areas = [area for key, area in self._areas() if key == target]
                 self._press = ('group-move', self._cursor, target, (target,), areas)
             if target[0] in ('part', 'placement', 'via', 'pad', 'text', 'silktext', 'silkline', 'block', 'port', *editor.marker_options) and not editor.profile_locked(target):
@@ -1684,6 +1709,8 @@ class DesignCanvas(QQuickPaintedItem):
             pass
         elif pressed and pressed[0] == 'pad-vertex':
             self._pad_outline.release_vertex()
+        elif pressed and pressed[0] == 'stretch-track' and distance(pressed[1], (x, y)) > 3:
+            self._try_routing(self._routing.apply_stretch, pressed[2], self.world((x, y)))
         elif pressed and pressed[0] == 'drag' and drag:
             kind, identity = pressed[2]
             if kind == 'silkline':
@@ -1855,6 +1882,17 @@ class DesignCanvas(QQuickPaintedItem):
         cursor = self.world(self._cursor) if self._cursor else self.viewport()[1:]
         snapped = self._snapped(cursor)
         measurements = self._measurement_overlay(tool == 'measure', cursor if self._cursor is not None else None) if mode == 'pcb' else None
+        drag_track = (self._press[2] if self._press and self._press[0] == 'stretch-track' and self._cursor is not None
+                      and distance(self._press[1], self._cursor) > 3 else None)
+        routing_info, route_overlay = self._routing.preview(cursor if self._cursor is not None else None, drag_track)
+        if routing_info.get('active') and self._routing.cursor is not None:
+            routing_info['x'], routing_info['y'] = self.screen(self._routing.cursor)
+        selected = editor.selected
+        if mode == 'pcb' and tool == 'select' and editor.selection_mode == 'rect' and self._cursor and selected and selected[0] == 'track':
+            track = editor.item(*selected)
+            if track and (drag_track or (editor.can_pick('track') and track['layer'] == editor.active_layer and editor.shown_layers[track['layer']]
+                                         and any(distance(at, cursor) * self.viewport()[0] <= 7 for at in track['points']))):
+                routing_info['handle'] = True
         if measurements and measurements['hover'] is not None:
             snapped = measurements['hover']
         editor.write_pointer(snapped, self.viewport()[0] / (12 if mode == 'pcb' else 1))
@@ -1993,11 +2031,9 @@ class DesignCanvas(QQuickPaintedItem):
             draft = [*draft, snapped]
         elif tool in ('pad', 'testpoint') and self._cursor is not None:
             pad_ghost = editor.draft_pad(snapped)
-        elif tool in ('route', 'via', 'padpick') and self._cursor is not None:
+        elif tool in ('via', 'padpick') and self._cursor is not None:
             position, net, terminal = self._copper_target(cursor)
             target = position if terminal and net else None
-            if tool == 'route' and draft:
-                draft = self._extend(list(position), position, True)
         elif tool in PROFILE_OBJECTS:
             if draft and self._cursor is not None:
                 outline = self._make_shape(snapped)
@@ -2035,12 +2071,14 @@ class DesignCanvas(QQuickPaintedItem):
                          'fanout_ghosts': self._fanout_ghosts,
                          'nc_ghost': nc, 'short_ghost': short_ghost, 'junction_ghost': junction_ghost, 'net_marker_ghost': net_marker_ghost,
                          'outline': outline, 'measurements': measurements,
-                         'shape_drag': self._shape_drag, 'route_width': editor.width_for(self._route_net),
-                         'route_blocked': tool == 'route' and bool(self._route_block(draft)),
-                         'shape_tool': tool, 'silk': silk_display, 'silk_ghost': silk_ghost}
+                         'shape_drag': self._shape_drag,
+                         'shape_tool': tool, 'silk': silk_display, 'silk_ghost': silk_ghost, 'routing': route_overlay}
         if transfer_info != self._transfer_info:
             self._transfer_info = transfer_info
             self.transferChanged.emit()
+        if routing_info != self._routing_info:
+            self._routing_info = routing_info
+            self.routingChanged.emit()
         self.update()
 
 

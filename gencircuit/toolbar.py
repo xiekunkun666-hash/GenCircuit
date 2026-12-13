@@ -3,10 +3,10 @@ import json
 from .validation import ProjectError, array, mapping
 
 
-KEY = 'editor-toolbar/v9'
+KEY = 'editor-toolbar/v11'
 MASK_TOOLS = ('tool-schematic-testpoint', 'tool-mask')
 NEW_MARKERS = ('tool-short', 'tool-junction', 'tool-power', 'tool-diffmarker')
-LEGACY_KEYS = {'editor-toolbar/v8': (), 'editor-toolbar/v7': (), 'editor-toolbar/v6': (), 'editor-toolbar/v5': ('tool-table',), 'editor-toolbar/v4': ('tool-table', 'tool-shapedpad'),
+LEGACY_KEYS = {'editor-toolbar/v10': ('tool-stretch',), 'editor-toolbar/v9': (), 'editor-toolbar/v8': (), 'editor-toolbar/v7': (), 'editor-toolbar/v6': (), 'editor-toolbar/v5': ('tool-table',), 'editor-toolbar/v4': ('tool-table', 'tool-shapedpad'),
                'editor-toolbar/v3': ('tool-table', 'tool-pad', 'tool-shapedpad'),
                'editor-toolbar/v2': ('tool-table', 'similarButton', 'tool-pad', 'tool-shapedpad'),
                'editor-toolbar/v1': ('tool-table', 'arrayButton', 'similarButton', 'tool-pad', 'tool-shapedpad')}
@@ -23,13 +23,14 @@ ELECTRICAL = ('tool-part', 'tool-wire', 'tool-bus', 'tool-label', 'tool-short', 
 GRAPHICS = ('tool-graphic-polyline', 'tool-graphic-arc', 'tool-junction', 'tool-graphic-bezier', 'tool-diffmarker',
             'tool-graphic-circle', 'tool-graphic-ellipse', 'tool-mask', 'tool-graphic-rect')
 PCB_PLACE = ('tool-via', 'tool-pad', 'tool-shapedpad', 'tool-outline', 'tool-cutout', 'tool-pour', 'tool-keepout', 'tool-silkline', 'tool-silktext', 'tool-measure')
+PCB_ROUTES = ('tool-stretch', 'tool-route-diff', 'tool-tune', 'tool-tune-diff')
 
 DEFAULTS = {
     'schematic': (*FILE, SEPARATOR, 'tool-select', 'tool-pan', *ZOOM, 'rulerButton', 'gridChoice', 'gridButton',
                   SEPARATOR, *ELECTRICAL, *GRAPHICS, 'tool-text', 'tool-graphic-image', 'tool-table',
                   SEPARATOR, 'syncButton', 'tool-block', 'checkButton', 'rotateButton', 'alignButton', 'distributeButton', SPACE, SEPARATOR, 'pdfButton', 'bomButton'),
     'pcb': (*FILE, SEPARATOR, 'pcbPreviewButton', 'tool-select', *ZOOM, 'flipBoardViewButton', 'rulerButton', 'gridChoice', 'unitChoice', 'gridButton',
-            SEPARATOR, *PCB_PLACE, SEPARATOR, 'syncButton', 'checkButton', 'tool-route', 'routeAngle',
+            SEPARATOR, *PCB_PLACE, SEPARATOR, 'syncButton', 'checkButton', 'tool-route', *PCB_ROUTES, 'routeAngle',
             SEPARATOR, 'rotateButton', 'flipButton', 'alignButton', 'distributeButton', 'toolbarRules', 'toolbarPours', SPACE, SEPARATOR, 'gerberButton', 'cplButton', 'bomButton'),
 }
 
@@ -72,7 +73,10 @@ CATALOG = {
     'tool-pour': ('铺铜区域', 'pour', 'E'), 'tool-keepout': ('禁止区域', 'keepout'),
     'tool-silkline': ('线条 / 丝印折线', 'line'), 'tool-silktext': ('丝印文本', 'text', 'T'),
     'tool-measure': ('测量距离', 'measure', 'Alt+M'), 'syncButton': ('从原理图导入变更', 'sync', 'Alt+I'),
-    'checkButton': ('设计检查', 'check', 'F8'), 'tool-route': ('单线布线', 'route', 'X'), 'routeAngle': ('布线角度', 'route'),
+    'checkButton': ('设计检查', 'check', 'F8'), 'tool-route': ('单路布线', 'route', 'X'), 'routeAngle': ('布线角度', 'route'),
+    'tool-stretch': ('拉伸导线', 'stretchRoute', 'Shift+W'),
+    'tool-route-diff': ('差分对布线', 'diffRoute', 'Alt+D'), 'tool-tune': ('等长调节', 'tuneLength', 'Shift+A'),
+    'tool-tune-diff': ('差分对等长调节', 'tunePair'),
     'rotateButton': ('旋转 90°', 'rotate', 'R'), 'flipButton': ('翻到对面层', 'flip'),
     'alignButton': ('对齐', 'align'), 'distributeButton': ('分布', 'distribute'),
     'toolbarRules': ('网络类 / 设计规则', 'rules'), 'toolbarPours': ('铺铜管理器', 'layers'),
@@ -158,12 +162,15 @@ class ToolbarSettings:
                     try:
                         order = validate_order(view, saved[view])
                         candidates = [list(DEFAULTS[view])]
-                        if key in LEGACY_KEYS:
+                        if key in LEGACY_KEYS and view == 'pcb':
                             missing = LEGACY_KEYS[key]
-                            prior = V8_SCHEMATIC if view == 'schematic' else DEFAULTS[view]
+                            candidates.extend([command for command in DEFAULTS[view] if command not in omitted]
+                                              for omitted in (missing, (*missing, *PCB_ROUTES)))
+                        elif key in LEGACY_KEYS and key not in ('editor-toolbar/v9', 'editor-toolbar/v10'):
+                            missing = LEGACY_KEYS[key]
                             omitted = (*NEW_MARKERS, *missing) if key not in ('editor-toolbar/v8', 'editor-toolbar/v7') else missing
-                            candidates.append([command for command in prior if command not in omitted])
-                            if key != 'editor-toolbar/v8' and view == 'schematic':
+                            candidates.append([command for command in V8_SCHEMATIC if command not in omitted])
+                            if key != 'editor-toolbar/v8':
                                 candidates.append([command for command in V7_SCHEMATIC if command not in omitted])
                         if order not in candidates:
                             self.orders[view] = order

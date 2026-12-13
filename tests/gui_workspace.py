@@ -63,6 +63,7 @@ def run(output=None):
     assert editor.activeTool == 'label' and exists(window, 'property-labelText')
     key(window, Qt.Key.Key_Escape)
     click_item(window, 'nav-tab-1')
+    click_item(window, 'nav-branch-@nets')
     click_item(window, 'nav-item-GND')
     assert editor.highlightedNet == 'GND' and canvas.snapshot['net_pins']
     assert 'GND' in canvas.snapshot['net_membership']['wire'].values()

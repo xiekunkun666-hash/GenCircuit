@@ -2,7 +2,7 @@ from dataclasses import dataclass
 import fnmatch
 import re
 
-from . import arrange, board, bus, fragments, library, project, references, schematic, schematic_graphics, schematic_masks
+from . import arrange, board, bus, fragments, library, netgroups, project, references, schematic, schematic_graphics, schematic_masks
 from .validation import ProjectError, array, identifier, lookup, mapping, number, unique
 
 
@@ -20,9 +20,9 @@ FIELDS = {'ref': '位号', 'id': '对象 ID', 'symbol': '器件', 'value': '数�
           'text': '文字', 'size': '字高', 'type': '图形类型', 'style': '线型', 'width': '线宽', 'color': '线色', 'fill': '填充色',
           'side': '面别', 'layer': '层', 'span': '起止层', 'diameter': '外径', 'drill': '孔径', 'priority': '优先级',
           'locked': '锁定', 'shape': '形状', 'layers': '适用层', 'pin': '编号', 'electrical': '电气类型', 'link': '关联文档',
-          'in_bom': '加入 BOM', 'to_pcb': '转到 PCB', 'enabled': '启用屏蔽'}
+          'in_bom': '加入 BOM', 'to_pcb': '转到 PCB', 'enabled': '启用屏蔽', netgroups.SIDE_FIELD: 'PCB 面别'}
 KIND_FIELDS = {
-    'part': ('ref', 'symbol', 'value', 'footprint', 'rotation', 'in_bom', 'to_pcb'), 'wire': ('id', 'net'), 'label': ('id', 'name'),
+    'part': ('ref', 'symbol', 'value', 'footprint', 'rotation', 'in_bom', 'to_pcb', netgroups.SIDE_FIELD), 'wire': ('id', 'net'), 'label': ('id', 'name'),
     'port': ('id', 'name', 'direction', 'rotation'), 'connector': ('id', 'name', 'direction', 'rotation'),
     'power': ('id', 'name', 'net', 'style', 'rotation'), 'diffmarker': ('id', 'name', 'net', 'rotation'),
     'bus': ('id', 'name'), 'busentry': ('id', 'bus', 'member', 'net'), 'block': ('id', 'child', 'name'),
@@ -37,7 +37,7 @@ KIND_FIELDS = {
     'pad': ('id', 'ref', 'pin', 'net', 'layers', 'shape', 'drill'),
 }
 EDITABLE = {
-    'part': ('value', 'footprint', 'rotation', *schematic_masks.PART_FIELDS), 'label': ('name',), 'port': ('name', 'direction', 'rotation'),
+    'part': ('value', 'footprint', 'rotation', *schematic_masks.PART_FIELDS, netgroups.SIDE_FIELD), 'label': ('name',), 'port': ('name', 'direction', 'rotation'),
     'connector': ('name', 'direction', 'rotation'), 'text': ('text', 'size', 'rotation'),
     'graphic': ('width', 'style', 'color', 'fill'), 'mask': ('enabled', 'width', 'style', 'color', 'fill'), 'bus': ('name',),
     'placement': ('side', 'rotation'), 'track': ('layer', 'width'), 'via': ('diameter', 'drill'),
@@ -117,6 +117,8 @@ def property_value(key, value):
         raise ProjectError(f'{FIELDS[key]}须为 true 或 false')
     if key == 'fill' and value in ('', None):
         return None
+    if key == netgroups.SIDE_FIELD:
+        return None if value in ('', None) else project.lookup(value, {side: side for side in board.PLACEMENT_SIDES}, FIELDS[key])
     if key not in NUMERIC:
         return as_text(value, FIELDS[key], allow_empty=True)
     if isinstance(value, str):
@@ -456,6 +458,8 @@ def editable_fields(kind, items):
 
 
 def stored_property(item, key):
+    if key == netgroups.SIDE_FIELD:
+        return item.get(key)
     return item.get(key, True) if key in schematic_masks.PART_FIELDS else item[key]
 
 

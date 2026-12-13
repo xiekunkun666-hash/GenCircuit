@@ -1,0 +1,46 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op": "project.rename", "name": "双面信号与网络规则样板"},
+    {"op": "sheet.update", "id": "P1", "name": "双面信号接口"},
+    {"op": "library.symbol.add", "id": "SenseSymbol", "name": "信号端子", "prefix": "J", "pins": [
+      {"number": "1", "at": [-32, 0]}
+    ], "graphics": [{"type": "rect", "start": [-16, -8], "end": [13, 8]}]},
+    {"op": "library.footprint.add", "id": "SensePad", "name": "偏心贴片端子", "pads": [
+      {"number": "1", "at": [1, 0], "size": [1.4, 1.1], "shape": "rect"}
+    ], "graphics": [{"type": "line", "start": [-1.1, -0.7], "end": [-1.1, 0.7], "width": 0.16}]},
+    {"op": "library.device.add", "id": "SenseDevice", "name": "贴片信号端子", "symbol": "SenseSymbol", "footprint": "SensePad", "value": "SMD"},
+    {"op": "part.add", "ref": "J1", "symbol": "SenseDevice", "at": [-150, -50], "rotation": 180},
+    {"op": "part.add", "ref": "J2", "symbol": "SenseDevice", "at": [150, -50], "pcb_side": "bottom"},
+    {"op": "part.add", "ref": "J3", "symbol": "SenseDevice", "at": [-150, 35], "rotation": 180},
+    {"op": "part.add", "ref": "J4", "symbol": "SenseDevice", "at": [150, 35], "pcb_side": "bottom"},
+    {"op": "part.add", "ref": "TP1", "symbol": "testpoint", "at": [0, 108]},
+    {"op": "wire.add", "id": "Positive", "points": [{"pin": ["J1", "1"]}, {"pin": ["J2", "1"]}]},
+    {"op": "wire.add", "id": "Negative", "points": [{"pin": ["J3", "1"]}, {"pin": ["J4", "1"]}]},
+    {"op": "label.add", "id": "PositiveNet", "name": "DATA_P", "anchor": [-89, -50]},
+    {"op": "label.add", "id": "NegativeNet", "name": "DATA_N", "anchor": [-89, 35]},
+    {"op": "diffmarker.add", "anchor": [15, -50]},
+    {"op": "diffmarker.add", "anchor": [15, 35]},
+    {"op": "power.add", "style": "gnd", "anchor": {"pin": ["TP1", "1"]}},
+    {"op": "schematic.pcb_widths", "widths": {"track_width": 0.2, "route_width": 0.26, "max_track_width": 0.7}},
+    {"op": "netclass.set", "view": "schematic", "groups": [
+      {"id": "Class1", "name": "信号规则", "nets": ["DATA_P", "DATA_N"], "track_width": 0.36, "clearance": 0.42, "via_diameter": 0.8, "via_drill": 0.35}
+    ]},
+    {"op": "lengthgroup.set", "view": "schematic", "groups": [
+      {"id": "Length1", "name": "数据线等长", "nets": ["DATA_P", "DATA_N"], "max_delta": 0.15}
+    ]},
+    {"op": "pcb.sync", "include_rules": true},
+    {"op": "netclass.add", "id": "BoardGround", "name": "板上地线", "nets": ["GND"], "track_width": 0.45},
+    {"op": "pcb.place", "ref": "J1", "at": [7, 10]},
+    {"op": "pcb.place", "ref": "J2", "at": [43, 10]},
+    {"op": "pcb.place", "ref": "J3", "at": [7, 18]},
+    {"op": "pcb.place", "ref": "J4", "at": [43, 18]},
+    {"op": "pcb.place", "ref": "TP1", "at": [24, 27]},
+    {"op": "track.add", "id": "TopP", "net": "DATA_P", "layer": "F.Cu", "points": [[8, 10], [32, 10]]},
+    {"op": "track.add", "id": "TopN", "net": "DATA_N", "layer": "F.Cu", "points": [[8, 18], [32, 18]]},
+    {"op": "track.add", "id": "BottomP", "net": "DATA_P", "layer": "B.Cu", "points": [[32, 10], [42, 10]]},
+    {"op": "track.add", "id": "BottomN", "net": "DATA_N", "layer": "B.Cu", "points": [[32, 18], [42, 18]]},
+    {"op": "via.add", "id": "ViaP", "net": "DATA_P", "at": [32, 10]},
+    {"op": "via.add", "id": "ViaN", "net": "DATA_N", "at": [32, 18]}
+  ]
+}

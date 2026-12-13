@@ -99,6 +99,7 @@ def run(output=None):
         enter_text(window, 'netclassWidth', '0.62')
         enter_text(window, 'netclassClearance', '0.32')
         click_item(window, 'netclass-net-GND')
+        click_item(window, 'netclassAddMembers')
         click_item(window, 'netclassApply')
         assert editor.doc['pcb']['net_classes'] == [
             {'id': 'Class1', 'name': 'GROUND', 'nets': ['GND'], 'track_width': 0.62,

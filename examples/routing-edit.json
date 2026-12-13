@@ -1,0 +1,19 @@
+{
+  "base_revision": 2,
+  "ops": [
+    {"op": "project.rename", "name": "绕障与成对拉伸样板"},
+    {"op": "track.remove", "id": "TopP"},
+    {"op": "track.remove", "id": "TopN"},
+    {"op": "track.remove", "id": "BottomP"},
+    {"op": "track.remove", "id": "BottomN"},
+    {"op": "via.remove", "id": "ViaP"},
+    {"op": "via.remove", "id": "ViaN"},
+    {"op": "pcb.rules", "rules": {"diff_width": 0.38, "diff_gap": 0.45}},
+    {"op": "keepout.add", "id": "PairFence", "layers": ["F.Cu"], "blocks": ["track"], "shape": {"type": "rect", "bounds": [17, 13, 20, 15]}},
+    {"op": "route.pair", "pair": "Sch391a771db999e1dbd6fa0fed", "layer": "F.Cu", "start": [[8, 10], [8, 18]], "steps": [{"at": [32, 14], "layer": "B.Cu"}], "end": [[42, 10], [42, 18]], "mode": "walk"},
+    {"op": "route.stretch", "track": "T1", "segment": 4, "mate": {"track": "T2", "segment": 4}, "offset": [0, -1.5]},
+    {"op": "pad.add", "id": "ReturnPad", "at": [42, 27], "shape": "circle", "size": [1.8, 1.8], "drill": 0, "net": "GND"},
+    {"op": "keepout.add", "id": "GroundFence", "layers": ["F.Cu"], "blocks": ["track"], "shape": {"type": "rect", "bounds": [29, 26, 34, 28]}},
+    {"op": "route.single", "net": "GND", "layer": "F.Cu", "start": [24, 27], "steps": [[42, 27]], "mode": "walk"}
+  ]
+}

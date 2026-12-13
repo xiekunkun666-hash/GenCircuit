@@ -48,13 +48,13 @@ Rectangle {
     function metrics(key, density) {
         switch (key) {
         case "space": return 0
-        case "divider": return [13, 10, 6][density]
-        case "gridChoice": return [74, 61, 47][density]
-        case "unitChoice": return [58, 52, 44][density]
-        case "routeAngle": return [81, 68, 52][density]
-        case "pcbPreviewButton": return [52, 44, 35][density]
+        case "divider": return [13, 10, boardMode ? 3 : 4][density]
+        case "gridChoice": return [74, 61, 44][density]
+        case "unitChoice": return [58, 52, 38][density]
+        case "routeAngle": return [81, 68, 40][density]
+        case "pcbPreviewButton": return [52, 44, 32][density]
         case "tool-power": return [42, 36, 31][density]
-        case "checkButton": return [45, 39, 33][density]
+        case "checkButton": return [45, 39, boardMode ? 30 : 33][density]
         case "gerberButton": return [79, 65, 22][density]
         case "cplButton": return [62, 52, 22][density]
         case "pdfButton": return [62, 55, 45][density]

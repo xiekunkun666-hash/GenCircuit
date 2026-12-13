@@ -18,6 +18,7 @@ Dialog {
     property bool stale: false
     property bool applying: false
     property string failure: ""
+    readonly property var ruleKinds: ["netclass", "diffpair", "lengthgroup", "width"]
     readonly property var selectedKeys: Object.keys(selected)
     readonly property var visibleRows: report.rows.filter(row => {
         const query = filter.text.trim().toLocaleLowerCase()
@@ -87,11 +88,11 @@ Dialog {
     function buildListing() {
         const groups = new Map()
         for (const row of visibleRows) {
-            const key = row[grouping]
+            const key = grouping === "subject" && ruleKinds.includes(row.kind) ? row.action : row[grouping]
             if (!groups.has(key)) groups.set(key, [])
             groups.get(key).push(row)
         }
-        const order = ["添加元件", "修改属性", "修改网络", "设计规则", "差分对", "移除元件", "电气错误"]
+        const order = ["添加元件", "修改属性", "翻面", "修改网络", "设计规则", "网络类", "差分对", "等长网络组", "移除元件", "电气错误"]
         const headers = Array.from(groups.keys()).sort((left, right) => grouping === "action" ? order.indexOf(left) - order.indexOf(right) : left.localeCompare(right))
         const result = []
         for (const key of headers) {
@@ -188,6 +189,13 @@ Dialog {
                 onClicked: dialog.grouping = "subject"
             }
             Item { Layout.fillWidth: true }
+            FindCheck {
+                id: includeRules
+                objectName: "syncIncludeRules"
+                visible: dialog.forward; enabled: !dialog.report.blocked && !dialog.stale
+                text: "包含设计规则"
+                onClicked: dialog.refresh(true)
+            }
             TextField {
                 id: filter
                 objectName: "syncFilter"
@@ -255,10 +263,14 @@ Dialog {
                                 }
                             }
                             Item { visible: entry.headerRow; Layout.fillWidth: true }
-                            Cell { visible: !entry.headerRow; Layout.preferredWidth: 105; text: entry.modelData.action || ""; color: entry.modelData.allowed ? tones.muted : tones.warning }
+                            Cell {
+                                visible: !entry.headerRow; Layout.preferredWidth: 105
+                                text: ["netclass", "lengthgroup"].includes(entry.modelData.kind) ? entry.modelData.detail : entry.modelData.action || ""
+                                color: entry.modelData.allowed ? tones.muted : tones.warning
+                            }
                             Cell {
                                 visible: !entry.headerRow; Layout.preferredWidth: 166
-                                text: entry.headerRow ? "" : entry.modelData.subject + (entry.modelData.detail ? " · " + entry.modelData.detail : "")
+                                text: entry.headerRow ? "" : entry.modelData.subject + (entry.modelData.detail && !["netclass", "lengthgroup"].includes(entry.modelData.kind) ? " · " + entry.modelData.detail : "")
                                 font.weight: Font.Medium
                             }
                             Cell {
@@ -295,13 +307,6 @@ Dialog {
 
         RowLayout {
             Layout.fillWidth: true; spacing: 8
-            FindCheck {
-                id: includeRules
-                objectName: "syncIncludeRules"
-                visible: dialog.forward; enabled: !dialog.report.blocked && !dialog.stale
-                text: "包含设计规则"
-                onClicked: dialog.refresh(true)
-            }
             FindCheck {
                 id: updateTracks
                 objectName: "syncUpdateTracks"

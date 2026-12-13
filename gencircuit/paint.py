@@ -22,6 +22,7 @@ ACCENT = '#a2ccff'
 EDGE = '#ca91fc'
 KEEPOUT = '#e1a96c'
 BLOCKED = '#ff8793'
+ROUTING_COLORS = ('#73ceff', '#598aff')
 
 
 def pen(color, width, dashed=False):
@@ -1039,7 +1040,34 @@ def draw_silk(painter, scene, pixel):
             circle(painter, scene['draft'][0], pixel * 2.5, ACCENT)
 
 
+def draw_routing(painter, overlay, pixel):
+    plan, blocked = overlay['plan'], overlay['blocked']
+    color = BLOCKED if blocked else ROUTING_COLORS[0]
+    if overlay['tuning']:
+        path(painter, overlay['anchors'], BLOCKED if blocked else '#64738a', pixel * 1.15, dashed=True)
+    if plan:
+        nets = list(dict.fromkeys(track['net'] for track in plan.tracks))
+        for track in plan.tracks:
+            tint = BLOCKED if blocked else ROUTING_COLORS[nets.index(track['net']) % len(ROUTING_COLORS)]
+            width = max(track['width'], pixel * 1.6)
+            path(painter, track['points'], '#263b59', width + pixel * 2.2)
+            path(painter, track['points'], tint, width, dashed=blocked)
+        for via in plan.vias:
+            circle(painter, via['at'], max(via['diameter'] / 2, pixel * 3.5), '#192941', color, pixel * 1.4)
+            circle(painter, via['at'], max(via['drill'] / 2, pixel * 1.4), color)
+    for track in overlay['reachable']:
+        width = max(track['width'], pixel * 1.6)
+        path(painter, track['points'], '#263b59', width + pixel * 2.2)
+        path(painter, track['points'], ROUTING_COLORS[0], width)
+    if overlay['stop'] is not None:
+        circle(painter, overlay['stop'], pixel * 4.2, '#192941', BLOCKED, pixel * 1.4)
+    for at in overlay['anchors']:
+        circle(painter, at, pixel * 4.3, None, color, pixel * 1.35)
+
+
 def draw_pcb(painter, scene, pixel, outlines):
+    route = scene.get('routing')
+    replacements = {item.get('id') for item in route['plan'].tracks} if route and route['plan'] and not route['blocked'] else set()
     pcb = scene['doc']['pcb']
     show, selection, primary = scene['layers'], scene['selections'], scene['selection']
     copper = scene['copper']
@@ -1080,7 +1108,7 @@ def draw_pcb(painter, scene, pixel, outlines):
                     if primary == target and not zone.get('locked', False):
                         handles(painter, outline, pixel)
         for track in pcb['tracks']:
-            if track['layer'] == layer:
+            if track['layer'] == layer and track['id'] not in replacements:
                 chosen = ('track', track['id']) in selection
                 if chosen or (net and net == track['net']):
                     path(painter, track['points'], TEXT if chosen else ACCENT, max(pixel * 3, track['width'] + pixel * 3))
@@ -1173,9 +1201,8 @@ def draw_pcb(painter, scene, pixel, outlines):
         pad = library.make_pad(draft_pad)
         draw_pad(painter, pad.at, pad, pixel, True, x_direction=x_direction, ghost=True)
         painter.restore()
-    if scene['shape_tool'] == 'route':
-        path(painter, scene['draft'], BLOCKED if scene['route_blocked'] else board.layer_color(active),
-             max(scene['route_width'], pixel * 1.75), dashed=True)
+    if overlay := scene.get('routing'):
+        draw_routing(painter, overlay, pixel)
     if overlay := scene.get('pad_outline'):
         draw_pad_outline(painter, overlay, pixel)
 

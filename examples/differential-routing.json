@@ -1,0 +1,17 @@
+{
+  "base_revision": 2,
+  "ops": [
+    {"op": "project.rename", "name": "差分布线与蛇形等长样板"},
+    {"op": "track.remove", "id": "TopP"},
+    {"op": "track.remove", "id": "TopN"},
+    {"op": "track.remove", "id": "BottomP"},
+    {"op": "track.remove", "id": "BottomN"},
+    {"op": "via.remove", "id": "ViaP"},
+    {"op": "via.remove", "id": "ViaN"},
+    {"op": "pcb.rules", "rules": {"diff_width": 0.38, "diff_gap": 0.45}},
+    {"op": "route.pair", "pair": "Sch391a771db999e1dbd6fa0fed", "layer": "F.Cu",
+     "start": [[8, 10], [8, 18]], "steps": [{"at": [32, 14], "layer": "B.Cu"}], "end": [[42, 10], [42, 18]]},
+    {"op": "route.tune", "track": "T1", "segment": 1, "range": [0.1, 0.9], "side": -1, "add": 4,
+     "mate": {"track": "T2", "segment": 1}, "corner": "round"}
+  ]
+}

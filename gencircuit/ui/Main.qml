@@ -21,6 +21,10 @@ ApplicationWindow {
     readonly property bool designMode: !homeMode && !emptyMode && !libraryMode && !previewMode
     readonly property bool splitMode: !homeMode && backend.documentLayout.multiple
     readonly property bool measureMode: boardMode && backend.activeTool === "measure"
+    readonly property bool pairRouteMode: boardMode && backend.activeTool === "route-diff"
+    readonly property bool copperRouteMode: boardMode && ["route", "route-diff"].includes(backend.activeTool)
+    readonly property bool stretchMode: boardMode && backend.activeTool === "stretch"
+    readonly property bool tuningMode: boardMode && ["tune", "tune-diff"].includes(backend.activeTool)
     readonly property bool arrayMode: designMode && backend.activeTool === "array"
     readonly property bool regionMode: boardMode && backend.activeTool === "region"
     readonly property Theme colors: theme
@@ -217,7 +221,7 @@ ApplicationWindow {
         return waiting
     }
     function startArrangementKeys() {
-        if (boardMode && backend.activeTool === "route") { surface.insertVia(); return }
+        if (boardMode && ["route", "route-diff"].includes(backend.activeTool)) { surface.insertVia(); return }
         arrangementStage = 1
         arrangementTool = backend.activeTool
         arrangementTimer.restart()
@@ -297,7 +301,8 @@ ApplicationWindow {
         if (tool === "array" && !arrayAction.enabled) return
         if (tool === "region" && (!boardMode || !backend.canPlaceInRegion)) return
         pendingAlignment = ""
-        backend.setTool(tool)
+        if (tool === "stretch") surface.startStretch()
+        else backend.setTool(tool)
         if (tool === "select") backend.setSelectionMode("rect")
         if (tool === "part") { bottomDock.showParts(); showBottom("library", false) }
         else if (bottomPage === "library") docks.dismiss("library")
@@ -465,7 +470,12 @@ ApplicationWindow {
     }
     function openRules() {
         switchView("pcb")
-        netClassDialog.open()
+        boardRulesDialog.open()
+    }
+    function openNetGroup(kind, identity) {
+        const view = boardMode ? "pcb" : "schematic"
+        if (kind === "diffpair") diffPairDialog.begin(view, identity)
+        else netGroupDialog.begin(view, kind, identity)
     }
     function openPours() {
         switchView("pcb")
@@ -660,10 +670,21 @@ ApplicationWindow {
     Shortcut { sequence: "N"; enabled: surface.activeFocus && (!root.boardMode || jumpPanel.visible); onActivated: if (jumpPanel.visible) jumpPanel.step(1); else root.pickTool("noconnect") }
     Shortcut {
         sequence: "T"; enabled: root.canvasFocused && (root.arrangementStage === 2 || surface.activeFocus)
-        onActivated: if (root.arrangementStage === 2) root.arrangeWindows("grid"); else { root.resetArrangementKeys(); root.pickTool(root.boardMode ? "silktext" : "text") }
+        onActivated: {
+            if (root.arrangementStage === 2) root.arrangeWindows("grid")
+            else if (root.copperRouteMode) surface.routeToLayer("F.Cu")
+            else { root.resetArrangementKeys(); root.pickTool(root.boardMode ? "silktext" : "text") }
+        }
     }
     Shortcut { sequence: "F2"; enabled: surface.activeFocus && !root.boardMode; onActivated: if (surface.tableTool.cellMode) surface.tableTool.startEdit(); else sheetNameDialog.begin(backend.currentSheet) }
     Shortcut { sequence: "X"; enabled: surface.activeFocus && root.boardMode; onActivated: root.pickTool("route") }
+    Shortcut { sequence: "Shift+W"; enabled: surface.activeFocus && root.boardMode; onActivated: root.pickTool("stretch") }
+    Shortcut { sequence: "Alt+D"; enabled: surface.activeFocus && root.boardMode; onActivated: root.pickTool("route-diff") }
+    Shortcut { sequence: "Shift+A"; enabled: surface.activeFocus && root.boardMode; onActivated: root.pickTool("tune") }
+    Shortcut { sequence: "Space"; enabled: surface.activeFocus && root.copperRouteMode; onActivated: surface.reverseRoute() }
+    Shortcut { sequence: "B"; enabled: surface.activeFocus && root.copperRouteMode; onActivated: surface.routeToLayer("B.Cu") }
+    Shortcut { sequence: "Num++"; enabled: surface.activeFocus && root.tuningMode; onActivated: surface.nudgeTuning(1) }
+    Shortcut { sequence: "Num+-"; enabled: surface.activeFocus && root.tuningMode; onActivated: surface.nudgeTuning(-1) }
     Shortcut { sequence: "Ctrl+Shift+X"; enabled: surface.activeFocus && transferLayoutAction.enabled; onActivated: transferLayoutAction.trigger() }
     Shortcut { sequence: "Shift+P"; enabled: surface.activeFocus && root.boardMode && backend.canPlaceInRegion; onActivated: root.pickTool("region") }
     Shortcut {
@@ -1038,15 +1059,19 @@ ApplicationWindow {
             MenuItem { objectName: "syncReverseMenu"; action: syncBackAction; visible: root.designMode; height: visible ? implicitHeight : 0 }
             ModeItem { objectName: "reusePcbLayoutMenu"; text: "从复用模板更新布局布线…"; boardOnly: true; onTriggered: reuseDialog.begin("layout", "") }
             MenuSeparator { visible: root.designMode; height: visible ? implicitHeight : 0 }
-            ModeItem { objectName: "schematicSettingsMenu"; text: "工程设置…"; onTriggered: sheetScopeDialog.open() }
+            ModeItem { objectName: "boardRulesMenu"; text: "设计规则…"; boardOnly: true; onTriggered: root.openRules() }
             MenuItem { objectName: "checkDesignMenu"; action: checkAction }
             MenuItem { objectName: "designatorMenu"; text: "分配位号…"; visible: root.designMode; height: visible ? implicitHeight : 0; onTriggered: designatorDialog.begin(root.bomGrouping) }
             ModeItem { objectName: "schematicPcbWidthsMenu"; text: "PCB 设计规则…"; visible: root.designMode && !root.boardMode; height: visible ? implicitHeight : 0; onTriggered: schematicWidthsDialog.open() }
             MenuItem { objectName: "crossProbeMenu"; text: "交叉定位"; enabled: !root.libraryMode && backend.probeLabel !== ""; onTriggered: { backend.crossProbe(); surface.forceActiveFocus() } }
             ArrangementItem { objectName: "transferLayoutMenu"; action: transferLayoutAction; chord: "Ctrl+Shift+X"; visible: root.designMode && !root.boardMode; height: visible ? implicitHeight : 0 }
+            MenuSeparator { visible: root.designMode; height: visible ? implicitHeight : 0 }
+            MenuItem { objectName: "netClassManagerMenu"; text: "网络类管理器…"; visible: root.designMode; height: visible ? implicitHeight : 0; onTriggered: root.openNetGroup("netclass", "") }
+            MenuItem { objectName: "diffPairManagerMenu"; text: "差分对管理器…"; visible: root.designMode; height: visible ? implicitHeight : 0; onTriggered: root.openNetGroup("diffpair", "") }
+            MenuItem { objectName: "lengthGroupManagerMenu"; text: "等长网络组管理器…"; visible: root.designMode; height: visible ? implicitHeight : 0; onTriggered: root.openNetGroup("lengthgroup", "") }
+            MenuSeparator { visible: root.designMode; height: visible ? implicitHeight : 0 }
             ModeItem { text: "图层管理器…"; boardOnly: true; onTriggered: root.openStackup() }
-            ModeItem { text: "网络类管理器 / 设计规则…"; boardOnly: true; onTriggered: root.openRules() }
-            MenuItem { objectName: "diffPairManagerMenu"; text: "差分对管理器…"; visible: root.designMode; height: visible ? implicitHeight : 0; onTriggered: diffPairDialog.begin(root.boardMode ? "pcb" : "schematic") }
+            ModeItem { objectName: "schematicSettingsMenu"; text: "工程设置…"; onTriggered: sheetScopeDialog.open() }
         }
         Menu {
             id: layoutMenu
@@ -1070,11 +1095,26 @@ ApplicationWindow {
         Menu {
             id: routingMenu
             title: "布线"
-            MenuItem { text: "单线布线"; onTriggered: root.pickTool("route") }
-            MenuItem { text: "放置过孔 / 换层"; onTriggered: { surface.forceActiveFocus(); surface.insertVia() } }
+            delegate: MenuItem { objectName: subMenu ? subMenu.objectName + "Entry" : "" }
+            MenuItem { objectName: "routeSingleMenu"; text: "单路布线"; onTriggered: root.pickTool("route") }
+            MenuItem { objectName: "routeStretchMenu"; text: "拉伸导线"; onTriggered: root.pickTool("stretch") }
+            MenuItem { objectName: "routePairMenu"; text: "差分对布线"; onTriggered: root.pickTool("route-diff") }
+            MenuItem { objectName: "tuneSingleMenu"; text: "等长调节"; onTriggered: root.pickTool("tune") }
+            MenuItem { objectName: "tunePairMenu"; text: "差分对等长调节"; onTriggered: root.pickTool("tune-diff") }
             MenuSeparator {}
-            MenuItem { text: "切到顶层铜"; onTriggered: backend.setLayer("F.Cu") }
-            MenuItem { text: "切到底层铜"; onTriggered: backend.setLayer("B.Cu") }
+            RoutingModeMenu { objectName: "routeModeMenu"; selectedMode: backend.routeMode; onRequested: mode => { backend.setRouteMode(mode); root.focusCanvas() } }
+            Menu {
+                objectName: "routeAngleMenu"
+                title: "布线角度"
+                MenuItem { text: "线条 45°"; checkable: true; checked: backend.angleChoice === 0; onTriggered: backend.setAngleChoice(0) }
+                MenuItem { text: "线条 90°"; checkable: true; checked: backend.angleChoice === 1; onTriggered: backend.setAngleChoice(1) }
+                MenuItem { text: "任意角度"; checkable: true; checked: backend.angleChoice === 2; onTriggered: backend.setAngleChoice(2) }
+            }
+            MenuItem { objectName: "routeWidthRulesMenu"; text: "布线宽度…"; onTriggered: boardRulesDialog.open() }
+            MenuSeparator {}
+            MenuItem { text: "放置过孔 / 换层"; onTriggered: { surface.forceActiveFocus(); surface.insertVia() } }
+            MenuItem { text: "切到顶层铜"; onTriggered: if (root.copperRouteMode) surface.routeToLayer("F.Cu"); else backend.setLayer("F.Cu") }
+            MenuItem { text: "切到底层铜"; onTriggered: if (root.copperRouteMode) surface.routeToLayer("B.Cu"); else backend.setLayer("B.Cu") }
         }
         Menu {
             id: toolsMenu
@@ -1278,6 +1318,7 @@ ApplicationWindow {
                         focus: true
                         onSignalTextRequested: signalDialog.begin("text")
                         onWireNameRequested: (kind, identity) => wireNameDialog.begin(kind, identity)
+                        onDiffPairRequested: diffPairDialog.begin("pcb", "")
                         Connections {
                             target: surface.padOutline
                             function onConfigureRequested(data) { shapedPadDialog.begin(surface.padOutline, data) }
@@ -1285,6 +1326,7 @@ ApplicationWindow {
                         }
                         Keys.onTabPressed: event => {
                             if (surface.tableTool.cellMode) surface.tableTool.step("next")
+                            else if (root.tuningMode) tuningSettings.begin(backend.activeTool === "tune-diff")
                             else if (backend.activeTool === "port") portPlacementDialog.open()
                             else if (backend.activeTool === "wire") wireNameDialog.begin("wire", "")
                             else if (backend.activeTool === "part-shield") partShieldDialog.begin()
@@ -1311,6 +1353,7 @@ ApplicationWindow {
                                          surface.tableTool.cursorKind === "row" ? Qt.SizeVerCursor : surface.tableTool.cursorKind === "column" ? Qt.SizeHorCursor :
                                          surface.tableTool.cursorKind === "diagonal-back" ? Qt.SizeFDiagCursor : surface.tableTool.cursorKind === "diagonal-forward" ? Qt.SizeBDiagCursor :
                                          ["pick-row", "pick-column"].includes(surface.tableTool.cursorKind) ? Qt.PointingHandCursor : surface.tableTool.cursorKind === "move" ? Qt.SizeAllCursor :
+                                         surface.routingInfo.handle ? Qt.SizeAllCursor :
                                          backend.activeTool === "select" && ["rect", "toggle"].includes(backend.selectionMode) ? Qt.ArrowCursor : Qt.CrossCursor
                             onPressed: mouse => {
                                 surface.forceActiveFocus()
@@ -1321,6 +1364,13 @@ ApplicationWindow {
                                 }
                                 if (mouse.button === Qt.RightButton && root.measureMode) {
                                     measureMenu.popup(surface, mouse.x, mouse.y)
+                                    return
+                                }
+                                if (mouse.button === Qt.RightButton && (root.tuningMode || root.copperRouteMode || root.stretchMode)) {
+                                    surface.move(mouse.x, mouse.y, mouse.modifiers)
+                                    if (mouse.modifiers & Qt.ControlModifier) surface.finish()
+                                    else if (root.tuningMode) tuningContext.popup(surface, mouse.x, mouse.y)
+                                    else routeContext.popup(surface, mouse.x, mouse.y)
                                     return
                                 }
                                 const context = mouse.button === Qt.RightButton ? surface.schematicContext(mouse.x, mouse.y) : ""
@@ -1401,6 +1451,7 @@ ApplicationWindow {
                             }
                         }
                         PadOutlineHint { outlineTool: surface.padOutline; mode: backend.activeTool }
+                        RoutingHint { info: surface.routingInfo; tones: theme }
                         JumpPanel {
                             id: jumpPanel
                             anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 10
@@ -1524,6 +1575,7 @@ ApplicationWindow {
                         onNameRequested: sheet => sheet ? sheetNameDialog.begin(sheet) : root.newSheet()
                         onRemoveRequested: sheet => { removeSheetDialog.entry = sheet; removeSheetDialog.open() }
                         onNetNameRequested: name => pcbNetDialog.begin(name, false)
+                        onGroupRequested: (kind, identity) => root.openNetGroup(kind, identity)
                         onBlockRequested: sheet => { root.switchView("schematic"); backend.useBlock(sheet); surface.forceActiveFocus() }
                         onFocusRequested: { if (!root.designMode) root.switchView(backend.mode); else surface.forceActiveFocus() }
                     }
@@ -1590,7 +1642,7 @@ ApplicationWindow {
                 anchors.fill: parent
                 backend: root.backend
                 onStackupRequested: root.openStackup()
-                onRulesRequested: root.openRules()
+                onRulesRequested: root.openNetGroup("netclass", "")
                 onPoursRequested: root.openPours()
                 onFocusRequested: surface.forceActiveFocus()
             }
@@ -1704,6 +1756,24 @@ ApplicationWindow {
             onTriggered: surface.clearMeasurements()
         }
         MenuItem { text: "退出测量"; onTriggered: root.stopMeasurement() }
+    }
+    Menu {
+        id: tuningContext
+        objectName: "tuningContext"
+        onClosed: if (!tuningSettings.visible) surface.forceActiveFocus()
+        MenuItem { objectName: "tuningSettingsMenu"; text: "等长调节设置…"; onTriggered: tuningSettings.begin(backend.activeTool === "tune-diff") }
+        MenuItem { text: "应用调节"; enabled: !!surface.routingInfo.ready; onTriggered: surface.finish() }
+        MenuItem { text: "取消"; onTriggered: surface.cancel() }
+    }
+    Menu {
+        id: routeContext
+        objectName: "routeContext"
+        delegate: MenuItem { objectName: subMenu ? subMenu.objectName + "Entry" : "" }
+        onClosed: surface.forceActiveFocus()
+        MenuItem { objectName: "routeContextFinish"; text: root.stretchMode ? "应用拉伸" : "完成布线"; enabled: !!surface.routingInfo.ready; onTriggered: surface.finish() }
+        MenuItem { text: root.pairRouteMode ? "成对换层" : "放过孔 / 换层"; visible: root.copperRouteMode; height: visible ? implicitHeight : 0; enabled: !!surface.routingInfo.active; onTriggered: surface.insertVia() }
+        RoutingModeMenu { objectName: "routeContextMode"; selectedMode: backend.routeMode; onRequested: mode => backend.setRouteMode(mode) }
+        MenuItem { text: "取消"; onTriggered: surface.cancel() }
     }
     Menu {
         id: connectorMenu
@@ -2079,6 +2149,7 @@ ApplicationWindow {
     }
     WireNameDialog { id: wireNameDialog; backend: root.backend; onClosed: root.resumeCanvas() }
     DiffPairDialog { id: diffPairDialog; backend: root.backend; anchors.centerIn: parent; onClosed: root.resumeCanvas() }
+    NetGroupDialog { id: netGroupDialog; backend: root.backend; onClosed: root.resumeCanvas() }
     SchematicWidthsDialog { id: schematicWidthsDialog; backend: root.backend; onClosed: root.resumeCanvas() }
     SyncDialog {
         id: syncDialog
@@ -2160,7 +2231,8 @@ ApplicationWindow {
         onRejected: root.resumeCanvas()
     }
     StackupDialog { id: stackupDialog; anchors.centerIn: parent; backend: root.backend; onClosed: surface.forceActiveFocus() }
-    BoardRulesDialog { id: netClassDialog; anchors.centerIn: parent; backend: root.backend; theme: root.colors; onClosed: surface.forceActiveFocus() }
+    BoardRulesDialog { id: boardRulesDialog; anchors.centerIn: parent; backend: root.backend; theme: root.colors; onClosed: root.resumeCanvas() }
+    TuningDialog { id: tuningSettings; design: surface; tones: theme; onClosed: root.resumeCanvas() }
     BoardPoursDialog { id: pourManager; x: 66; y: 98; backend: root.backend; theme: root.colors; onClosed: surface.forceActiveFocus() }
     KeepoutLayersDialog { id: keepoutLayersDialog; anchors.centerIn: parent; backend: root.backend; theme: root.colors; onClosed: surface.forceActiveFocus() }
     Dialog {
@@ -2172,7 +2244,7 @@ ApplicationWindow {
         standardButtons: Dialog.Close
         onClosed: root.focusCanvas()
         contentItem: SmallText {
-            text: "Ctrl+A  全选    Ctrl+C／X／V  复制／剪切／粘贴\nShift+点击  加选    Ctrl+拖动  复制\nCtrl+F  查找    Ctrl+Shift+F  查找相似对象\nJ  跳转    P／N  上一个／下一个    F8  设计检查\nF  适应全部（原理图）／翻转板子（PCB）\nHome  PCB 适应全部    Shift+F  放置器件／2D 预览切换板面\nV、W、H／V／T／M  水平／垂直／平铺／合并\nAlt+W  导线    Alt+B  总线    Tab  放置端口参数\nAlt+N  网络标签    Shift+L  跨页标识    Alt+J  连接点\nAlt+L  折线    Alt+A  圆弧    Alt+Z  贝塞尔\nAlt+R/C/E  矩形／圆形／椭形    Ctrl+双击  跳转关联框图\nN  非连接    Alt+T  文本    F2  重命名\nCtrl+Shift+X  原理图 → PCB 布局传递\nX  PCB 布线    V  过孔 / 换层    E  铺铜\nAlt+M  PCB 测量距离    Shift+C  清除测量\nShift+P  PCB 元件区域分布\nCtrl+Shift+G  对齐网格    Ctrl+Shift+L  左对齐\nR  旋转    Delete  删除    Enter  确认预览 / 结束绘制\nEsc  取消    中键  平移    滚轮  缩放"
+            text: "Ctrl+A  全选    Ctrl+C／X／V  复制／剪切／粘贴\nShift+点击  加选    Ctrl+拖动  复制\nCtrl+F  查找    Ctrl+Shift+F  查找相似对象\nJ  跳转    P／N  上一个／下一个    F8  设计检查\nF  适应全部（原理图）／翻转板子（PCB）\nHome  PCB 适应全部    Shift+F  放置器件／2D 预览切换板面\nV、W、H／V／T／M  水平／垂直／平铺／合并\nAlt+W  导线    Alt+B  总线    Tab  放置端口参数\nAlt+N  网络标签    Shift+L  跨页标识    Alt+J  连接点\nAlt+L  折线    Alt+A  圆弧    Alt+Z  贝塞尔\nAlt+R/C/E  矩形／圆形／椭形    Ctrl+双击  跳转关联框图\nN  非连接    Alt+T  文本    F2  重命名\nCtrl+Shift+X  原理图 → PCB 布局传递\nX  单路布线    Alt+D  差分对布线    Shift+A  等长调节\n差分布线：空格 换走向    T/B 顶/底层    V  换层\n等长调节：Tab 设置    小键盘 +/− 微调间距    E  铺铜\nAlt+M  PCB 测量距离    Shift+C  清除测量\nShift+P  PCB 元件区域分布\nCtrl+Shift+G  对齐网格    Ctrl+Shift+L  左对齐\nR  旋转    Delete  删除    Enter  确认预览 / 结束绘制\nEsc  取消    中键  平移    滚轮  缩放"
             lineHeight: 1.4
         }
     }

@@ -76,3 +76,29 @@ class ToolbarConfigTests(unittest.TestCase):
                                                       'tool-graphic-polyline', 'tool-graphic-arc'])
             start = order.index('tool-graphic-ellipse')
             self.assertEqual(order[start:start + 3], ['tool-graphic-ellipse', 'tool-mask', 'tool-graphic-rect'])
+
+    def test_v9_pcb_defaults_gain_routes_without_overwriting_custom_toolbars(self):
+        with tempfile.TemporaryDirectory() as folder:
+            settings = QSettings(str(Path(folder) / 'v9.ini'), QSettings.Format.IniFormat)
+            custom_schematic = ['fileSave', 'tool-wire', 'tool-table']
+            legacy_board = [entry for entry in toolbar.DEFAULTS['pcb'] if entry not in toolbar.PCB_ROUTES]
+            settings.setValue('editor-toolbar/v9', json.dumps({'pcb': legacy_board, 'schematic': custom_schematic}))
+            migrated = toolbar.ToolbarSettings(settings).orders
+            self.assertEqual(migrated['schematic'], custom_schematic)
+            index = migrated['pcb'].index('tool-route')
+            self.assertEqual(migrated['pcb'][index:index + len(toolbar.PCB_ROUTES) + 2], ['tool-route', *toolbar.PCB_ROUTES, 'routeAngle'])
+            custom_board = ['fileOpen', 'tool-route', 'tool-measure']
+            settings.setValue('editor-toolbar/v9', json.dumps({'pcb': custom_board}))
+            self.assertEqual(toolbar.ToolbarSettings(settings).orders['pcb'], custom_board)
+
+    def test_v10_default_inserts_stretch_between_single_and_pair(self):
+        with tempfile.TemporaryDirectory() as folder:
+            settings = QSettings(str(Path(folder) / 'v10.ini'), QSettings.Format.IniFormat)
+            default = [key for key in toolbar.DEFAULTS['pcb'] if key != 'tool-stretch']
+            settings.setValue('editor-toolbar/v10', json.dumps({'pcb': default}))
+            order = toolbar.ToolbarSettings(settings).orders['pcb']
+            index = order.index('tool-route')
+            self.assertEqual(order[index:index + 3], ['tool-route', 'tool-stretch', 'tool-route-diff'])
+            custom = ['fileSave', 'tool-route', 'tool-route-diff', 'gerberButton']
+            settings.setValue('editor-toolbar/v10', json.dumps({'pcb': custom}))
+            self.assertEqual(toolbar.ToolbarSettings(settings).orders['pcb'], custom)

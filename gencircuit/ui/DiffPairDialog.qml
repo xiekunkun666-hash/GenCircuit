@@ -41,12 +41,13 @@ Dialog {
     palette.highlightedText: "white"
     Theme { id: tones }
 
-    function begin(targetView) {
+    function begin(targetView, identity) {
         view = targetView
         search.clear()
         clearFeedback()
-        refresh("")
+        refresh(identity || "")
         open()
+        if (identity === "@new") addPair()
     }
 
     function refresh(preferredId) {

@@ -4,13 +4,14 @@ import hashlib
 import io
 import json
 
-from . import board, library, network_marks, profile, project, references, schematic, storage
+from . import board, library, netgroups, network_marks, profile, project, references, schematic, storage
 from .validation import ProjectError, array, lookup, unique
 
 
 TARGETS = {'pcb': 'PCB', 'schematic': '原理图'}
 ACTIONS = {'add': '添加元件', 'remove': '移除元件', 'ref': '修改属性', 'device': '修改属性',
-           'value': '修改属性', 'net': '修改网络', 'erc': '电气错误', 'diffpair': '差分对', 'width': '设计规则'}
+           'value': '修改属性', 'side': '翻面', 'net': '修改网络', 'erc': '电气错误', 'diffpair': '差分对', 'width': '设计规则',
+           **{kind: label for kind, (_, label, *_) in netgroups.KINDS.items()}}
 PROPERTIES = {'ref': '位号', 'device': '器件 / 封装', 'value': '数值 / 型号'}
 UID = references.UID
 PENDING = references.PENDING
@@ -65,6 +66,18 @@ def net_renames(before, after):
             if (old := existing.get(frozenset(pins))) is not None and old != name}
 
 
+def schematic_network_state(diagram, catalog):
+    shorts, wires = {}, {}
+    nets = schematic.analyze(diagram, catalog=catalog, short_aliases=shorts, wire_data=wires)[0]
+    identities = {part['ref']: part[UID] for part in schematic.all_parts(diagram)}
+    return pins_by_name(nets, identities), {**shorts, **wires['aliases']}
+
+
+def follow_schematic_groups(diagram, catalog, before):
+    after, aliases = schematic_network_state(diagram, catalog)
+    netgroups.follow_schematic(diagram, set(after.values()), {**net_renames(before, after), **aliases})
+
+
 def automatic(name):
     return name is not None and name.startswith('N$') and '/' not in name
 
@@ -94,6 +107,8 @@ class Transfer:
         wire_data = {}
         nets, issues, _ = schematic.analyze(self.diagram, catalog=self.catalog, short_aliases=self.short_aliases, wire_data=wire_data)
         self.aliases = {**self.short_aliases, **wire_data['aliases']}
+        self.schematic_names = {net['name'] for net in nets}
+        self.to_groups = {}
         self.from_pairs = {pair['id']: pair for pair in self.layout.get('diff_pairs', []) if 'source' in pair}
         self.to_pairs = {}
         if include_rules:
@@ -136,7 +151,8 @@ class Transfer:
             before, after = target.get(identity), source.get(identity)
             shielded = identity in self.shielded
             if before is None:
-                self.add(('add', identity), after['ref'], '', references.display(after), detail='元件',
+                side = board.PLACEMENT_SIDES.get(after.get(netgroups.SIDE_FIELD), '') if forward else ''
+                self.add(('add', identity), after['ref'], '', references.display(after), detail=f'元件 · {side}' if side else '元件',
                          reason='' if forward else '原理图已屏蔽此元件' if shielded else 'PCB 独有的元件不能添加到原理图')
             elif after is None:
                 self.add(('remove', identity), before['ref'], references.display(before), '', detail='元件 · 原理图已屏蔽' if shielded else '元件',
@@ -172,6 +188,8 @@ class Transfer:
                      detail=PROPERTIES['device'], reason=reason)
         if 'value' in after and before.get('value') != after['value']:
             self.add(('value', identity), subject, before.get('value', ''), after['value'], detail=PROPERTIES['value'])
+        if self.target == 'pcb' and (side := after.get(netgroups.SIDE_FIELD)) and side != before['side']:
+            self.add(('side', identity), subject, board.PLACEMENT_SIDES[before['side']], board.PLACEMENT_SIDES[side], detail='PCB 面别')
 
     def compare_rules(self, names):
         def summary(pair):
@@ -190,13 +208,62 @@ class Transfer:
             change = '同步' if old and new else '添加' if new else '移除'
             self.add(('diffpair', identity), pair['name'], summary(old), summary(new),
                      detail=f'{change} / {origin}', reason=reason, focus={})
+        self.compare_groups(names)
         if widths := self.diagram.get('pcb_widths'):
             previous = self.layout['rules']
             if any(previous.get(key) != value for key, value in widths.items()):
                 def width_text(settings):
                     return ' / '.join(f'{settings[key]:g}' if key in settings else '—' for key in network_marks.WIDTH_FIELDS) + ' mm'
 
-                self.add(('width', 'routing'), '导线线宽', width_text(previous), width_text(widths), detail='最小 / 默认 / 最大', focus={})
+                adjusted = {key[1] for key, row in self.rows.items() if key[0] == 'netclass' and row['allowed']}
+                desired = self.to_groups['netclass']
+                remaining = [group for group in self.layout['net_classes'] if group['id'] not in adjusted]
+                remaining.extend(desired[identity] for identity in adjusted if identity in desired)
+                conflict = next((group['name'] for group in remaining if group['track_width'] > widths['max_track_width']), '')
+                reason = f'PCB 网络类 {conflict} 的最小线宽超过新的最大线宽' if conflict else ''
+                self.add(('width', 'routing'), '导线线宽', width_text(previous), width_text(widths),
+                         detail='最小 / 默认 / 最大', reason=reason, focus={})
+
+    def compare_groups(self, names):
+        renames, merges = project.allowed_net_changes(self.layout, *self.net_name_changes(self.from_schematic))
+        maximum = self.layout['rules'].get('max_track_width', 20)
+        proposed_maximum = self.diagram.get('pcb_widths', {}).get('max_track_width', maximum)
+        if any('source' not in group and group['track_width'] > proposed_maximum for group in self.layout['net_classes']):
+            proposed_maximum = maximum
+        forward_names = set(self.from_schematic.values())
+        for kind, (field, label, *_) in netgroups.KINDS.items():
+            stored = self.layout.get(field, ())
+            old = {group['id']: {**group, 'nets': sorted(group['nets'])} for group in stored if 'source' in group}
+            desired = [netgroups.transfer(group, kind, self.schematic_names, self.aliases) for group in self.diagram.get(field, ())]
+            new = self.to_groups[kind] = {group['id']: group for group in desired}
+            manual = [group for group in netgroups.remapped(stored, sorted(names), renames, merges) if 'source' not in group]
+            claimed = netgroups.owners(manual)
+            local_ids = {group['id'] for group in manual}
+            local_names = {group['name'].casefold() for group in manual}
+            incoming = defaultdict(list)
+            for group in desired:
+                for net in group['nets']:
+                    incoming[net].append(group['name'])
+            for identity in sorted(old.keys() | new.keys()):
+                before, after = old.get(identity), new.get(identity)
+                if before == after:
+                    continue
+                group = after or before
+                reason = ''
+                if after:
+                    if missing := set(after['nets']) - forward_names:
+                        reason = f'找不到可转到 PCB 的网络 {"、".join(sorted(missing))}'
+                    elif identity in local_ids or after['name'].casefold() in local_names:
+                        reason = f'目标板有重名或相同 ID 的手工{label}'
+                    elif occupied := next((net for net in after['nets'] if net in claimed), ''):
+                        reason = f'{occupied} 已加入 PCB 手工{label} {claimed[occupied]["name"]}'
+                    elif repeated := next((net for net in after['nets'] if len(incoming[net]) > 1), ''):
+                        reason = f'{repeated} 合并后同时属于原理图分组 {"、".join(incoming[repeated])}'
+                    elif kind == 'netclass' and after['track_width'] > max(maximum, proposed_maximum):
+                        reason = '网络类的最小线宽超过 PCB 最大线宽'
+                change = '更新' if before and after else '添加' if after else '移除'
+                self.add((kind, identity), group['name'], netgroups.summary(before, kind), netgroups.summary(after, kind),
+                         detail=f'{change}{label}', reason=reason, focus={})
 
     def device_text(self, symbol, item):
         return f'{symbol} / {item["footprint"]}' if symbol else item['footprint']
@@ -266,6 +333,8 @@ class Transfer:
                 active[identity].update(symbol=part['symbol'], footprint=part['footprint'])
             elif kind == 'value':
                 active[identity]['value'] = self.parts[identity]['value']
+            elif kind == 'side':
+                active[identity]['side'] = self.parts[identity][netgroups.SIDE_FIELD]
         pins = {key: name for key, name in pins.items() if key[0] not in removed}
         if add:
             self.place_new(active, add)
@@ -278,20 +347,23 @@ class Transfer:
                 raise ProjectError(f'{ref} 仍有旧焊盘网络，请同时勾选旧网络的移除项')
             groups[name].append([ref, pad])
         nets = [{'name': name, 'pins': sorted(members)} for name, members in sorted(groups.items())]
+        renames, merges = self.net_name_changes(pins)
+        project.reassign_net_references(self.layout, renames, nets, update_copper=update_track_nets, merges=merges)
+        self.layout.update(placements=list(active.values()), nets=nets)
+        self.apply_rules(keys)
+
+    def net_name_changes(self, pins):
         before = pin_groups(self.from_board)
         copper_names = {item['net'] for item in project.copper_records(self.layout)} if self.aliases else set()
         merges = {old: target for old, members in before.items()
                   if (target := self.aliases.get(old)) and all(pins.get(pin) == target for pin in members)
                   and (all(pins.get(pin) == target for pin in before[target]) if target in before else target not in copper_names)}
-        project.reassign_net_references(self.layout, net_renames(self.from_board, pins), nets,
-                                        update_copper=update_track_nets, merges=merges)
-        self.layout.update(placements=list(active.values()), nets=nets)
-        self.apply_rules(keys)
+        return net_renames(self.from_board, pins), merges
 
     def apply_rules(self, keys):
         changed = {identity for kind, identity, *_ in keys if kind == 'diffpair'}
+        names = board.net_names(self.layout)
         if changed:
-            names = board.net_names(self.layout)
             selected = [self.to_pairs[key] for key in sorted(changed) if key in self.to_pairs]
             for pair in selected:
                 if missing := network_marks.pair_nets(pair) - names:
@@ -299,6 +371,22 @@ class Transfer:
             self.layout['diff_pairs'] = [pair for pair in self.layout.get('diff_pairs', []) if pair['id'] not in changed] + selected
         if ('width', 'routing') in keys:
             self.layout['rules'].update(self.diagram['pcb_widths'])
+        maximum = self.layout['rules'].get('max_track_width', 20)
+        for kind, (field, label, *_) in netgroups.KINDS.items():
+            changed = {identity for row_kind, identity, *_ in keys if row_kind == kind}
+            if not changed:
+                continue
+            incoming = self.to_groups[kind]
+            selected = [incoming[key] for key in sorted(changed) if key in incoming]
+            for group in selected:
+                if missing := set(group['nets']) - names:
+                    raise ProjectError(f'请同时勾选{label} {group["name"]} 的网络变更：{"、".join(sorted(missing))}')
+            groups = [group for group in self.layout.get(field, ()) if group['id'] not in changed] + selected
+            try:
+                netgroups.validate(groups, kind, names=names, max_width=maximum, allow_source=True)
+            except ProjectError as error:
+                raise ProjectError(f'{error}，请同时勾选相关规则变更或调整 PCB 分组') from error
+            self.layout[field] = groups
 
     def place_new(self, active, add):
         layers = board.copper_layers(self.layout)
@@ -308,8 +396,9 @@ class Transfer:
         cutouts = [profile.Boundary(cutout['shape']) for cutout in self.layout['cutouts']]
         keepouts = board.Keepouts(self.layout, self.catalog)
         for part in add:
-            at = project.arrange(part['footprint'], self.layout, occupied, outer, cutouts, keepouts, self.catalog)
-            place = {UID: part[UID], **references.component(part), 'at': at, 'rotation': 0, 'side': 'top'}
+            side = part.get(netgroups.SIDE_FIELD, 'top')
+            at = project.arrange(part['footprint'], self.layout, occupied, outer, cutouts, keepouts, self.catalog, side=side)
+            place = {UID: part[UID], **references.component(part), 'at': at, 'rotation': 0, 'side': side}
             active[part[UID]] = place
             occupied.append(board.footprint_bounds(place, self.catalog, layers))
 

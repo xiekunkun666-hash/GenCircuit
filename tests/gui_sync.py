@@ -2,7 +2,7 @@ import csv
 from pathlib import Path
 import tempfile
 
-from PySide6.QtCore import QCoreApplication, QObject, Qt, QUrl, qInstallMessageHandler
+from PySide6.QtCore import QCoreApplication, QMetaObject, QObject, Qt, QUrl, qInstallMessageHandler
 from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
 from PySide6.QtTest import QTest
 
@@ -111,9 +111,22 @@ def run(output=None):
         assert chooser.property('visible')
         file_window = next((candidate for candidate in app.topLevelWindows() if isinstance(candidate, QQuickWindow)
                             and candidate.isVisible() and candidate.title() == '导出变更报告'), window)
-        type_text(file_window, 'fileNameTextField', 'changes.csv', True)
-        assert QTest.qWaitForWindowActive(window, 3000)
-        QTest.qWait(180)
+        try:
+            type_text(file_window, 'fileNameTextField', 'changes.csv')
+            entry = find_item(file_window, 'fileNameTextField')
+            assert entry.property('text') == 'changes.csv', entry.property('text')
+            entry.forceActiveFocus()
+            key(file_window, Qt.Key.Key_Return)
+            for _ in range(25):
+                if not chooser.property('visible') and (folder / 'changes.csv').is_file():
+                    break
+                QTest.qWait(100)
+            assert not chooser.property('visible'), (chooser.property('selectedFile'), notes)
+        finally:
+            if chooser.property('visible'):
+                QMetaObject.invokeMethod(chooser, 'close')
+        window.requestActivate()
+        assert QTest.qWaitForWindowActive(window, 3000), notes
         dialog = window.findChild(QObject, 'syncDialog')
         assert (folder / 'changes.csv').is_file(), (chooser.property('selectedFile'), editor.notice, dialog.property('failure'), notes)
         with (folder / 'changes.csv').open(encoding='utf-8-sig', newline='') as stream:
