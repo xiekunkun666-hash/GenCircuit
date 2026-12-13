@@ -1,4 +1,4 @@
-from . import references, schematic
+from . import library, references, schematic
 from .validation import ProjectError, array, lookup, unique
 
 
@@ -19,8 +19,15 @@ def key_for(part, fields):
     return tuple(part[field] for field in fields)
 
 
-def grouped_rows(document, group_by=None):
-    parts = sorted(schematic.all_parts(document['schematic']), key=lambda item: item['ref'])
+def included_parts(document, catalog=None):
+    catalog = library.Catalog(document['library']) if catalog is None else catalog
+    return schematic.active_parts(document['schematic'], catalog, purpose='in_bom')
+
+
+def grouped_rows(document, group_by=None, *, require_assigned=False):
+    parts = sorted(included_parts(document), key=lambda item: item['ref'])
+    if require_assigned:
+        references.require_assigned(parts)
     groups = {}
     for part in parts:
         key = (part['ref'],) if group_by is None else key_for(part, group_by)

@@ -6,8 +6,9 @@ from shapely.strtree import STRtree
 
 from . import pours, profile
 from .geometry import Groups, distance, point_segment_distance, segment_distance, transform
-from .library import BUILTIN, make_pad
+from .library import BUILTIN, PAD_STACK_LAYERS, extent, make_pad
 from .profile import Boundary
+from .validation import ProjectError
 
 OUTER_LAYERS = ('F.Cu', 'B.Cu')
 PLACEMENT_SIDES = {'top': '顶面', 'bottom': '底面'}
@@ -16,8 +17,16 @@ LAYER_COUNTS = tuple(range(2, 33, 2))
 COPPER_COLORS = {'F.Cu': '#ff6478', 'B.Cu': '#57a6ff'}
 INNER_COLORS = ('#bc8dff', '#eeb064', '#8ca5ff', '#e994cc', '#e5ce72', '#ec967f', '#9a97ef', '#83c3ff')
 DEFAULT_RULES = {'clearance': 0.2, 'edge_clearance': 0.25, 'track_width': 0.2, 'via_ring': 0.15}
+OPTIONAL_RULES = ('route_width', 'max_track_width')
 DEFAULT_VIA = {'diameter': 0.65, 'drill': 0.3}
 KEEPOUT_BLOCKS = {'track': '走线', 'via': '过孔', 'pour': '铺铜', 'placement': '元件', 'pad': '焊盘'}
+
+
+def validate_width_limits(rules):
+    minimum = rules['track_width']
+    maximum = rules.get('max_track_width', 20)
+    if not minimum <= rules.get('route_width', minimum) <= maximum:
+        raise ProjectError('线宽必须满足：最小值 ≤ 默认值 ≤ 最大值')
 
 
 class CopperRules:
@@ -36,7 +45,10 @@ class CopperRules:
 
     def route_width(self, net):
         width = self.minimum_width(net)
-        return width if net in self.classes else max(0.3, width)
+        return max(width, self.default.get('route_width', min(0.3, self.maximum_width()))) if net not in self.classes else width
+
+    def maximum_width(self):
+        return self.default.get('max_track_width', 20)
 
     def via_size(self, net, drill=None):
         group = self.classes.get(net, {})
@@ -102,6 +114,17 @@ def pad_layers(pad, layers):
     return layers if pad.drill else pad.layers
 
 
+def visible_copper_layer(layers, shown, active):
+    if active in layers and shown.get(active):
+        return active
+    return next((layer for layer in layers if shown.get(layer)), None)
+
+
+def visible_pad(pad, stack, shown, active):
+    layer = visible_copper_layer(pad_layers(pad, stack), shown, active)
+    return None if layer is None else pad.at_layer(layer, stack)
+
+
 def via_layers(via, layers):
     start, end = sorted(layers.index(layer) for layer in via['span'])
     return layers[start:end + 1]
@@ -161,10 +184,29 @@ class Copper:
 
 def pad_shape(at, pad, key=('', ''), net=None, layers=OUTER_LAYERS, connection='inherit'):
     points = pad.core_points(at)
-    corners = points if len(points) == 4 else ()
+    corners = points if len(points) >= 3 else ()
     start, end = (tuple(at), tuple(at)) if corners else (points[0], points[-1])
     return Copper(key, net, pad_layers(pad, layers), start, end, pad.radius, pad.drill, corners,
                   pad.drill_points(at) if pad.slot else None, connection)
+
+
+def pad_shapes(at, pad, key=('', ''), net=None, layers=OUTER_LAYERS, connection='inherit'):
+    if pad.layer_shapes is None:
+        yield pad_shape(at, pad, key, net, layers, connection)
+        return
+    grouped = {}
+    for layer in layers:
+        geometry = pad.at_layer(layer, layers)
+        _, matching = grouped.setdefault((geometry.shape, geometry.size, geometry.corner), (geometry, []))
+        matching.append(layer)
+    for geometry, matching in grouped.values():
+        yield pad_shape(at, geometry, key, net, tuple(matching), connection)
+
+
+def pad_bounds(at, pad, layers=PAD_STACK_LAYERS):
+    if pad.layer_shapes is None:
+        return pad.bounds(at)
+    return extent([shape.limits for shape in pad_shapes(at, pad, layers=layers)], pad.bounds(at))
 
 
 def hit_pad(point, at, pad, tolerance):
@@ -189,11 +231,11 @@ def body_bounds(place, footprint):
     return profile.edge_bounds(placed_point(place, footprint.body[:2]), placed_point(place, footprint.body[2:]))
 
 
-def footprint_bounds(place, catalog=BUILTIN):
+def footprint_bounds(place, catalog=BUILTIN, layers=PAD_STACK_LAYERS):
     footprint = catalog.footprints[place['footprint']]
     left, top, right, bottom = body_bounds(place, footprint)
     for at, pad in placed_pads(place, footprint):
-        pad_left, pad_top, pad_right, pad_bottom = pad.bounds(at)
+        pad_left, pad_top, pad_right, pad_bottom = pad_bounds(at, pad, layers)
         left, top = min(left, pad_left), min(top, pad_top)
         right, bottom = max(right, pad_right), max(bottom, pad_bottom)
     return left, top, right, bottom
@@ -220,6 +262,13 @@ def pad_targets(layout, catalog=BUILTIN, placements=None, independent=None):
     return targets
 
 
+def independent_pad_bounds(layout):
+    stack = copper_layers(layout)
+    for item in layout['pads']:
+        pad = make_pad(item)
+        yield pad_bounds(pad.at, pad, stack)
+
+
 def pad_key(endpoint):
     return 'pad', '.'.join(endpoint)
 
@@ -234,8 +283,8 @@ def copper_shapes(board, catalog=BUILTIN):
     layers = copper_layers(board)
     connections = {item['id']: item['connection'] for item in board.get('pads', ())}
     for endpoint, (at, pad, net) in pad_targets(board, catalog).items():
-        yield pad_shape(at, pad, pad_key(endpoint), net, layers,
-                        connections[endpoint[0]] if len(endpoint) == 1 else 'inherit')
+        yield from pad_shapes(at, pad, pad_key(endpoint), net, layers,
+                              connections[endpoint[0]] if len(endpoint) == 1 else 'inherit')
     for via in board['vias']:
         at = tuple(via['at'])
         yield Copper(('via', via['id']), via['net'], via_layers(via, layers), at, at, via['diameter'] / 2, via['drill'])
@@ -293,9 +342,9 @@ class Keepouts:
         body = Boundary(profile.rectangle(body_bounds(place, footprint)))
         hits = {identity for identity, geometry in self.for_layers('placement', (component_layer(place),)) if geometry.overlaps(body)}
         for at, pad in placed_pads(place, footprint):
-            copper = pad_shape(at, pad, layers=layers)
-            hits.update(identity for identity, geometry in self.for_layers('placement', copper.layers)
-                        if copper.outside_gap(geometry) <= profile.EPS)
+            for copper in pad_shapes(at, pad, layers=layers):
+                hits.update(identity for identity, geometry in self.for_layers('placement', copper.layers)
+                            if copper.outside_gap(geometry) <= profile.EPS)
         return sorted(hits)
 
 
@@ -340,16 +389,21 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
 
     if current_nets is not None and current_nets != board['nets']:
         report('netlist-outdated', '原理图网络有变化，请先更新 PCB')
-    names = rules.net_names
+    valid_nets = rules.net_names
     boundary = Boundary(board['outline'])
     cutouts = [(cutout['id'], Boundary(cutout['shape'])) for cutout in board['cutouts']]
     for track in board['tracks']:
         track_min = rules.minimum_width(track['net'])
         if track['width'] + profile.EPS < track_min:
             report('track-width', f"{track['id']} 线宽小于 {track_min:g} mm", track['points'][0], ('track', track['id']))
+        if track['width'] - profile.EPS > rules.maximum_width():
+            report('track-width-max', f"{track['id']} 线宽大于 {rules.maximum_width():g} mm", track['points'][0], ('track', track['id']))
     for via in board['vias']:
         if (via['diameter'] - via['drill']) / 2 + 1e-8 < rules.default['via_ring']:
             report('via-ring', f"{via['id']} 过孔环宽不足", via['at'], ('via', via['id']))
+    for pad in board['pads']:
+        if pad.get('testpoint') and pad['drill'] and (min(pad['size']) - pad['drill']) / 2 + 1e-8 < rules.default['via_ring']:
+            report('testpoint-ring', f"{pad['number']} 测试点环宽不足", pad['at'], ('pad', pad['id']))
 
     conductors = list(copper_shapes(board, catalog))
     shapes = sorted(((shape.limits, shape) for shape in conductors), key=lambda item: item[0][0])
@@ -362,7 +416,7 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
                    ('placement', place['ref']), other=identity)
     edge = rules.default['edge_clearance']
     for index, (bounds, first) in enumerate(shapes):
-        if first.net is not None and first.net not in names:
+        if first.net is not None and first.net not in valid_nets:
             report('unknown-net', f'{first.key[1]} 使用了已不存在的网络 {first.net}', first.center, first.key)
         if first.inside_gap(boundary) + 1e-8 < edge:
             report('board-edge', f'{first.key[1]} 超出板框或距板边不足 {edge:g} mm', first.center, first.key)
@@ -400,7 +454,7 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
         identity, net, name = zone['id'], zone['net'], zone['name']
         key = ('pour', identity)
         at = Boundary(zone['shape']).first
-        if net is not None and net not in names:
+        if net is not None and net not in valid_nets:
             report('unknown-net', f'{name} 使用了已不存在的网络 {net}', at, key)
         elif not fills[identity]:
             report('pour-empty', f'{name} 没有铺出铜皮，请检查区域、网络和孤岛设置', at, key, severity='warning')
@@ -412,7 +466,7 @@ def analyze(board, current_nets=None, fills=None, catalog=BUILTIN):
     pads = pad_targets(board, catalog)
     independent = defaultdict(list)
     for endpoint, (_, _, net) in pads.items():
-        if len(endpoint) == 1 and net in names:
+        if len(endpoint) == 1 and net in valid_nets:
             independent[net].append(endpoint)
     airwires = []
     for net in networks(board):

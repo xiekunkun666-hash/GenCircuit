@@ -178,7 +178,8 @@ class BusAndHierarchyTests(unittest.TestCase):
         current = sample_project()
         legacy = deepcopy(current)
         legacy['format'] = 6
-        del legacy['pcb']['silk_shapes']
+        for field in ('silk_shapes', *project.PCB_PAD_FIELDS):
+            del legacy['pcb'][field]
         for sheet in legacy['schematic']['sheets']:
             del sheet['next_port_slot']
             for field in set(schematic.SHEET_CONTENTS) - set(schematic.LEGACY_CONTENTS):

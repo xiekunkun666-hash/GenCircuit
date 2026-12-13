@@ -12,6 +12,7 @@ Rectangle {
     signal removeRequested(var sheet)
     signal blockRequested(string sheet)
     signal focusRequested()
+    signal netNameRequested(string name)
     required property int page
     property bool expanded: true
     color: tones.panel
@@ -63,7 +64,7 @@ Rectangle {
         } else if (page === 1) items = backend.navigatorNets
         else {
             items = backend.navigatorObjects
-            if (page === 2) items = items.filter(row => row.kind === "part" || row.kind === "placement")
+            if (page === 2) items = items.filter(row => (row.kind === "part" && !row.masked) || row.kind === "placement")
         }
         return items.filter(row => (row.name + " " + row.detail + " " + row.id).toLowerCase().includes(query))
     }
@@ -105,6 +106,13 @@ Rectangle {
         }
     }
 
+    Menu {
+        id: netMenu
+        property string netName: ""
+        MenuItem { objectName: "renamePcbNet"; text: "重命名网络…"; onTriggered: navigator.netNameRequested(netMenu.netName) }
+        MenuItem { objectName: "removePcbNet"; text: "移除本地网络"; onTriggered: navigator.backend.editPcbNet("remove", netMenu.netName, "", false) }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -140,6 +148,12 @@ Rectangle {
                 implicitWidth: 27; implicitHeight: 27
                 visible: navigator.page === 0
                 glyph: "plus"; tip: "新建图页"; onClicked: navigator.nameRequested("")
+            }
+            ActionButton {
+                objectName: "addPcbNet"
+                implicitWidth: 27; implicitHeight: 27
+                visible: navigator.page === 1 && navigator.backend.mode === "pcb"
+                glyph: "plus"; tip: "新建 PCB 网络"; onClicked: navigator.netNameRequested("")
             }
         }
         ListView {
@@ -208,11 +222,11 @@ Rectangle {
                     }
                 }
                 TapHandler {
-                    enabled: row.sheetRow || row.projectRow
+                    enabled: row.sheetRow || row.projectRow || (navigator.page === 1 && !!row.modelData.local)
                     acceptedButtons: Qt.RightButton
                     onTapped: {
-                        pageMenu.entry = row.sheetRow ? row.modelData.entry : null
-                        pageMenu.popup()
+                        if (navigator.page === 1) { netMenu.netName = row.modelData.id; netMenu.popup() }
+                        else { pageMenu.entry = row.sheetRow ? row.modelData.entry : null; pageMenu.popup() }
                     }
                 }
                 onClicked: navigator.activate(modelData)

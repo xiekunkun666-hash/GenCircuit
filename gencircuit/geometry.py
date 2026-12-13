@@ -1,7 +1,7 @@
 import math
 
 
-def transform(point, origin, rotation=0):
+def transform(point, origin, rotation=0, *, precision=6):
     point_x, point_y = point
     if rotation == 90:
         point_x, point_y = -point_y, point_x
@@ -13,7 +13,8 @@ def transform(point, origin, rotation=0):
         radians = math.radians(rotation)
         cosine, sine = math.cos(radians), math.sin(radians)
         point_x, point_y = point_x * cosine - point_y * sine, point_x * sine + point_y * cosine
-    return round(origin[0] + point_x, 6), round(origin[1] + point_y, 6)
+    position = origin[0] + point_x, origin[1] + point_y
+    return position if precision is None else tuple(round(value, precision) for value in position)
 
 
 def distance(first, second):
@@ -52,6 +53,21 @@ def segment_distance(start, end, other_start, other_end):
 
 def snap(point, grid):
     return tuple(round(round(value / grid) * grid, 6) for value in point)
+
+
+def bend(start, end, angle):
+    delta_x, delta_y = end[0] - start[0], end[1] - start[1]
+    if angle == 0 or abs(delta_x) < 1e-6 or abs(delta_y) < 1e-6:
+        return []
+    if angle == 90:
+        elbow = (end[0], start[1]) if abs(delta_x) >= abs(delta_y) else (start[0], end[1])
+    elif abs(abs(delta_x) - abs(delta_y)) < 1e-6:
+        return []
+    elif abs(delta_x) >= abs(delta_y):
+        elbow = (end[0] - math.copysign(abs(delta_y), delta_x), start[1])
+    else:
+        elbow = (start[0], end[1] - math.copysign(abs(delta_x), delta_y))
+    return [[round(value, 6) for value in elbow]]
 
 
 class Groups:

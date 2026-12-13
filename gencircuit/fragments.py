@@ -1,7 +1,7 @@
 from copy import deepcopy
 from math import dist
 
-from . import arrange, arraying, board, library, profile, project, references, schematic, schematic_graphics
+from . import arrange, arraying, board, library, profile, project, references, schematic, schematic_graphics, schematic_masks, testpoints
 from .validation import ProjectError, angle, array, identifier, lookup, mapping, number, point, title
 
 
@@ -12,13 +12,16 @@ SHEET_OBJECTS = {'part': ('parts', 'ref', ''), 'wire': ('wires', 'id', 'W'), 'la
                  'connector': ('connectors', 'id', 'Link'), 'port': ('ports', 'id', 'Port'),
                  'noconnect': ('no_connects', None, ''), 'text': ('texts', 'id', 'Text'),
                  'bus': ('buses', 'id', 'Bus'), 'busentry': ('bus_entries', 'id', 'Entry'),
-                 'block': ('blocks', 'id', 'Block'), 'graphic': ('graphics', 'id', 'Graphic')}
+                 'block': ('blocks', 'id', 'Block'), 'graphic': ('graphics', 'id', 'Graphic'), 'table': ('tables', 'id', 'Table'),
+                 'short': ('shorts', 'id', 'Short'), 'power': ('power_flags', 'id', 'Power'),
+                 'diffmarker': ('diff_markers', 'id', 'Diff'),
+                 'mask': ('mask_regions', 'id', 'Mask')}
 BOARD_OBJECTS = {'placement': ('placements', 'ref', ''), 'track': ('tracks', 'id', 'T'), 'via': ('vias', 'id', 'V'),
                  'pad': ('pads', 'id', 'Pad'),
                  'cutout': ('cutouts', 'id', 'Cut'), 'pour': ('pours', 'id', 'Pour'), 'keepout': ('keepouts', 'id', 'Keepout'),
                  **{kind: (field, 'id', prefix) for kind, (field, prefix, _, _) in project.SILK_FIELDS.items()}}
 BOARD_RECORDS = {'track': (('net', 'points', 'layer', 'width'), ()), 'via': (('net', 'at', 'diameter', 'drill', 'span'), ()),
-                 'pad': (('net', 'connection', *library.PAD_GEOMETRY), library.PAD_EXTRAS),
+                 'pad': (('net', 'connection', *library.PAD_GEOMETRY), (*library.PAD_EXTRAS, 'testpoint')),
                  'cutout': (('shape',), ()), 'pour': (('name', 'shape', 'layer', *project.POUR_CORE_DEFAULTS), project.pours.FILL_DEFAULTS),
                  'keepout': (('name', 'shape', *project.KEEPOUT_DEFAULTS), ()),
                  **{kind: (('layer', *fields, *defaults), ()) for kind, (_, _, fields, defaults) in project.SILK_FIELDS.items()}}
@@ -159,9 +162,9 @@ def capture(document, view, objects, sheet_id=None, catalog=None, *, entry_id=No
         children.append(page)
         queue.extend(block['child'] for block in page['blocks'])
     geometry = [at for wire in copied['wires'] for at in schematic.wire_points(pins, wire)]
-    geometry.extend(schematic.anchor_at(pins, mark['anchor']) for name in schematic.MARK_COLLECTIONS.values() for mark in copied[name])
-    geometry.extend(item['at'] for field in ('parts', 'blocks', 'texts', 'bus_entries') for item in copied[field])
-    geometry.extend(at for field in ('buses', 'graphics') for item in copied[field] for at in item['points'])
+    geometry.extend(schematic.anchor_at(pins, mark['anchor']) for name in schematic.ANCHOR_COLLECTIONS.values() for mark in copied[name])
+    geometry.extend(item['at'] for field in ('parts', 'blocks', 'texts', 'bus_entries', 'tables', 'shorts') for item in copied[field])
+    geometry.extend(at for field in ('buses', 'graphics', 'mask_regions') for item in copied[field] for at in item['points'])
     children = deepcopy(children)
     for page in (copied, *children):
         for part in page['parts']:
@@ -169,6 +172,10 @@ def capture(document, view, objects, sheet_id=None, catalog=None, *, entry_id=No
     data = partial_library(document['library'], [copied, *children])
     return {'format': FORMAT, 'view': view, 'origin': origin(geometry), 'root': copied,
             'sheets': children, 'library': deepcopy(data)}
+
+
+def upgrade_sheet(sheet):
+    return {'tables': [], 'shorts': [], 'power_flags': [], 'diff_markers': [], 'mask_regions': [], **sheet} if isinstance(sheet, dict) else sheet
 
 
 def read(fragment):
@@ -228,10 +235,10 @@ def read(fragment):
             raise ProjectError('剪贴板没有可粘贴的 PCB 对象')
         return None, {}
     mapping(fragment, '原理图剪贴板', (*base, 'root', 'sheets', 'library'))
-    root = fragment['root']
-    sheets = [root, *array(fragment['sheets'], '子图页')]
+    root = upgrade_sheet(fragment['root'])
+    sheets = [root, *(upgrade_sheet(page) for page in array(fragment['sheets'], '子图页'))]
     catalog = library.validate(fragment['library'])
-    pages = project.validate_diagram({'sheets': sheets, 'global_labels': True}, catalog)
+    pages = project.validate_diagram({'sheets': sheets, 'global_labels': True}, catalog, fragment=True)
     standalone = pages.keys() - schematic.sheet_owners(sheets).keys()
     if standalone != {root['id']} or not any(root[name] for name in schematic.SHEET_CONTENTS):
         raise ProjectError('需要一组完整的原理图对象和子图页')
@@ -277,6 +284,8 @@ def _convert(fragment, target, layer):
             raise ProjectError('粘贴到符号时，请只复制非电气图形')
         if any(item['type'] == 'image' for item in root['graphics']):
             raise ProjectError('符号暂不支持粘贴图片')
+        if any(set(item).intersection(schematic_graphics.SIGNAL_FIELDS) for item in root['graphics']):
+            raise ProjectError('带文字、关联、圆角或方向的信号框图只能粘贴到原理图')
         return _library_fragment(header, target, [_symbol_graphic(item, index) for index, item in enumerate(root['graphics'], 1)])
     if source == 'symbol':
         if fragment['objects']['pins']:
@@ -305,7 +314,7 @@ def _convert(fragment, target, layer):
                 bounds = item['shape']['bounds']
                 geometry = {'type': 'rect', 'start': bounds[:2], 'end': bounds[2:]}
             graphics.append(library.validate_graphic({'width': item['width'], **geometry}, index, 'footprint'))
-        pads = [library.validate_pad({key: value for key, value in item.items() if key not in ('id', 'net', 'connection')})
+        pads = [library.validate_pad({key: item[key] for key in (*library.PAD_GEOMETRY, *library.PAD_EXTRAS) if key in item})
                 for item in items.get('pad', ())]
         used = {pad['number'] for pad in pads}
         assigned = set()
@@ -336,6 +345,8 @@ def _convert(fragment, target, layer):
 def prepare(fragment, target=None, layer=None):
     catalog, pages = read(fragment)
     source = fragment['view']
+    if source == 'schematic':
+        fragment = {**fragment, 'root': pages[fragment['root']['id']], 'sheets': [pages[sheet['id']] for sheet in fragment['sheets']]}
     view = source if target is None else target
     lookup(view, dict.fromkeys(CLIPBOARD_VIEWS), '目标编辑器')
     if layer is not None and source == 'footprint' and view == 'pcb':
@@ -394,15 +405,18 @@ def translate_board(item, delta):
 
 
 def map_schematic(kind, item, map_at, remap, turn=0):
-    if kind in ('part', 'block', 'text', 'busentry'):
+    if kind in ('part', 'block', 'text', 'busentry', 'table', 'short'):
         item['at'] = map_at(item['at'])
-    if turn and 'rotation' in item:
+    if turn and 'rotation' in item and kind != 'graphic':
         item['rotation'] = (item['rotation'] + turn) % 360
     if kind in ('bus', 'graphic'):
         item['points'] = [map_at(at) for at in item['points']]
+    elif kind == 'mask':
+        (left, top), (right, bottom) = item['points']
+        item['points'] = schematic_masks.corners(map_at(at) for at in ((left, top), (left, bottom), (right, top), (right, bottom)))
     elif kind == 'wire':
         item['points'] = [remap(at) for at in item['points']]
-    elif kind in schematic.MARK_COLLECTIONS or kind == 'busentry':
+    elif kind in schematic.ANCHOR_COLLECTIONS or kind == 'busentry':
         item['anchor'] = remap(item['anchor'])
 
 
@@ -431,12 +445,16 @@ def insert_fragment(document, destination, fragment, catalog, pages, map_at, tur
         conductors = tuple(board.copper_shapes(source_board, catalog)) if infer else None
         fills = board.fill_pours(source_board, conductors, catalog) if infer and source_board['pours'] else {}
         for kind, items in fragment['objects'].items():
-            collection, _, prefix = BOARD_OBJECTS[kind]
+            collection, _, default_prefix = BOARD_OBJECTS[kind]
             for source in items:
                 item = deepcopy(source)
                 if item.get('net') is not None and title(item['net'], 'PCB 网络名') not in nets:
                     raise ProjectError(f'目标 PCB 没有网络 {item["net"]}')
                 map_board(item, map_at, turn)
+                prefix = default_prefix
+                if kind == 'pad' and item.get('testpoint'):
+                    prefix = 'TPad'
+                    item['number'] = testpoints.pasted_number(item['number'], destination[collection])
                 item['id'] = project.next_id(destination[collection], prefix)
                 if kind == 'pad':
                     item = project.normalize_pad(item)
@@ -451,6 +469,9 @@ def insert_fragment(document, destination, fragment, catalog, pages, map_at, tur
 
     diagram = document['schematic']
     reserved_parts = schematic.all_parts(diagram)
+    first_added_page = len(diagram['sheets'])
+    link_ids = {fragment['root']['id']: destination['id']}
+    added_graphics = []
     object_ids = {}
 
     def remap(at):
@@ -479,7 +500,7 @@ def insert_fragment(document, destination, fragment, catalog, pages, map_at, tur
             else:
                 item[field] = project.next_id(items, prefix)
                 if kind == 'block':
-                    item['child'] = project.copy_block_tree(diagram, item['child'], pages, catalog)
+                    item['child'] = project.copy_block_tree(diagram, item['child'], pages, catalog, link_ids=link_ids)
                     reserved_parts = schematic.all_parts(diagram)
                 elif kind == 'port':
                     item['slot'] = destination['next_port_slot']
@@ -489,6 +510,13 @@ def insert_fragment(document, destination, fragment, catalog, pages, map_at, tur
                 object_ids[kind, original] = item[field]
             map_schematic(kind, item, map_at, remap, turn)
             items.append(item)
+            if kind == 'graphic':
+                added_graphics.append(item)
+    available = {page['id'] for page in diagram['sheets']}
+    for page in diagram['sheets'][first_added_page:]:
+        added_graphics.extend(page['graphics'])
+    for item in added_graphics:
+        schematic_graphics.remap_link(item, link_ids, available)
     return catalog
 
 
@@ -537,9 +565,12 @@ def array_size(fragment, placements, repetitions):
         else:
             pages = (fragment['root'], *fragment['sheets'])
             objects += sum(len(page[field]) for page in pages for field in schematic.SHEET_CONTENTS)
-            images = sum(len(item.get('data', '')) for page in pages for item in page['graphics'])
-            if images * repetitions > CLIPBOARD_LIMIT:
-                raise ProjectError('阵列新增的图片数据超过 32 MiB，请减少数量')
+            embedded = sum(len(item.get('data', '')) for page in pages for item in page['graphics'])
+            texts = [cell['text'] for page in pages for table in page['tables'] for cell in table['cells']]
+            embedded += sum(len(text.encode('utf-8')) for text in texts)
+            objects += len(texts)
+            if embedded * repetitions > CLIPBOARD_LIMIT:
+                raise ProjectError('阵列新增的图片和表格数据超过 32 MiB，请减少数量')
     if objects * repetitions > arraying.MAX_OBJECTS:
         raise ProjectError(f'一次阵列最多新建 {arraying.MAX_OBJECTS} 个对象')
 
@@ -589,6 +620,8 @@ def array_items(document, view, data, catalog):
     replicas = pattern.copies
     if any(kind == 'block' for kind, _ in selected) and any(replica.rotation for replica in replicas):
         raise ProjectError('层次模块可阵列，但不能旋转')
+    if any(kind == 'table' for kind, _ in selected) and any(replica.rotation for replica in replicas):
+        raise ProjectError('表格可阵列，但不能旋转')
     placements = [item for (kind, _), item in selected.items() if kind == 'placement']
     array_size(fragment, placements, len(replicas))
     section = section_for(document, view, sheet_id)
@@ -628,6 +661,8 @@ def move_items(section, view, selected, offsets):
         if view == 'pcb':
             if kind == 'pour' and item.get('locked', False):
                 raise ProjectError(f'铺铜 {name} 已锁定，请先解锁')
+            if kind == 'pad' and any(delta):
+                project.require_pad_unlocked(item)
             translate_board(item, delta)
         elif kind != 'busentry':
             translate_schematic(kind, item, delta, lambda at: at if isinstance(at, dict) else shift(at, delta))
@@ -642,6 +677,7 @@ def arrange_items(document, section, view, selected, operation, data, catalog):
         if not arrange.can_arrange(view, kind, item):
             raise ProjectError(f'{kind} {identity} 已锁定或不支持此布局操作')
     pages = {page['id']: page for page in document['schematic']['sheets']}
+    layers = board.copper_layers(section) if view == 'pcb' else ()
     if operation == 'selection.align':
         reference = None
         if 'reference' in data:
@@ -649,9 +685,9 @@ def arrange_items(document, section, view, selected, operation, data, catalog):
             if key[0] not in arrange.KINDS[view]:
                 raise ProjectError('该对象不能作为对齐参考')
             reference = targets(section, view, [key])
-        offsets = arrange.align(view, data, selected, reference, catalog, pages)
+        offsets = arrange.align(view, data, selected, reference, catalog, pages, layers)
     else:
-        offsets = arrange.distribute(view, data, selected, catalog, pages)
+        offsets = arrange.distribute(view, data, selected, catalog, pages, layers)
     move_items(section, view, selected, offsets)
     if view == 'pcb':
         arrange.verify_keepouts(section, (key for key, delta in offsets.items() if any(delta)), catalog)
@@ -677,6 +713,8 @@ def change(document, operation, data, catalog):
         arrange_items(document, section, view, selected, operation, data, catalog)
     elif view == 'pcb':
         for (kind, _), item in selected.items():
+            if kind == 'pad':
+                project.require_pad_unlocked(item)
             section[BOARD_OBJECTS[kind][0]].remove(item)
     else:
         order = {'noconnect': 0, 'busentry': 0, 'wire': 0, 'label': 0, 'connector': 0}

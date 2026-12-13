@@ -106,7 +106,6 @@ class LibraryClipboardTests(unittest.TestCase):
             ('symbol', [('pins', '1')], 'S', {'view': 'schematic'}, '引脚'),
             ('pcb', [('track', 'T1'), ('silkline', 'SL1')], None, {'view': 'footprint', 'entry': 'F'}, '丝印线条'),
             ('pcb', [('silkline', 'SL1'), ('silkline', 'SL2')], None, {'view': 'footprint', 'entry': 'F'}, '同一层'),
-            ('footprint', [('pads', '1')], 'F', {'view': 'pcb'}, '焊盘'),
             ('symbol', [('pins', '1')], 'S', {'view': 'pcb'}, '同类编辑器'),
         ]
         for view, objects, entry, target, message in cases:

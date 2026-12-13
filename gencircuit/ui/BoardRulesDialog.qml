@@ -45,6 +45,8 @@ Dialog {
         nameEntry.text = data.name
         gapEntry.text = data.clearance
         widthEntry.text = data.track_width
+        preferredWidth.text = data.route_width
+        maximumWidth.text = data.max_track_width
         edgeEntry.text = data.edge_clearance
         ringEntry.text = data.via_ring
         diameterEntry.text = data.via_diameter
@@ -57,7 +59,7 @@ Dialog {
     function saveGroup() {
         const identity = backend.saveNetClass(groupId, {
             name: nameEntry.text, clearance: gapEntry.text, track_width: widthEntry.text,
-            edge_clearance: edgeEntry.text, via_ring: ringEntry.text,
+            edge_clearance: edgeEntry.text, via_ring: ringEntry.text, route_width: preferredWidth.text, max_track_width: maximumWidth.text,
             via_diameter: diameterEntry.text, via_drill: drillEntry.text, nets: members
         })
         if (identity) loadGroup(identity)
@@ -123,6 +125,8 @@ Dialog {
                 columnSpacing: 9
                 RuleInput { id: gapEntry; fieldName: "netclassClearance"; caption: "最小铜间距 (mm)" }
                 RuleInput { id: widthEntry; fieldName: "netclassWidth"; caption: "最小线宽 (mm)" }
+                RuleInput { id: preferredWidth; fieldName: "boardRouteDefaultWidth"; caption: "默认线宽 (mm) · 可留空"; visible: dialog.defaultRules }
+                RuleInput { id: maximumWidth; fieldName: "boardRouteMaxWidth"; caption: "最大线宽 (mm) · 可留空"; visible: dialog.defaultRules }
                 RuleInput { id: edgeEntry; fieldName: "rulesEdge"; caption: "铜到板边 (mm)"; visible: dialog.defaultRules }
                 RuleInput { id: ringEntry; fieldName: "rulesViaRing"; caption: "最小过孔环宽 (mm)"; visible: dialog.defaultRules }
                 RuleInput { id: diameterEntry; fieldName: "netclassViaDiameter"; caption: "默认过孔外径 (mm)"; visible: !dialog.defaultRules }

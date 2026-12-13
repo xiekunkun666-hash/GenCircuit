@@ -50,7 +50,7 @@ def run(output=None):
     assert not exists(window, 'menu-布线') and not exists(window, 'tool-route')
     ordered_row(window, ['menu-文件', 'menu-编辑', 'menu-视图', 'menu-放置', 'menu-设计', 'menu-布局', 'menu-工具', 'menu-导出'])
     ordered_row(window, ['fileNew', 'fileOpen', 'fileSave', 'editUndo', 'editRedo', 'arrayButton', 'similarButton', 'filterButton', 'findButton', 'zoomIn', 'zoomOut',
-                         'zoomFit', 'gridChoice', 'tool-part', 'tool-wire', 'tool-label', 'tool-connector', 'tool-noconnect',
+                         'zoomFit', 'gridChoice', 'tool-part', 'tool-wire', 'tool-label', 'tool-noconnect', 'tool-connector',
                          'tool-text', 'syncButton', 'checkButton', 'pdfButton', 'bomButton'])
     ordered_row(window, ['nav-tab-0', 'nav-tab-1', 'nav-tab-2', 'nav-tab-3', 'pcbTab', 'schematicTab'])
     assert frame(window, 'projectNavigator')[0] < frame(window, 'designCanvas')[0] < frame(window, 'inspectorDock')[0]

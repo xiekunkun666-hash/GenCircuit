@@ -1,0 +1,23 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op":"pcb.stackup","count":4},
+    {"op":"pcb.net.add","name":"DATA"},
+    {"op":"pad.add","id":"TopKey","number":"1","at":[12,10],"shape":"polygon","net":"DATA","mask":0.15,"paste":-0.1,
+     "outline":[[-3,-2],[3,-2],[3,2],[1,2],[1,0.5],[-1,0.5],[-1,2],[-3,2]]},
+    {"op":"pad.add","id":"Receiver","number":"2","at":[22,10],"size":[1.6,1.6],"drill":0,"net":"DATA"},
+    {"op":"track.add","net":"DATA","layer":"F.Cu","points":[[14.5,10],[22,10]],"width":0.3},
+    {"op":"pad.add","id":"Slotted","number":"3","at":[30,13],"shape":"polygon","drill":0.6,"slot":2.1,"rotation":30,"net":null,
+     "outline":[[-3,-2],[3,-2],[3,2],[1,2],[1,0.5],[-1,0.5],[-1,2],[-3,2]]},
+    {"op":"pad.add","id":"PasteBridge","number":"4","at":[12,25],"shape":"polygon","paste":-0.12,"net":null,
+     "outline":[[-2,-1],[-0.6,-1],[-0.6,-0.1],[0.6,-0.1],[0.6,-1],[2,-1],[2,1],[0.6,1],[0.6,0.1],[-0.6,0.1],[-0.6,1],[-2,1]]},
+    {"op":"library.footprint.add","id":"KeyedLand","name":"带缺口的异形焊盘",
+     "pads":[{"number":"1","at":[1,-0.5],"shape":"polygon","rotation":25,
+              "outline":[[-2,-1],[2,-1],[2,0.5],[0.7,0.5],[0.7,2],[-2,2]]}]},
+    {"op":"library.device.add","id":"KeyedConnector","name":"底面接触片","symbol":"testpoint","footprint":"KeyedLand"},
+    {"op":"part.add","ref":"TP1","symbol":"KeyedConnector","at":[80,100]},
+    {"op":"label.add","name":"CHASSIS","anchor":{"pin":["TP1","1"]}},
+    {"op":"pcb.sync"},
+    {"op":"pcb.place","ref":"TP1","at":[37,23],"side":"bottom","rotation":90}
+  ]
+}

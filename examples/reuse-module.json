@@ -1,0 +1,27 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op":"project.rename", "name":"RC 电源滤波模块"},
+    {"op":"sheet.update", "id":"P1", "name":"RC 电源滤波"},
+    {"op":"sheet.add", "id":"Caps", "name":"旁路电容"},
+    {"op":"part.add", "symbol":"resistor", "ref":"R1", "footprint":"R_0603", "value":"100R", "at":[-90,-35]},
+    {"op":"part.add", "sheet":"Caps", "symbol":"capacitor", "ref":"C1", "footprint":"C_0603", "value":"100nF", "at":[0,0], "rotation":90},
+    {"op":"port.add", "sheet":"Caps", "id":"Filter", "name":"FILTER", "anchor":{"pin":["C1","1"]}, "direction":"input"},
+    {"op":"port.add", "sheet":"Caps", "id":"Return", "name":"GND", "anchor":{"pin":["C1","2"]}},
+    {"op":"block.add", "id":"Bypass", "child":"Caps", "at":[40,5]},
+    {"op":"wire.add", "points":[{"pin":["R1","2"]}, [0,-35], [0,45], {"block":["Bypass","Filter"]}]},
+    {"op":"port.add", "id":"Vin", "name":"VIN", "anchor":{"pin":["R1","1"]}, "direction":"input"},
+    {"op":"port.add", "id":"Vout", "name":"VOUT", "anchor":{"pin":["R1","2"]}, "direction":"output"},
+    {"op":"port.add", "id":"Ground", "name":"GND", "anchor":{"block":["Bypass","Return"]}},
+    {"op":"pcb.outline", "outline":[0,0,24,20]},
+    {"op":"pcb.sync"},
+    {"op":"pcb.place", "ref":"R1", "at":[6,7]},
+    {"op":"pcb.place", "ref":"C1", "at":[17,7], "side":"bottom"},
+    {"op":"via.add", "id":"Transition", "net":"N$P1/VOUT", "at":[13,7], "diameter":0.8, "drill":0.4},
+    {"op":"track.add", "id":"Feed", "net":"N$P1/VOUT", "layer":"F.Cu", "width":0.35, "points":[[6.8,7],[13,7]]},
+    {"op":"track.add", "id":"FilterBack", "net":"N$P1/VOUT", "layer":"B.Cu", "width":0.35, "points":[[13,7],[13,10],[17.8,10],[17.8,7]]},
+    {"op":"testpoint.add", "id":"GroundProbe", "number":"P1", "net":"N$P1/GND", "side":"B.Cu", "at":[12,4], "size":[1.8,1.8], "drill":0},
+    {"op":"track.add", "id":"GroundBack", "net":"N$P1/GND", "layer":"B.Cu", "width":0.35, "points":[[16.2,7],[16.2,4],[12,4]]},
+    {"op":"silktext.add", "id":"FilterLegend", "at":[7,13], "text":"RC", "layer":"F.SilkS", "size":1.5}
+  ]
+}

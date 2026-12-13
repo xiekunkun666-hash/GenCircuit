@@ -92,7 +92,7 @@ class SheetsTests(unittest.TestCase):
     def test_v3_migration_preserves_pours_nets_and_original_bytes_until_save(self):
         original = project.apply(led_demo(), [{'op': 'pour.add', 'net': 'GND', 'shape': {'type': 'rect', 'bounds': [2, 16, 12, 24]}}])
         legacy = {**original, 'format': 3, 'revision': 17,
-                  'pcb': {field: data for field, data in original['pcb'].items() if field not in project.PCB_SILK_FIELDS},
+                  'pcb': {field: data for field, data in original['pcb'].items() if field not in (*project.PCB_SILK_FIELDS, *project.PCB_PAD_FIELDS)},
                   'schematic': {field: original['schematic']['sheets'][0][field] for field in ('parts', 'wires', 'labels')}}
         del legacy['library']
         legacy['pcb']['placements'] = [{key: value for key, value in place.items() if key != 'side'} for place in original['pcb']['placements']]

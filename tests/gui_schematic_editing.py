@@ -92,9 +92,9 @@ def verify(app, clipboard, directory, output, notes):
     assert QTest.qWaitForWindowExposed(window, 4000)
     QTest.qWait(175)
     assert window.rendererInterface().graphicsApi() == QSGRendererInterface.GraphicsApi.OpenGL
-    order = ['zoomFit', 'zoomSelection', 'zoomArea', 'gridChoice', 'tool-part', 'tool-wire', 'tool-bus', 'tool-block',
-             'tool-graphic-bezier', 'tool-graphic-polyline', 'tool-graphic-arc', 'tool-graphic-circle',
-             'tool-graphic-ellipse', 'tool-graphic-rect', 'tool-text', 'tool-graphic-image', 'syncButton', 'pdfButton']
+    order = ['zoomFit', 'zoomSelection', 'zoomArea', 'gridChoice', 'tool-part', 'tool-wire', 'tool-bus', 'tool-schematic-testpoint',
+             'tool-graphic-polyline', 'tool-graphic-arc', 'tool-graphic-bezier', 'tool-graphic-circle',
+             'tool-graphic-ellipse', 'tool-mask', 'tool-graphic-rect', 'tool-text', 'tool-graphic-image', 'tool-table', 'syncButton', 'tool-block', 'pdfButton']
     ordered_row(window, order)
 
     key(window, KEY.Key_L, ALT)
@@ -159,7 +159,7 @@ def verify(app, clipboard, directory, output, notes):
     assert new_right > right and abs((new_right - left) / (new_bottom - top) - 2) < 0.001
 
     click_item(window, 'zoomFit')
-    drag(window, canvas, (-167, -35), (0, 37), preview='marquee')
+    drag(window, canvas, (-167, -35), (13, 37), preview='marquee')
     assert set(editor.selection) == {('part', 'TP1'), ('part', 'TP2'), ('wire', 'W1')}, editor.selection
     assert find_item(window, 'property-count-part').property('text') == '2'
     QTest.mouseClick(window, Qt.MouseButton.LeftButton, SHIFT, at_pixel(canvas, (145, 0)), 28)
@@ -203,7 +203,7 @@ def verify(app, clipboard, directory, output, notes):
     click_item(window, 'zoomSelection')
     click_item(window, 'zoomFit')
     key(window, KEY.Key_Escape)
-    drag(window, canvas, (-70, 13), (-100, 26))
+    drag(window, canvas, (-53, 13), (-85, 26))
     assert editor.selected == ('wire', 'W1'), editor.selection
     click_item(window, 'zoomArea')
     scale = canvas.viewport()[0]
@@ -221,7 +221,7 @@ def verify(app, clipboard, directory, output, notes):
     assert editor.selected == ('wire', 'W1'), editor.selection
     for mode in ('polygon', 'polygon-outside'):
         editor.setSelectionMode(mode)
-        for at in ((130, -15), (164, -15), (164, 31), (130, 31)):
+        for at in ((130, -18), (188, -18), (188, 31), (130, 31)):
             click_world(window, canvas, at)
         right_click(window, at_pixel(canvas, (130, 31)))
         assert (('part', 'TP3') in editor.selection) == (mode == 'polygon'), editor.selection

@@ -111,6 +111,7 @@ def target_options(shape, at, margin):
 
 class SnapIndex:
     def __init__(self, layout, catalog):
+        self.stack = board.copper_layers(layout)
         self.targets = tuple(targets(layout, catalog))
         self.index = STRtree([box(*target.limits) for target in self.targets])
 
@@ -123,12 +124,11 @@ class SnapIndex:
             kind, identity = target.key
             if kind in ('pad', 'via') and not shown['Pads']:
                 continue
-            layers = [layer for layer in target.layers if shown.get(layer, False)]
-            if not layers:
+            layer = board.visible_copper_layer(self.stack if kind == 'pad' and target.drill else target.layers, shown, active_layer)
+            if layer not in target.layers:
                 continue
             gap, locations = target_options(target, at, margin)
             if gap <= margin:
-                layer = active_layer if active_layer in layers else layers[0]
                 name = f'{NAMES[kind]} {identity}'.rstrip()
                 priority = 0 if kind in ('pad', 'via') else 1
                 first = (gap, priority, layer != active_layer, distance(at, locations[0][1]), int(index))

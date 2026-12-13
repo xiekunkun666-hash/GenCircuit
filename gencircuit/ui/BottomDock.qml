@@ -8,6 +8,8 @@ Item {
     required property Workbench backend
     required property Item workspace
     signal placeRequested(string symbol)
+    signal moduleRequested(string path)
+    signal moduleImportRequested()
     signal focusRequested()
     signal searchFitRequested()
     signal searchEditRequested(bool replace)
@@ -16,6 +18,8 @@ Item {
     Theme { id: tones }
 
     function selectLibrary(kind, identity) { projectEntries.selectEntry(kind, identity) }
+    function showModules() { componentPanel.modules = true }
+    function showParts() { componentPanel.modules = false }
 
     component Message: Text {
         font.pixelSize: 12
@@ -27,13 +31,40 @@ Item {
 
     DockPanel {
         id: componentPanel
+        property bool modules: false
         workspace: dock.workspace; panelKey: "library"
-        ComponentLibrary {
+        ColumnLayout {
             anchors.fill: parent
-            backend: dock.backend
-            showClose: !componentPanel.floating
-            onPlaceRequested: symbol => dock.placeRequested(symbol)
-            onCloseRequested: dock.workspace.dismiss("library")
+            spacing: 0
+            Rectangle {
+                Layout.fillWidth: true; Layout.preferredHeight: 29; color: tones.panelTop
+                RowLayout {
+                    anchors.fill: parent; anchors.leftMargin: 7; anchors.rightMargin: 6; spacing: 5
+                    ActionButton { objectName: "componentLibraryTab"; text: "器件"; active: !componentPanel.modules; onClicked: dock.showParts() }
+                    ActionButton { objectName: "moduleLibraryTab"; text: "复用模块"; active: componentPanel.modules; onClicked: dock.showModules() }
+                    Item { Layout.fillWidth: true }
+                    ActionButton { visible: componentPanel.modules && !componentPanel.floating; glyph: "close"; tip: "收起元件库"; onClicked: dock.workspace.dismiss("library") }
+                }
+                Rectangle { width: parent.width; height: 1; anchors.bottom: parent.bottom; color: tones.stroke }
+            }
+            Item {
+                Layout.fillWidth: true; Layout.fillHeight: true
+                ComponentLibrary {
+                    anchors.fill: parent
+                    visible: !componentPanel.modules
+                    backend: dock.backend
+                    showClose: !componentPanel.floating
+                    onPlaceRequested: symbol => dock.placeRequested(symbol)
+                    onCloseRequested: dock.workspace.dismiss("library")
+                }
+                ModuleLibrary {
+                    anchors.fill: parent
+                    visible: componentPanel.modules
+                    backend: dock.backend
+                    onImportRequested: dock.moduleImportRequested()
+                    onPlaceRequested: path => dock.moduleRequested(path)
+                }
+            }
         }
     }
     DockPanel {
@@ -139,7 +170,7 @@ Item {
                     required property var modelData
                     width: ListView.view.width; height: 25
                     readonly property bool locatable: !!modelData.focus && !!modelData.focus.view
-                    objectName: locatable ? "syncLog-" + modelData.focus.ref : "noticeLogLine"
+                    objectName: !locatable ? "noticeLogLine" : (modelData.focus.type === "testpoint" ? "testpointLog-" : "syncLog-") + modelData.focus.ref
                     padding: 5; focusPolicy: Qt.NoFocus
                     background: Rectangle { color: entry.hovered && entry.locatable ? tones.hover : entry.index % 2 ? tones.panelTop : tones.panel }
                     contentItem: Message { text: entry.modelData.message; color: entry.modelData.error ? tones.error : entry.locatable ? tones.accent : tones.text }

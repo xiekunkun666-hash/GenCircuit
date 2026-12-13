@@ -79,7 +79,7 @@ class AssemblyTests(unittest.TestCase):
             del sheet['next_port_slot']
             for field in set(schematic.SHEET_CONTENTS) - set(schematic.LEGACY_CONTENTS):
                 del sheet[field]
-        for field in project.PCB_SILK_FIELDS:
+        for field in (*project.PCB_SILK_FIELDS, *project.PCB_PAD_FIELDS):
             del old['pcb'][field]
         for place in old['pcb']['placements']:
             del place['side']

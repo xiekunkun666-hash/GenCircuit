@@ -103,9 +103,12 @@ class SchematicEditingTests(unittest.TestCase):
         current = wiring()
         legacy = deepcopy(current)
         legacy['format'] = 7
-        del legacy['pcb']['silk_shapes']
+        for field in ('silk_shapes', *project.PCB_PAD_FIELDS):
+            del legacy['pcb'][field]
         for sheet in legacy['schematic']['sheets']:
             del sheet['graphics']
+            del sheet['tables']
+            del sheet['shorts']
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'old.gcp'
             path.write_text(json.dumps(legacy), encoding='utf-8')
@@ -119,7 +122,11 @@ class SchematicEditingTests(unittest.TestCase):
         source = project.apply(wiring(), shapes())
         legacy = deepcopy(source)
         legacy['format'] = 8
-        del legacy['pcb']['silk_shapes']
+        for page in legacy['schematic']['sheets']:
+            del page['tables']
+            del page['shorts']
+        for field in ('silk_shapes', *project.PCB_PAD_FIELDS):
+            del legacy['pcb'][field]
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'graphics-v8.gcp'
             path.write_text(json.dumps(legacy), encoding='utf-8')

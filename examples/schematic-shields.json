@@ -1,0 +1,29 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op": "sheet.update", "id": "P1", "name": "接口测试"},
+    {"op": "sheet.add", "id": "Notes", "name": "检修说明"},
+    {"op": "text.add", "sheet": "Notes", "at": [-60, 0], "text": "TP1：输入信号  /  TP2：输出信号", "size": 18},
+    {"op": "part.add", "symbol": "resistor", "ref": "R1", "at": [0, 0], "footprint": "R_0603", "value": "1k"},
+    {"op": "part.add", "symbol": "resistor", "ref": "R2", "at": [220, 0], "footprint": "R_0603", "value": "备用 10k"},
+    {"op": "wire.add", "id": "Input", "points": [[-155, 0], {"pin": ["R1", "1"]}]},
+    {"op": "wire.add", "id": "Output", "points": [{"pin": ["R1", "2"]}, [130, 0]]},
+    {"op": "wire.add", "id": "SpareIn", "points": [[170, 0], {"pin": ["R2", "1"]}]},
+    {"op": "wire.add", "id": "SpareOut", "points": [{"pin": ["R2", "2"]}, [280, 0]]},
+    {"op": "label.add", "name": "INPUT", "anchor": [-155, 0]},
+    {"op": "label.add", "name": "OUTPUT", "anchor": [48, 0]},
+    {"op": "label.add", "name": "SPARE_IN", "anchor": [170, 0]},
+    {"op": "label.add", "name": "SPARE_OUT", "anchor": [260, 0]},
+    {"op": "part.testpoint", "ref": "TP1", "anchor": [-95, 0]},
+    {"op": "part.testpoint", "ref": "TP2", "anchor": [111, 0]},
+    {"op": "part.shield", "refs": ["TP2"], "in_bom": false, "to_pcb": true},
+    {"op": "mask.add", "id": "Spare", "points": [[155, -56], [304, 74]]},
+    {"op": "pcb.outline", "outline": [0, 0, 36, 20]},
+    {"op": "pcb.sync"},
+    {"op": "pcb.place", "ref": "TP1", "at": [7, 10]},
+    {"op": "pcb.place", "ref": "R1", "at": [18, 10]},
+    {"op": "pcb.place", "ref": "TP2", "at": [29, 10]},
+    {"op": "track.add", "net": "INPUT", "layer": "F.Cu", "width": 0.28, "points": [[7, 10], [17.2, 10]]},
+    {"op": "track.add", "net": "OUTPUT", "layer": "F.Cu", "width": 0.28, "points": [[18.8, 10], [29, 10]]}
+  ]
+}

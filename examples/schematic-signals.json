@@ -1,0 +1,33 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op": "project.rename", "name": "信号路径与接地示例"},
+    {"op": "sheet.update", "id": "P1", "name": "信号总览"},
+    {"op": "sheet.add", "id": "Detail", "name": "采样接口"},
+    {"op": "graphic.add", "type": "rect", "id": "InputStage", "points": [[-220, -140], [-60, -72]], "corner_radius": 12, "color": "#285dbe", "fill": "#e9f2ff", "caption": {"text": "模拟采样\n进入接口页", "bold": true}, "link": "sheet:Detail"},
+    {"op": "graphic.add", "type": "ellipse", "id": "BoardView", "points": [[40, -135], [200, -76]], "color": "#446ba4", "fill": "#f0f6ff", "caption": {"text": "查看 PCB", "size": 17}, "link": "pcb"},
+    {"op": "graphic.add", "type": "circle", "sheet": "Detail", "id": "Overview", "points": [[0, 25], [55, 25]], "color": "#285dbe", "fill": "#e9f2ff", "caption": {"text": "返回总览", "size": 18}, "link": "sheet:P1"},
+    {"op": "text.add", "at": [-220, -181], "text": "01 / 模块信号与电气连接", "size": 20},
+    {"op": "text.add", "sheet": "Detail", "at": [-100, -75], "text": "02 / 采样接口", "size": 20},
+    {"op": "part.add", "symbol": "testpoint", "ref": "TP1", "at": [-175, 3]},
+    {"op": "part.add", "symbol": "testpoint", "ref": "TP2", "at": [175, 3]},
+    {"op": "part.add", "sheet": "Detail", "symbol": "testpoint", "ref": "TP3", "at": [145, 0]},
+    {"op": "wire.add", "id": "Digital", "points": [{"pin": ["TP1", "1"]}, [-20, 23]]},
+    {"op": "wire.add", "id": "Supply", "points": [[20, 23], {"pin": ["TP2", "1"]}]},
+    {"op": "label.add", "name": "DGND", "anchor": [-135, 23]},
+    {"op": "label.add", "name": "VSS", "anchor": [108, 23]},
+    {"op": "wire.add", "sheet": "Detail", "id": "Return", "points": [{"pin": ["TP3", "1"]}, [220, 20]]},
+    {"op": "label.add", "sheet": "Detail", "name": "VSS", "anchor": [190, 20]},
+    {"op": "short.add", "at": [0, 23]},
+    {"op": "wire.add", "id": "Horizontal", "points": [[-220, 132], [-42, 132]]},
+    {"op": "wire.add", "id": "Vertical", "points": [[-121, 90], [-121, 174]]},
+    {"op": "junction.add", "at": [-121, 132]},
+    {"op": "text.add", "at": [14, 140], "text": "交叉导线 · 已连接", "size": 15},
+    {"op": "pcb.sync"},
+    {"op": "pcb.place", "ref": "TP1", "at": [11, 13]},
+    {"op": "pcb.place", "ref": "TP2", "at": [39, 13]},
+    {"op": "pcb.place", "ref": "TP3", "at": [25, 26]},
+    {"op": "track.add", "net": "DGND", "layer": "F.Cu", "points": [[11, 13], [25, 13], [39, 13]]},
+    {"op": "track.add", "net": "DGND", "layer": "F.Cu", "points": [[25, 13], [25, 26]]}
+  ]
+}

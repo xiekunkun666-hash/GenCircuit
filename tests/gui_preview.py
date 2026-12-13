@@ -44,9 +44,9 @@ def face_color(window, item, at):
     return image_color(window, item, position)
 
 
-def orbit_color(window, item, at, z):
+def orbit_color(window, item, at, z, center=(35, 35)):
     _, projection, rotation, *_ = item.render_state
-    position = (projection * rotation).map(QVector3D(at[0] - 35, 35 - at[1], z))
+    position = (projection * rotation).map(QVector3D(at[0] - center[0], center[1] - at[1], z))
     return image_color(window, item, ((1 + position.x()) * item.width() / 2, (1 - position.y()) * item.height() / 2))
 
 

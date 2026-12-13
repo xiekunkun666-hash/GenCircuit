@@ -1,0 +1,30 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op": "project.rename", "name": "LED 指示板 · 接线与调试"},
+    {"op": "table.add", "id": "Connections", "at": [-186, 120],
+      "row_heights": [32, 29, 32, 32, 32], "column_widths": [83, 94, 155],
+      "style": {"border": "#879bb8", "size": 13.5},
+      "cells": [
+        {"row": 0, "column": 0, "text": "接线定义", "style": {"bold": true, "fill": "#dfedff", "text_color": "#184ba9", "size": 17}},
+        {"row": 1, "column": 0, "text": "引脚"}, {"row": 1, "column": 1, "text": "网络"}, {"row": 1, "column": 2, "text": "作用"},
+        {"row": 2, "column": 0, "text": "J1.1"}, {"row": 2, "column": 1, "text": "VCC"}, {"row": 2, "column": 2, "text": "输入 +5 V"},
+        {"row": 3, "column": 0, "text": "J1.2"}, {"row": 3, "column": 1, "text": "GND"}, {"row": 3, "column": 2, "text": "电源地"},
+        {"row": 4, "column": 0, "text": "R1.2"}, {"row": 4, "column": 1, "text": "LED_A"}, {"row": 4, "column": 2, "text": "经 330 Ω 限流"}
+      ]},
+    {"op": "table.merge", "id": "Connections", "range": [0, 0, 0, 2]},
+    {"op": "table.cell", "id": "Connections", "cells": [[1, 0], [1, 1], [1, 2]], "style": {"bold": true, "fill": "#f0f5ff"}},
+    {"op": "sheet.add", "id": "Notes", "name": "调试记录"},
+    {"op": "table.add", "sheet": "Notes", "id": "Checklist", "at": [-172, -68],
+      "row_heights": [36, 30, 50, 50], "column_widths": [70, 174, 118],
+      "style": {"border": "#879bb8", "size": 13.5},
+      "merges": [[0, 0, 0, 2]],
+      "cells": [
+        {"row": 0, "column": 0, "text": "上电检查", "style": {"bold": true, "fill": "#dfedff", "text_color": "#184ba9", "size": 17}},
+        {"row": 1, "column": 0, "text": "步骤"}, {"row": 1, "column": 1, "text": "检查项"}, {"row": 1, "column": 2, "text": "预期结果"},
+        {"row": 2, "column": 0, "text": "01"}, {"row": 2, "column": 1, "text": "测量 J1.1 与 J1.2\n确认输入电压"}, {"row": 2, "column": 2, "text": "5.0 V"},
+        {"row": 3, "column": 0, "text": "02"}, {"row": 3, "column": 1, "text": "确认指示灯 D1\n观察通电状态"}, {"row": 3, "column": 2, "text": "常亮"}
+      ]},
+    {"op": "table.cell", "sheet": "Notes", "id": "Checklist", "cells": [[1, 0], [1, 1], [1, 2]], "style": {"bold": true, "fill": "#f0f5ff"}}
+  ]
+}

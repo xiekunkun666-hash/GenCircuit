@@ -4,20 +4,20 @@ import hashlib
 import io
 import json
 
-from . import board, library, profile, project, references, schematic, storage
+from . import board, library, network_marks, profile, project, references, schematic, storage
 from .validation import ProjectError, array, lookup, unique
 
 
 TARGETS = {'pcb': 'PCB', 'schematic': '原理图'}
 ACTIONS = {'add': '添加元件', 'remove': '移除元件', 'ref': '修改属性', 'device': '修改属性',
-           'value': '修改属性', 'net': '修改网络', 'erc': '电气错误'}
+           'value': '修改属性', 'net': '修改网络', 'erc': '电气错误', 'diffpair': '差分对', 'width': '设计规则'}
 PROPERTIES = {'ref': '位号', 'device': '器件 / 封装', 'value': '数值 / 型号'}
 UID = references.UID
 PENDING = references.PENDING
 
 
-def stamp(document, target):
-    payload = json.dumps((target, document), sort_keys=True, separators=(',', ':')).encode('ascii')
+def stamp(document, target, include_rules=False):
+    payload = json.dumps((target, include_rules, document), sort_keys=True, separators=(',', ':')).encode('ascii')
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -78,16 +78,31 @@ def with_designator(item, source):
 
 
 class Transfer:
-    def __init__(self, document, target, catalog=None):
+    def __init__(self, document, target, catalog=None, *, include_rules=False):
         lookup(target, TARGETS, '变更目标')
+        if type(include_rules) is not bool or (include_rules and target != 'pcb'):
+            raise ProjectError('include_rules 是仅用于导入 PCB 的布尔值')
         self.document, self.target = document, target
+        self.include_rules = include_rules
         self.catalog = library.Catalog(document['library']) if catalog is None else catalog
         self.diagram, self.layout = document['schematic'], document['pcb']
-        self.parts = {part[UID]: part for part in schematic.all_parts(self.diagram)}
+        self.parts = {part[UID]: part for part in schematic.active_parts(self.diagram, self.catalog, purpose='to_pcb')}
         self.sheets = {part[UID]: sheet['id'] for sheet in self.diagram['sheets'] for part in sheet['parts']}
+        self.shielded = self.sheets.keys() - self.parts.keys()
         self.places = {place[UID]: place for place in self.layout['placements']}
-        nets, issues, _ = schematic.analyze(self.diagram, catalog=self.catalog)
-        self.from_schematic = pins_by_name(nets, {part['ref']: identity for identity, part in self.parts.items()})
+        self.short_aliases = {}
+        wire_data = {}
+        nets, issues, _ = schematic.analyze(self.diagram, catalog=self.catalog, short_aliases=self.short_aliases, wire_data=wire_data)
+        self.aliases = {**self.short_aliases, **wire_data['aliases']}
+        self.from_pairs = {pair['id']: pair for pair in self.layout.get('diff_pairs', []) if 'source' in pair}
+        self.to_pairs = {}
+        if include_rules:
+            for source_kind, pairs in (('marker', wire_data['pairs']), ('manual', self.diagram.get('diff_pairs', []))):
+                for pair in pairs:
+                    identity = network_marks.pair_key('Sch', f'{source_kind}:{pair["id"]}')
+                    self.to_pairs[identity] = {**pair, 'id': identity, 'source': 'schematic', 'origin': source_kind}
+        self.from_schematic = pins_by_name(schematic.pcb_nets(nets, self.parts.values()),
+                                          {part['ref']: identity for identity, part in self.parts.items()})
         self.from_board = pins_by_name(self.layout['nets'], {place['ref']: identity for identity, place in self.places.items()})
         self.rows = {}
         self.errors = [issue for issue in issues if issue['severity'] == 'error'] if target == 'pcb' else []
@@ -98,6 +113,8 @@ class Transfer:
                          focus={'view': 'schematic', 'sheet': issue['sheet'], 'kind': kind, 'ref': ref, 'at': issue.get('at', [])})
         else:
             self.compare()
+            if include_rules:
+                self.compare_rules(set(self.from_schematic.values()) | set(self.layout['local_nets']))
 
     def location(self, identity):
         if (self.target == 'schematic' or identity not in self.places) and identity in self.parts:
@@ -117,11 +134,12 @@ class Transfer:
         target, source = (self.places, self.parts) if forward else (self.parts, self.places)
         for identity in dict.fromkeys((*target, *source)):
             before, after = target.get(identity), source.get(identity)
+            shielded = identity in self.shielded
             if before is None:
                 self.add(('add', identity), after['ref'], '', references.display(after), detail='元件',
-                         reason='' if forward else 'PCB 独有的元件不能添加到原理图')
+                         reason='' if forward else '原理图已屏蔽此元件' if shielded else 'PCB 独有的元件不能添加到原理图')
             elif after is None:
-                self.add(('remove', identity), before['ref'], references.display(before), '', detail='元件',
+                self.add(('remove', identity), before['ref'], references.display(before), '', detail='元件 · 原理图已屏蔽' if shielded else '元件',
                          reason='' if forward else 'PCB 缺少此元件，原理图不会删除它')
             else:
                 self.compare_part(identity, before, after)
@@ -155,13 +173,39 @@ class Transfer:
         if 'value' in after and before.get('value') != after['value']:
             self.add(('value', identity), subject, before.get('value', ''), after['value'], detail=PROPERTIES['value'])
 
+    def compare_rules(self, names):
+        def summary(pair):
+            return f'+ {pair["positive"]}  /  − {pair["negative"]}' if pair else ''
+
+        local_ids = {pair['id'] for pair in self.layout.get('diff_pairs', []) if 'source' not in pair}
+        for identity in sorted(self.from_pairs.keys() | self.to_pairs.keys()):
+            old, new = self.from_pairs.get(identity), self.to_pairs.get(identity)
+            if old == new:
+                continue
+            pair = new or old
+            missing = network_marks.pair_nets(new) - names if new else set()
+            reason = ('目标板有相同 ID 的手工差分对' if identity in local_ids else
+                      f'找不到网络 {"、".join(sorted(missing))}' if missing else '')
+            origin = {'marker': '标识生成', 'manual': '手工定义'}.get(pair.get('origin'), '原理图')
+            change = '同步' if old and new else '添加' if new else '移除'
+            self.add(('diffpair', identity), pair['name'], summary(old), summary(new),
+                     detail=f'{change} / {origin}', reason=reason, focus={})
+        if widths := self.diagram.get('pcb_widths'):
+            previous = self.layout['rules']
+            if any(previous.get(key) != value for key, value in widths.items()):
+                def width_text(settings):
+                    return ' / '.join(f'{settings[key]:g}' if key in settings else '—' for key in network_marks.WIDTH_FIELDS) + ' mm'
+
+                self.add(('width', 'routing'), '导线线宽', width_text(previous), width_text(widths), detail='最小 / 默认 / 最大', focus={})
+
     def device_text(self, symbol, item):
         return f'{symbol} / {item["footprint"]}' if symbol else item['footprint']
 
     def report(self):
         rows = list(self.rows.values())
         count = sum(row['allowed'] for row in rows)
-        return {'target': self.target, 'revision': self.document['revision'], 'preview': stamp(self.document, self.target), 'rows': rows,
+        return {'target': self.target, 'revision': self.document['revision'], 'include_rules': self.include_rules,
+                 'preview': stamp(self.document, self.target, self.include_rules), 'rows': rows,
                 'count': count, 'warnings': len(rows) - count, 'blocked': bool(self.errors)}
 
     def selected(self, changes):
@@ -234,11 +278,32 @@ class Transfer:
                 raise ProjectError(f'{ref} 仍有旧焊盘网络，请同时勾选旧网络的移除项')
             groups[name].append([ref, pad])
         nets = [{'name': name, 'pins': sorted(members)} for name, members in sorted(groups.items())]
-        project.reassign_net_references(self.layout, net_renames(self.from_board, pins), nets, update_copper=update_track_nets)
+        before = pin_groups(self.from_board)
+        copper_names = {item['net'] for item in project.copper_records(self.layout)} if self.aliases else set()
+        merges = {old: target for old, members in before.items()
+                  if (target := self.aliases.get(old)) and all(pins.get(pin) == target for pin in members)
+                  and (all(pins.get(pin) == target for pin in before[target]) if target in before else target not in copper_names)}
+        project.reassign_net_references(self.layout, net_renames(self.from_board, pins), nets,
+                                        update_copper=update_track_nets, merges=merges)
         self.layout.update(placements=list(active.values()), nets=nets)
+        self.apply_rules(keys)
+
+    def apply_rules(self, keys):
+        changed = {identity for kind, identity, *_ in keys if kind == 'diffpair'}
+        if changed:
+            names = board.net_names(self.layout)
+            selected = [self.to_pairs[key] for key in sorted(changed) if key in self.to_pairs]
+            for pair in selected:
+                if missing := network_marks.pair_nets(pair) - names:
+                    raise ProjectError(f'请同时勾选差分对 {pair["name"]} 的网络变更：{"、".join(sorted(missing))}')
+            self.layout['diff_pairs'] = [pair for pair in self.layout.get('diff_pairs', []) if pair['id'] not in changed] + selected
+        if ('width', 'routing') in keys:
+            self.layout['rules'].update(self.diagram['pcb_widths'])
 
     def place_new(self, active, add):
-        occupied = [board.footprint_bounds(place, self.catalog) for place in active.values()]
+        layers = board.copper_layers(self.layout)
+        occupied = [board.footprint_bounds(place, self.catalog, layers) for place in active.values()]
+        occupied.extend(board.independent_pad_bounds(self.layout))
         outer = profile.Boundary(self.layout['outline'])
         cutouts = [profile.Boundary(cutout['shape']) for cutout in self.layout['cutouts']]
         keepouts = board.Keepouts(self.layout, self.catalog)
@@ -246,18 +311,21 @@ class Transfer:
             at = project.arrange(part['footprint'], self.layout, occupied, outer, cutouts, keepouts, self.catalog)
             place = {UID: part[UID], **references.component(part), 'at': at, 'rotation': 0, 'side': 'top'}
             active[part[UID]] = place
-            occupied.append(board.footprint_bounds(place, self.catalog))
+            occupied.append(board.footprint_bounds(place, self.catalog, layers))
 
 
 def apply(document, data, catalog):
     target = data['target']
     lookup(target, TARGETS, '变更目标')
-    if data['preview'] != stamp(document, target):
+    include_rules = data.get('include_rules', False)
+    if type(include_rules) is not bool or ('include_rules' in data and target != 'pcb'):
+        raise ProjectError('include_rules 是仅用于导入 PCB 的布尔值')
+    if data['preview'] != stamp(document, target, include_rules):
         raise ProjectError('工程已变化，请重新预览变更')
     update = data.get('update_track_nets', True)
     if type(update) is not bool or (target != 'pcb' and 'update_track_nets' in data):
         raise ProjectError('update_track_nets 是仅用于导入 PCB 的布尔值')
-    Transfer(document, target, catalog).apply(data['changes'], update)
+    Transfer(document, target, catalog, include_rules=include_rules).apply(data['changes'], update)
 
 
 def write_report(report, path, changes=None):

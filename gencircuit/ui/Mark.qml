@@ -10,6 +10,8 @@ Canvas {
     onInkChanged: requestPaint()
     onWidthChanged: requestPaint()
     onHeightChanged: requestPaint()
+    onAvailableChanged: if (available) requestPaint()
+    onVisibleChanged: if (visible) requestPaint()
     onPaint: {
         const ctx = getContext("2d")
         ctx.reset()
@@ -89,12 +91,47 @@ Canvas {
         case "busentry":
             trace([[3,5],[10,5],[15,10],[15,16]], false); ring(15,16,1.2); break
         case "label":
-            trace([[3,6],[13,6],[17,10],[13,14],[3,14]], true); ring(7,10,1.1); break
+            rectangle(3,3.5,14,11.5); trace([[7.2,12],[7.2,6.5],[12.8,12],[12.8,6.5]], false); trace([[10,15],[10,18]], false); break
         case "port":
             trace([[2,10],[6,10]], false); trace([[6,5],[13,5],[18,10],[13,15],[6,15]], true); trace([[9,7],[9,13]], false); break
         case "connector":
-            trace([[2,10],[6,10]], false); trace([[6,6],[14,6],[18,10],[14,14],[6,14]], true); trace([[9,10],[13,10]], false); break
+            trace([[2.5,5.5],[7,10],[2.5,14.5]], false); trace([[7,5.5],[11.5,10],[7,14.5]], false); trace([[11.5,10],[17.5,10]], false); break
+        case "link":
+            trace([[8,13],[5,15],[3,13],[3,10],[8,5],[11,5],[13,7]], false)
+            trace([[12,7],[15,5],[17,7],[17,10],[12,15],[9,15],[7,13]], false)
+            trace([[7,13],[13,7]], false); break
         case "noconnect": trace([[5,5],[15,15]], false); trace([[15,5],[5,15]], false); break
+        case "short":
+            trace([[2,10],[18,10]], false); ctx.beginPath(); ctx.moveTo(5,10); ctx.lineTo(10,7); ctx.lineTo(15,10); ctx.lineTo(10,13); ctx.closePath(); ctx.fill(); break
+        case "power-vcc":
+        case "power-5v":
+            trace([[3,9],[17,9]], false); trace([[10,9],[10,17]], false)
+            ctx.lineWidth = 1; ctx.font = "bold 6px sans-serif"; ctx.textAlign = "center"
+            ctx.fillText(glyph === "power-vcc" ? "VCC" : "+5V", 10, 7); break
+        case "power-gnd":
+        case "power-pe":
+            trace([[10,3],[10,10]], false); trace([[5,10],[15,10]], false)
+            trace([[7,13],[13,13]], false); trace([[9,16],[11,16]], false)
+            if (glyph === "power-pe") ring(10,10,8.5)
+            break
+        case "power-agnd":
+            trace([[10,3],[10,9]], false); trace([[3,9],[17,9],[10,17]], true); break
+        case "diffmarker":
+            trace([[2,7],[6,7],[9,4.5],[12,4.5],[15,7],[18,7]], false)
+            trace([[2,12],[6,12],[9,15],[12,15],[15,12],[18,12]], false); break
+        case "probe":
+            ring(4, 16.5, 1.6)
+            trace([[5,15],[8,10],[10.2,4.8],[12.6,5.9],[10.3,11.5],[8,12],[5,15]], false)
+            ctx.beginPath(); ctx.moveTo(12.2,5.7); ctx.bezierCurveTo(14,1,17,3,16.4,7); ctx.quadraticCurveTo(16,10,18,11); ctx.stroke(); break
+        case "mask":
+            rectangle(2.5, 3.5, 15, 13)
+            trace([[5,9],[7.4,6],[9.8,9]], true); break
+        case "shield":
+            rectangle(4, 4, 12, 12)
+            trace([[5,11],[11,5]], false); trace([[6,15],[15,6]], false)
+            trace([[10,15],[15,10]], false); trace([[7,5],[15,13]], false); trace([[5,8],[12,15]], false); break
+        case "junction":
+            trace([[6,3],[6,17]], false); trace([[6,10],[17,10]], false); ctx.beginPath(); ctx.arc(6,10,2.1,0,Math.PI*2); ctx.fill(); break
         case "block":
             rectangle(5,3,10,14); trace([[5,7],[15,7]], false); trace([[2,11],[5,11]], false); trace([[15,14],[18,14]], false); break
         case "text":
@@ -103,6 +140,10 @@ Canvas {
             ring(4,15,1.8); ring(16,5,1.8); trace([[6,15],[8,15],[13,9],[13,5],[14.4,5]], false); break
         case "via": ring(10,10,6.5); ring(10,10,2.2); break
         case "terminal": ring(5,10,2.4); trace([[7.5,10],[17,10]], false); break
+        case "pad": trace([[6,3],[14,3],[17,6],[17,14],[14,17],[6,17],[3,14],[3,6]], true); ring(10,10,2.5); break
+        case "shapedpad":
+            trace([[3,4],[12,4],[17,9],[11,9],[11,16],[3,16]], true)
+            ring(7,10,1.45); break
         case "line": trace([[4,16],[16,4]], false); break
         case "polyline": trace([[3,15],[8,7],[12,11],[17,4]], false); break
         case "arc":
@@ -131,6 +172,35 @@ Canvas {
             trace([[3,6.5],[10,10.5],[17,6.5]], false); trace([[10,10.5],[10,18]], false); break
         case "image":
             rectangle(2.5,4,15,12); ring(7,8,1.2); trace([[3,14],[7,11],[10,13],[14,8],[17,11]], false); break
+        case "table":
+            rectangle(2.5,3.5,15,13); trace([[2.5,8],[17.5,8]], false); trace([[2.5,12],[17.5,12]], false)
+            trace([[7.5,8],[7.5,16.5]], false); trace([[12.5,8],[12.5,16.5]], false); break
+        case "table-above": case "table-below": case "table-left": case "table-right":
+        case "table-deleteRows": case "table-deleteColumns": {
+            const vertical = ["table-left", "table-right", "table-deleteColumns"].includes(glyph)
+            ctx.translate(10,10); if (vertical) ctx.rotate(-Math.PI / 2); ctx.translate(-10,-10)
+            const remove = glyph.startsWith("table-delete")
+            const before = ["table-above", "table-right"].includes(glyph)
+            const top = remove ? 4 : before ? 8 : 2
+            rectangle(3,top,14,10); trace([[3,top+5],[17,top+5]], false); trace([[10,top],[10,top+10]], false)
+            if (remove) { trace([[6.5,2],[13.5,17]], false); trace([[13.5,2],[6.5,17]], false) }
+            else {
+                const mid = before ? 4 : 16
+                ctx.lineWidth = 1.65; trace([[7,mid],[13,mid]], false); trace([[10,mid-2.4],[10,mid+2.4]], false)
+            }
+            break
+        }
+        case "table-merge": case "table-split":
+            rectangle(2.5,4,15,12); trace([[2.5,10],[17.5,10]], false)
+            trace([[10,10],[10,16]], false)
+            if (glyph === "table-split") { ctx.setLineDash([1.5,2]); trace([[10,4],[10,10]], false); ctx.setLineDash([]) }
+            else { trace([[5,7],[8,7]], false); trace([[12,7],[15,7]], false) }
+            break
+        case "table-border": rectangle(3,3,14,14); trace([[3,10],[17,10]], false); trace([[10,3],[10,17]], false); break
+        case "table-vertical":
+            trace([[3,3],[17,3]], false); trace([[10,7],[10,17]], false); trace([[6.5,9.5],[10,6],[13.5,9.5]], false); break
+        case "table-horizontal":
+            trace([[3,4],[17,4]], false); trace([[6,8],[14,8]], false); trace([[3,12],[17,12]], false); trace([[6,16],[14,16]], false); break
         case "grid":
             for (let row of [4,10,16]) for (let column of [4,10,16]) ctx.fillRect(column - 1,row - 1,2,2)
             break

@@ -1,12 +1,30 @@
 from PySide6.QtCore import QBuffer, QIODevice, QMarginsF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QGuiApplication, QPageLayout, QPageSize, QPainter, QPdfWriter
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QGuiApplication, QImage, QPageLayout, QPageSize, QPainter, QPdfWriter
 
 from . import library, paint, schematic
 from .project import ProjectError, find
 from .storage import atomic_write
 
 
-def draw_page(painter, width, height, document_name, sheet, junctions, number, total, catalog, pages):
+def graphic_image(item, transparent=True):
+    bounds = paint.graphic_area(item).boundingRect()
+    scale = min(4, 2024 / max(bounds.width(), bounds.height()))
+    width, height = (max(1, round(extent * scale)) + 24 for extent in (bounds.width(), bounds.height()))
+    image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent if transparent else Qt.GlobalColor.white)
+    painter = QPainter(image)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(width / 2, height / 2)
+        painter.scale(scale, scale)
+        painter.translate(-bounds.center())
+        paint.draw_sheet_graphic(painter, item, 1 / scale)
+    finally:
+        painter.end()
+    return image
+
+
+def draw_page(painter, width, height, document_name, sheet, junctions, number, total, catalog, pages, shield_style=None):
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     font = QFont('Segoe UI')
     font.setPixelSize(23)
@@ -33,7 +51,7 @@ def draw_page(painter, width, height, document_name, sheet, junctions, number, t
     painter.translate(drawing.center())
     painter.scale(scale, scale)
     painter.translate(-(left + right) / 2, -(top + bottom) / 2)
-    paint.draw_schematic(painter, sheet, 1 / scale, junctions, catalog=catalog, pages=pages)
+    paint.draw_schematic(painter, sheet, 1 / scale, junctions, {'shield_style': shield_style}, catalog=catalog, pages=pages)
     painter.restore()
 
 
@@ -64,7 +82,8 @@ def write_schematic_pdf(document, target, sheet_id=None):
         for index, sheet in enumerate(sheets):
             if index and not writer.newPage():
                 raise ProjectError('无法添加 PDF 图页')
-            draw_page(painter, writer.width(), writer.height(), document['name'], sheet, junctions[sheet['id']], index + 1, len(sheets), catalog, pages)
+            draw_page(painter, writer.width(), writer.height(), document['name'], sheet, junctions[sheet['id']], index + 1,
+                      len(sheets), catalog, pages, diagram.get('shield_style'))
     finally:
         painter.end()
     del writer

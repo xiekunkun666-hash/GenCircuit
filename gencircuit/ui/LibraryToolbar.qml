@@ -71,6 +71,7 @@ Rectangle {
         Gap {}
         Tool { objectName: "libraryTool-pin"; visible: !toolbar.footprintMode; glyph: "terminal"; tip: "放置引脚 (P)"; active: toolbar.editor.activeTool === "pin"; onClicked: toolbar.choose("pin") }
         Tool { objectName: "libraryTool-pad"; visible: toolbar.footprintMode; glyph: "via"; tip: "放置单焊盘 (P)"; active: toolbar.editor.activeTool === "pad"; onClicked: toolbar.choose("pad") }
+        Tool { objectName: "libraryTool-shapedpad"; visible: toolbar.footprintMode; glyph: "shapedpad"; tip: "异形焊盘"; active: toolbar.editor.activeTool === "shapedpad"; onClicked: toolbar.choose("shapedpad") }
         Tool { objectName: "libraryTool-line"; glyph: "line"; tip: toolbar.footprintMode ? "顶层丝印 · 直线" : "放置直线"; active: toolbar.editor.activeTool === "line"; onClicked: toolbar.choose("line") }
         Tool { objectName: "libraryTool-rect"; glyph: "outline"; tip: toolbar.footprintMode ? "顶层丝印 · 矩形" : "放置矩形"; active: toolbar.editor.activeTool === "rect"; onClicked: toolbar.choose("rect") }
         Tool { objectName: "libraryTool-circle"; glyph: "circle"; tip: toolbar.footprintMode ? "顶层丝印 · 圆形" : "放置圆形"; active: toolbar.editor.activeTool === "circle"; onClicked: toolbar.choose("circle") }

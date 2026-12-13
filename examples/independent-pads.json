@@ -1,0 +1,13 @@
+{
+  "base_revision": 1,
+  "ops": [
+    {"op": "pcb.stackup", "count": 4},
+    {"op": "pcb.net.add", "name": "TEST"},
+    {"op": "pad.add", "id": "TopTest", "number": "1", "at": [12, 10], "net": "TEST", "drill": 0, "shape": "rect", "size": [3, 2], "corner": 20, "rotation": 30, "mask": 0.13, "paste": -0.2},
+    {"op": "pad.add", "id": "Slot", "number": "2", "at": [25, 10], "net": "TEST", "drill": 1, "slot": 2.4, "shape": "oval", "size": [3.8, 2.4], "rotation": 30},
+    {"op": "pad.add", "id": "BottomTest", "number": "3", "at": [25, 22], "net": "TEST", "drill": 0, "side": "B.Cu", "size": [2, 2]},
+    {"op": "pad.add", "id": "Mount", "number": "4", "at": [40, 24], "net": null},
+    {"op": "track.add", "id": "TopTrace", "net": "TEST", "layer": "F.Cu", "points": [[12, 10], [25, 10]]},
+    {"op": "track.add", "id": "BottomTrace", "net": "TEST", "layer": "B.Cu", "points": [[25, 10], [25, 22]]}
+  ]
+}

@@ -112,16 +112,61 @@ ApplicationWindow {
         height: visible ? implicitHeight : 0
         enabled: visible
     }
+    component PadOutlineHint: Rectangle {
+        id: outlineHint
+        required property var outlineTool
+        required property string mode
+        readonly property bool editing: mode === "padoutline"
+        visible: mode === "shapedpad" || editing
+        anchors.top: parent.top; anchors.topMargin: 11; anchors.horizontalCenter: parent.horizontalCenter
+        width: Math.max(0, Math.min(parent.width - 24, 402)); height: 48
+        radius: 8; color: theme.panel; border.color: theme.accentBorder
+        RowLayout {
+            anchors.fill: parent; anchors.margins: 8; spacing: 8
+            Rectangle {
+                Layout.preferredWidth: 29; Layout.preferredHeight: 29; radius: 6; color: theme.selected
+                visible: outlineHint.width > 230
+                Mark { anchors.centerIn: parent; width: 18; height: 18; glyph: "shapedpad"; ink: theme.accent }
+            }
+            ColumnLayout {
+                Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 1
+                Text {
+                    Layout.fillWidth: true; elide: Text.ElideRight
+                    text: outlineHint.editing ? "编辑焊盘形状" : "放置异形焊盘"
+                    color: theme.text; font.pixelSize: 12; font.weight: Font.DemiBold
+                }
+                Text {
+                    Layout.fillWidth: true; elide: Text.ElideRight
+                    text: outlineHint.editing ? "拖顶点 · 双击改坐标 / 加点 · Delete 删点" : "点击加点 · 右键 / Enter 闭合 · Esc 取消"
+                    color: theme.muted; font.pixelSize: 11
+                }
+            }
+            ActionButton {
+                visible: !outlineHint.editing && outlineHint.width > 190
+                outlined: true; Layout.preferredHeight: 27
+                text: (outlineHint.outlineTool ? outlineHint.outlineTool.cornerLabel : "45°") + " · L"
+                tip: "切换 45°、90°、任意角度"
+                onClicked: { outlineHint.outlineTool.cycleCorner(); root.focusCanvas() }
+            }
+        }
+    }
     component ArrangementItem: MenuItem {
         id: entry
         required property string chord
+        property string glyph: ""
         contentItem: RowLayout {
             spacing: 14
+            Mark { visible: !!entry.glyph; Layout.preferredWidth: 17; Layout.preferredHeight: 17; glyph: entry.glyph; ink: theme.muted }
             SmallText { text: entry.text; color: entry.enabled ? theme.text : theme.soft }
             Item { Layout.fillWidth: true }
             SmallText { text: entry.chord; font.family: "monospace"; color: entry.enabled ? theme.accent : theme.soft }
         }
         background: Rectangle { color: entry.highlighted ? theme.selected : "transparent"; radius: 4 }
+    }
+    component SchematicItem: ArrangementItem {
+        visible: root.designMode && !root.boardMode
+        height: visible ? implicitHeight : 0
+        enabled: visible
     }
     component PreviewPane: BoardPreview {
         readonly property var frame: root.homeMode ? null : workspaceArea.frameFor("preview:" + kind)
@@ -254,12 +299,29 @@ ApplicationWindow {
         pendingAlignment = ""
         backend.setTool(tool)
         if (tool === "select") backend.setSelectionMode("rect")
-        if (tool === "part") showBottom("library", false)
+        if (tool === "part") { bottomDock.showParts(); showBottom("library", false) }
         else if (bottomPage === "library") docks.dismiss("library")
         if (!["select", "pan", "wire"].includes(tool)) showRight("properties")
         if (tool === "array") arrayInspector.begin()
         if (tool === "region") regionInspector.begin()
         surface.forceActiveFocus()
+    }
+    function openTablePlacement() {
+        if (!designMode || boardMode) return
+        resetArrangementKeys()
+        pendingAlignment = ""
+        jumpPanel.dismiss(false)
+        tablePlacementDialog.begin()
+    }
+    function tableCommand(command) {
+        surface.forceActiveFocus()
+        if (command === "merge" && surface.tableTool.info.mergeWarn) tableMergeDialog.open()
+        else surface.tableTool.command(command)
+    }
+    function removeDesignObject() {
+        if (surface.tableTool.cellMode) surface.tableTool.command("clearText")
+        else if (backend.activeTool === "padoutline") surface.padOutline.deleteVertex()
+        else backend.remove()
     }
     function stopCanvasTool() {
         if (["measure", "array", "region", "transfer"].includes(backend.activeTool)) backend.setTool("select")
@@ -468,9 +530,27 @@ ApplicationWindow {
     Action { id: saveAsAction; text: "另存为…"; enabled: backend.hasProject; shortcut: "Ctrl+Shift+S"; onTriggered: root.saveDocument(true) }
     Action { id: undoAction; text: "撤销"; enabled: !root.homeMode && backend.canUndo; shortcut: StandardKey.Undo; onTriggered: backend.undo() }
     Action { id: redoAction; text: "重做"; enabled: !root.homeMode && backend.canRedo; shortcut: StandardKey.Redo; onTriggered: backend.redo() }
-    Action { id: copyAction; text: "复制"; enabled: root.libraryMode ? root.libraryEditor.canCopy : root.designMode && backend.canCopy; onTriggered: { if (root.libraryMode) root.libraryEditor.copySelection(); else backend.copySelection(); root.focusCanvas() } }
-    Action { id: cutAction; text: "剪切"; enabled: root.libraryMode ? root.libraryEditor.canCopy : root.designMode && backend.canCut; onTriggered: { if (root.libraryMode) root.libraryEditor.cutSelection(); else backend.cutSelection(); root.focusCanvas() } }
-    Action { id: pasteAction; text: "粘贴"; enabled: root.libraryMode ? root.libraryEditor.canPaste : root.designMode && backend.canPaste; onTriggered: { if (root.libraryMode) librarySurface.paste(); else surface.paste(); root.focusCanvas() } }
+    Action {
+        id: copyAction; text: "复制"
+        enabled: root.libraryMode ? root.libraryEditor.canCopy : root.designMode && backend.canCopy
+        onTriggered: {
+            if (root.libraryMode) root.libraryEditor.copySelection()
+            else if (surface.tableTool.cellMode) surface.tableTool.copy(false)
+            else backend.copySelection()
+            root.focusCanvas()
+        }
+    }
+    Action {
+        id: cutAction; text: "剪切"
+        enabled: root.libraryMode ? root.libraryEditor.canCopy : root.designMode && backend.canCut
+        onTriggered: {
+            if (root.libraryMode) root.libraryEditor.cutSelection()
+            else if (surface.tableTool.cellMode) surface.tableTool.copy(true)
+            else backend.cutSelection()
+            root.focusCanvas()
+        }
+    }
+    Action { id: pasteAction; text: "粘贴"; enabled: root.libraryMode ? root.libraryEditor.canPaste : root.designMode && (surface.tableTool.cellMode ? surface.tableTool.canPaste : backend.canPaste); onTriggered: { if (root.libraryMode) librarySurface.paste(); else surface.paste(); root.focusCanvas() } }
     Action { id: arrayAction; text: "阵列对象…"; enabled: root.designMode && backend.canArray; onTriggered: root.pickTool("array") }
     Action {
         id: transferLayoutAction
@@ -532,7 +612,7 @@ ApplicationWindow {
     Shortcut { sequence: "Shift+F"; enabled: root.previewMode && boardPreview.canvasFocused && root.previewKind === "2d"; onActivated: boardPreview.flipSide() }
     Shortcut { sequence: "Escape"; enabled: root.previewMode && boardPreview.canvasFocused; onActivated: if (!root.resetArrangementKeys()) root.switchView("pcb") }
     Shortcut { sequence: "R"; enabled: surface.activeFocus; onActivated: backend.rotate() }
-    Shortcut { sequence: "Delete"; enabled: surface.activeFocus; onActivated: backend.remove() }
+    Shortcut { sequence: "Delete"; enabled: surface.activeFocus; onActivated: root.removeDesignObject() }
     Shortcut { sequences: [StandardKey.Copy]; enabled: root.canvasFocused && copyAction.enabled; onActivated: copyAction.trigger() }
     Shortcut { sequences: [StandardKey.Cut]; enabled: root.canvasFocused && cutAction.enabled; onActivated: cutAction.trigger() }
     Shortcut { sequences: [StandardKey.Paste]; enabled: root.canvasFocused && pasteAction.enabled; onActivated: pasteAction.trigger() }
@@ -546,7 +626,7 @@ ApplicationWindow {
             else surface.cancel()
         }
     }
-    Shortcut { sequences: ["Return", "Enter"]; enabled: surface.activeFocus; onActivated: root.finishCanvasTool() }
+    Shortcut { sequences: ["Return", "Enter"]; enabled: surface.activeFocus; onActivated: if (surface.tableTool.cellMode) surface.tableTool.startEdit(); else root.finishCanvasTool() }
     Shortcut { sequence: "Backspace"; enabled: surface.activeFocus; onActivated: surface.backPoint() }
     Shortcut { sequence: "S"; enabled: (surface.activeFocus || librarySurface.activeFocus) && !root.homeMode; onActivated: docks.toggleZone("bottom") }
     Shortcut {
@@ -558,20 +638,31 @@ ApplicationWindow {
         }
     }
     Shortcut { sequence: "Alt+B"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("bus") }
+    Shortcut { sequence: "Alt+J"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("junction") }
     Shortcut { sequence: "Alt+L"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("graphic-polyline") }
     Shortcut { sequence: "Alt+A"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("graphic-arc") }
     Shortcut { sequence: "Alt+Z"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("graphic-bezier") }
+    Shortcut { sequence: "Alt+C"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("graphic-circle") }
+    Shortcut { sequence: "Alt+E"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("graphic-ellipse") }
     Shortcut { sequence: "Alt+R"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("graphic-rect") }
+    Shortcut { sequence: "Alt+W"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("wire") }
+    Shortcut { sequence: "Alt+N"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("label") }
+    Shortcut { sequence: "Alt+T"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("text") }
+    Shortcut { sequence: "Shift+F"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("part") }
     Shortcut { sequence: "L"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("label") }
+    Shortcut { sequence: "L"; enabled: surface.activeFocus && backend.activeTool === "shapedpad"; onActivated: surface.padOutline.cycleCorner() }
     Shortcut { sequence: "Shift+L"; enabled: surface.activeFocus && !root.boardMode; onActivated: root.pickTool("connector") }
     Shortcut { sequence: "J"; enabled: surface.activeFocus && root.designMode; onActivated: quickJumpMenu.popup(surface, 12, 12) }
-    Shortcut { sequence: "P"; enabled: surface.activeFocus && jumpPanel.visible; onActivated: jumpPanel.step(-1) }
+    Shortcut {
+        sequence: "P"; enabled: surface.activeFocus && (jumpPanel.visible || root.boardMode)
+        onActivated: if (jumpPanel.visible) jumpPanel.step(-1); else root.pickTool("pad")
+    }
     Shortcut { sequence: "N"; enabled: surface.activeFocus && (!root.boardMode || jumpPanel.visible); onActivated: if (jumpPanel.visible) jumpPanel.step(1); else root.pickTool("noconnect") }
     Shortcut {
         sequence: "T"; enabled: root.canvasFocused && (root.arrangementStage === 2 || surface.activeFocus)
         onActivated: if (root.arrangementStage === 2) root.arrangeWindows("grid"); else { root.resetArrangementKeys(); root.pickTool(root.boardMode ? "silktext" : "text") }
     }
-    Shortcut { sequence: "F2"; enabled: surface.activeFocus && !root.boardMode; onActivated: sheetNameDialog.begin(backend.currentSheet) }
+    Shortcut { sequence: "F2"; enabled: surface.activeFocus && !root.boardMode; onActivated: if (surface.tableTool.cellMode) surface.tableTool.startEdit(); else sheetNameDialog.begin(backend.currentSheet) }
     Shortcut { sequence: "X"; enabled: surface.activeFocus && root.boardMode; onActivated: root.pickTool("route") }
     Shortcut { sequence: "Ctrl+Shift+X"; enabled: surface.activeFocus && transferLayoutAction.enabled; onActivated: transferLayoutAction.trigger() }
     Shortcut { sequence: "Shift+P"; enabled: surface.activeFocus && root.boardMode && backend.canPlaceInRegion; onActivated: root.pickTool("region") }
@@ -599,7 +690,10 @@ ApplicationWindow {
     Shortcut { sequence: "Shift+B"; enabled: surface.activeFocus && root.boardMode; onActivated: rebuildPoursAction.trigger() }
     Shortcut { sequence: "R"; enabled: librarySurface.activeFocus; onActivated: root.libraryEditor.rotate() }
     Shortcut { sequence: "P"; enabled: librarySurface.activeFocus; onActivated: root.pickLibraryTool(root.libraryEditor.kind === "symbol" ? "pin" : "pad") }
-    Shortcut { sequence: "Delete"; enabled: librarySurface.activeFocus; onActivated: root.libraryEditor.remove() }
+    Shortcut { sequence: "Delete"; enabled: librarySurface.activeFocus; onActivated: if (root.libraryEditor.activeTool === "padoutline") librarySurface.padOutline.deleteVertex(); else root.libraryEditor.remove() }
+    Shortcut { sequence: "L"; enabled: librarySurface.activeFocus && root.libraryEditor.activeTool === "shapedpad"; onActivated: librarySurface.padOutline.cycleCorner() }
+    Shortcut { sequence: "Backspace"; enabled: librarySurface.activeFocus && root.libraryEditor.activeTool === "shapedpad"; onActivated: librarySurface.backPoint() }
+    Shortcut { sequences: ["Return", "Enter"]; enabled: librarySurface.activeFocus && ["shapedpad", "padoutline"].includes(root.libraryEditor.activeTool); onActivated: librarySurface.finish() }
     Shortcut { sequence: "Escape"; enabled: librarySurface.activeFocus; onActivated: if (!root.resetArrangementKeys()) librarySurface.cancel() }
 
     menuBar: MenuBar {
@@ -697,7 +791,13 @@ ApplicationWindow {
             MenuItem { text: "打开 LED 示例"; onTriggered: root.newDocument(true) }
             MenuSeparator {}
             MenuItem { action: saveAction }
-            MenuItem { action: saveAsAction }
+            Menu {
+                objectName: "fileSaveAsMenu"
+                title: "另存为"
+                enabled: backend.hasProject && !root.homeMode
+                MenuItem { action: saveAsAction }
+                MenuItem { objectName: "saveReuseModuleMenu"; text: "复用模块另存为…"; onTriggered: reuseDialog.begin("save", backend.currentSheet) }
+            }
             Menu {
                 title: "导出"
                 enabled: backend.hasProject && !root.homeMode
@@ -740,7 +840,7 @@ ApplicationWindow {
             MenuItem { objectName: "copyObjectsMenu"; action: copyAction; visible: root.designMode || root.libraryMode; height: visible ? implicitHeight : 0 }
             MenuItem { objectName: "pasteObjectsMenu"; action: pasteAction; visible: root.designMode || root.libraryMode; height: visible ? implicitHeight : 0 }
             MenuItem { objectName: "cutObjectsMenu"; action: cutAction; visible: root.designMode || root.libraryMode; height: visible ? implicitHeight : 0 }
-            MenuItem { text: "删除选中对象"; enabled: root.libraryMode ? root.libraryEditor.canCopy : root.designMode && backend.canRemove; onTriggered: if (root.libraryMode) root.libraryEditor.remove(); else backend.remove() }
+            MenuItem { text: surface.tableTool.cellMode ? "清除单元格文字" : "删除选中对象"; enabled: root.libraryMode ? root.libraryEditor.canCopy : root.designMode && backend.canRemove; onTriggered: if (root.libraryMode) root.libraryEditor.remove(); else root.removeDesignObject() }
             MenuItem { action: selectAllAction; text: "全选"; visible: root.libraryMode; height: visible ? implicitHeight : 0 }
             Instantiator {
                 model: root.designMode ? 1 : 0
@@ -837,35 +937,73 @@ ApplicationWindow {
         Menu {
             id: placementMenu
             title: "放置"
-            ModeItem { text: "元件"; onTriggered: root.pickTool("part") }
-            ModeItem { text: "导线"; onTriggered: root.pickTool("wire") }
-            ModeItem { objectName: "placeBusMenu"; text: "总线"; onTriggered: root.pickTool("bus") }
-            ModeItem { text: "网络标签"; onTriggered: root.pickTool("label") }
-            ModeItem { objectName: "placePortMenu"; text: "网络端口"; onTriggered: root.pickTool("port") }
-            ModeItem { text: "跨页连接标识"; onTriggered: root.pickTool("connector") }
-            ModeItem { text: "非连接标识"; onTriggered: root.pickTool("noconnect") }
-            ModeItem { objectName: "placeBlockMenu"; text: "复用模块 / 层次图"; onTriggered: root.pickTool("block") }
-            ModeItem { objectName: "placePolylineMenu"; text: "折线"; onTriggered: root.pickTool("graphic-polyline") }
-            ModeItem { objectName: "placeArcMenu"; text: "圆弧"; onTriggered: root.pickTool("graphic-arc") }
-            ModeItem { objectName: "placeBezierMenu"; text: "贝塞尔曲线"; onTriggered: root.pickTool("graphic-bezier") }
-            ModeItem { objectName: "placeCircleMenu"; text: "圆形"; onTriggered: root.pickTool("graphic-circle") }
-            ModeItem { objectName: "placeEllipseMenu"; text: "椭形"; onTriggered: root.pickTool("graphic-ellipse") }
-            ModeItem { objectName: "placeRectangleMenu"; text: "矩形"; onTriggered: root.pickTool("graphic-rect") }
-            ModeItem { text: "文本"; onTriggered: root.pickTool("text") }
-            ModeItem { objectName: "placeImageMenu"; text: "图片…"; onTriggered: imageDialog.open() }
+            SchematicItem { text: "器件…"; glyph: "part"; chord: "Shift+F"; onTriggered: root.pickTool("part") }
+            MenuSeparator { visible: root.designMode && !root.boardMode; height: visible ? implicitHeight : 0 }
+            SchematicItem { text: "导线"; glyph: "wire"; chord: "Alt+W"; onTriggered: root.pickTool("wire") }
+            SchematicItem { objectName: "placeBusMenu"; text: "总线"; glyph: "bus"; chord: "Alt+B"; onTriggered: root.pickTool("bus") }
+            SchematicItem { objectName: "placeLabelMenu"; text: "网络标签"; glyph: "label"; chord: "Alt+N"; onTriggered: root.pickTool("label") }
+            SchematicItem { id: shortPlacement; objectName: "placeShortMenu"; text: "短接符"; glyph: "short"; chord: ""; onTriggered: root.pickTool("short") }
+            Instantiator {
+                model: root.designMode && !root.boardMode ? 1 : 0
+                delegate: PowerMenu {
+                    objectName: "powerPlacementSubmenu"
+                    styles: root.backend.powerStyles
+                    onPicked: style => { root.backend.setPowerStyle(style); root.pickTool("power") }
+                }
+                onObjectAdded: (index, menu) => {
+                    for (let position = 0; position < placementMenu.count; ++position) {
+                        if (placementMenu.itemAt(position) === shortPlacement) {
+                            placementMenu.insertMenu(position + 1, menu)
+                            const entry = placementMenu.itemAt(position + 1)
+                            entry.objectName = "placePowerMenu"
+                            entry.icon.source = Qt.resolvedUrl("power-vcc.svg")
+                            entry.icon.width = 17
+                            entry.icon.height = 17
+                            return
+                        }
+                    }
+                }
+                onObjectRemoved: (index, menu) => placementMenu.removeMenu(menu)
+            }
+            SchematicItem { objectName: "placePortMenu"; text: "网络端口"; glyph: "port"; chord: ""; onTriggered: root.pickTool("port") }
+            SchematicItem { text: "跨页连接标识"; glyph: "connector"; chord: "Shift+L"; onTriggered: root.pickTool("connector") }
+            SchematicItem { objectName: "placeNoConnectMenu"; text: "非连接标识"; glyph: "noconnect"; chord: ""; onTriggered: root.pickTool("noconnect") }
+            SchematicItem { objectName: "placeJunctionMenu"; text: "连接点标识"; glyph: "junction"; chord: "Alt+J"; onTriggered: root.pickTool("junction") }
+            SchematicItem { objectName: "placeDiffMarkerMenu"; text: "差分对标识"; glyph: "diffmarker"; chord: ""; onTriggered: root.pickTool("diffmarker") }
+            SchematicItem { objectName: "placeSchematicTestpoint"; text: "测试点"; glyph: "probe"; chord: ""; onTriggered: root.pickTool("schematic-testpoint") }
+            SchematicItem { objectName: "placeMaskRegion"; text: "屏蔽区域"; glyph: "mask"; chord: ""; onTriggered: root.pickTool("mask") }
+            SchematicItem { objectName: "placePartShield"; text: "元件屏蔽…"; glyph: "shield"; chord: ""; onTriggered: partShieldDialog.begin() }
+            SchematicItem { objectName: "placeBlockMenu"; text: "复用模块 / 层次图"; glyph: "block"; chord: ""; onTriggered: reuseDialog.begin("new", backend.currentSheet) }
+            MenuSeparator { visible: root.designMode && !root.boardMode; height: visible ? implicitHeight : 0 }
+            SchematicItem { objectName: "placePolylineMenu"; text: "折线"; glyph: "polyline"; chord: "Alt+L"; onTriggered: root.pickTool("graphic-polyline") }
+            SchematicItem { objectName: "placeArcMenu"; text: "圆弧"; glyph: "arc"; chord: "Alt+A"; onTriggered: root.pickTool("graphic-arc") }
+            SchematicItem { objectName: "placeBezierMenu"; text: "贝塞尔曲线"; glyph: "bezier"; chord: "Alt+Z"; onTriggered: root.pickTool("graphic-bezier") }
+            SchematicItem { objectName: "placeCircleMenu"; text: "圆形"; glyph: "circle"; chord: "Alt+C"; onTriggered: root.pickTool("graphic-circle") }
+            SchematicItem { objectName: "placeEllipseMenu"; text: "椭形"; glyph: "ellipse"; chord: "Alt+E"; onTriggered: root.pickTool("graphic-ellipse") }
+            SchematicItem { objectName: "placeRectangleMenu"; text: "矩形"; glyph: "rect"; chord: "Alt+R"; onTriggered: root.pickTool("graphic-rect") }
+            SchematicItem { text: "文本"; glyph: "text"; chord: "Alt+T"; onTriggered: root.pickTool("text") }
+            SchematicItem { objectName: "placeImageMenu"; text: "图片…"; glyph: "image"; chord: ""; onTriggered: imageDialog.open() }
+            SchematicItem { objectName: "placeTableMenu"; text: "表格…"; glyph: "table"; chord: ""; onTriggered: root.openTablePlacement() }
             ModeItem { text: "过孔"; boardOnly: true; onTriggered: { surface.forceActiveFocus(); surface.insertVia() } }
+            ArrangementItem { objectName: "placePadMenu"; text: "焊盘"; chord: "P"; visible: root.boardMode; height: visible ? implicitHeight : 0; enabled: visible; onTriggered: root.pickTool("pad") }
+            ModeItem { objectName: "placeShapedPadMenu"; text: "异形焊盘"; boardOnly: true; onTriggered: root.pickTool("shapedpad") }
             ModeItem { text: "板框"; boardOnly: true; onTriggered: root.pickTool("outline") }
+            ModeItem { text: "禁止区域"; boardOnly: true; onTriggered: root.pickTool("keepout") }
             ModeItem { text: "挖槽区域"; boardOnly: true; onTriggered: root.pickTool("cutout") }
             ModeItem { text: "铺铜区域"; boardOnly: true; onTriggered: root.pickTool("pour") }
-            ModeItem { text: "禁止区域"; boardOnly: true; onTriggered: root.pickTool("keepout") }
             ModeItem { id: pcbTextMenu; objectName: "placeSilkText"; text: "文本"; boardOnly: true; onTriggered: root.pickTool("silktext") }
             Instantiator {
-                model: root.boardMode ? 1 : 0
+                model: root.boardMode ? ["线条", "测试点"] : []
                 delegate: Menu {
-                    title: "线条"
-                    MenuItem { objectName: "placeSilkLine"; text: "折线"; onTriggered: root.pickTool("silkline") }
-                    MenuItem { objectName: "placeSilkRectangle"; text: "矩形"; onTriggered: { backend.setSilkShapeKind("rect"); root.pickTool("silkshape") } }
-                    MenuItem { objectName: "placeSilkCircle"; text: "圆形"; onTriggered: { backend.setSilkShapeKind("circle"); root.pickTool("silkshape") } }
+                    id: pcbSubmenu
+                    required property string modelData
+                    readonly property bool isProbe: modelData === "测试点"
+                    title: modelData
+                    MenuItem { objectName: pcbSubmenu.isProbe ? "" : "placeSilkLine"; text: "折线"; visible: !pcbSubmenu.isProbe; height: visible ? implicitHeight : 0; onTriggered: root.pickTool("silkline") }
+                    MenuItem { objectName: pcbSubmenu.isProbe ? "" : "placeSilkRectangle"; text: "矩形"; visible: !pcbSubmenu.isProbe; height: visible ? implicitHeight : 0; onTriggered: { backend.setSilkShapeKind("rect"); root.pickTool("silkshape") } }
+                    MenuItem { objectName: pcbSubmenu.isProbe ? "" : "placeSilkCircle"; text: "圆形"; visible: !pcbSubmenu.isProbe; height: visible ? implicitHeight : 0; onTriggered: { backend.setSilkShapeKind("circle"); root.pickTool("silkshape") } }
+                    MenuItem { objectName: pcbSubmenu.isProbe ? "placeTestpointSingle" : ""; text: "单个"; visible: pcbSubmenu.isProbe; height: visible ? implicitHeight : 0; onTriggered: root.pickTool("testpoint") }
+                    MenuItem { objectName: pcbSubmenu.isProbe ? "placeTestpointAuto" : ""; text: "自动…"; visible: pcbSubmenu.isProbe; height: visible ? implicitHeight : 0; onTriggered: testpointAuto.begin() }
                 }
                 onObjectAdded: (index, item) => {
                     for (let menuIndex = 0; menuIndex < placementMenu.count; ++menuIndex) {
@@ -889,6 +1027,7 @@ ApplicationWindow {
                 onObjectAdded: (index, item) => placementMenu.insertMenu(0, item)
                 onObjectRemoved: (index, item) => placementMenu.removeMenu(item)
             }
+            LibraryItem { objectName: "placeLibraryShapedPad"; kindOnly: "footprint"; text: "异形焊盘"; onTriggered: root.pickLibraryTool("shapedpad") }
             LibraryItem { text: "直线"; onTriggered: root.pickLibraryTool("line") }
             LibraryItem { text: "矩形"; onTriggered: root.pickLibraryTool("rect") }
             LibraryItem { text: "圆形"; onTriggered: root.pickLibraryTool("circle") }
@@ -897,14 +1036,17 @@ ApplicationWindow {
             title: "设计"
             MenuItem { objectName: "syncForwardMenu"; action: syncAction; visible: root.designMode; height: visible ? implicitHeight : 0 }
             MenuItem { objectName: "syncReverseMenu"; action: syncBackAction; visible: root.designMode; height: visible ? implicitHeight : 0 }
+            ModeItem { objectName: "reusePcbLayoutMenu"; text: "从复用模板更新布局布线…"; boardOnly: true; onTriggered: reuseDialog.begin("layout", "") }
             MenuSeparator { visible: root.designMode; height: visible ? implicitHeight : 0 }
             ModeItem { objectName: "schematicSettingsMenu"; text: "工程设置…"; onTriggered: sheetScopeDialog.open() }
             MenuItem { objectName: "checkDesignMenu"; action: checkAction }
             MenuItem { objectName: "designatorMenu"; text: "分配位号…"; visible: root.designMode; height: visible ? implicitHeight : 0; onTriggered: designatorDialog.begin(root.bomGrouping) }
+            ModeItem { objectName: "schematicPcbWidthsMenu"; text: "PCB 设计规则…"; visible: root.designMode && !root.boardMode; height: visible ? implicitHeight : 0; onTriggered: schematicWidthsDialog.open() }
             MenuItem { objectName: "crossProbeMenu"; text: "交叉定位"; enabled: !root.libraryMode && backend.probeLabel !== ""; onTriggered: { backend.crossProbe(); surface.forceActiveFocus() } }
             ArrangementItem { objectName: "transferLayoutMenu"; action: transferLayoutAction; chord: "Ctrl+Shift+X"; visible: root.designMode && !root.boardMode; height: visible ? implicitHeight : 0 }
             ModeItem { text: "图层管理器…"; boardOnly: true; onTriggered: root.openStackup() }
             ModeItem { text: "网络类管理器 / 设计规则…"; boardOnly: true; onTriggered: root.openRules() }
+            MenuItem { objectName: "diffPairManagerMenu"; text: "差分对管理器…"; visible: root.designMode; height: visible ? implicitHeight : 0; onTriggered: diffPairDialog.begin(root.boardMode ? "pcb" : "schematic") }
         }
         Menu {
             id: layoutMenu
@@ -952,12 +1094,14 @@ ApplicationWindow {
             MenuItem { objectName: "exportBomMenu"; action: bomAction; visible: !root.previewMode; height: visible ? implicitHeight : 0 }
             MenuItem { action: gerberAction; visible: !root.previewMode; height: visible ? implicitHeight : 0 }
             ModeItem { objectName: "cplMenuItem"; boardOnly: true; action: cplAction }
+            ModeItem { objectName: "exportTestpointsMenu"; text: "导出测试点报告…"; boardOnly: true; onTriggered: testpointReport.begin() }
             ModeItem { text: "导出整份原理图 PDF…"; onTriggered: root.openExport("pdf") }
             ModeItem { text: "导出当前图页 PDF…"; onTriggered: root.openExport("pdf-sheet") }
         }
         Menu {
             id: settingsMenu
             title: "设置"
+            ModeItem { objectName: "wireNetworkSettingsMenu"; text: "原理图设置…"; visible: root.designMode && !root.boardMode; height: visible ? implicitHeight : 0; onTriggered: sheetScopeDialog.open() }
             MenuItem { objectName: "toolbarSettingsMenu"; text: "顶部工具栏…"; onTriggered: toolbarPreferences.begin(backend.mode) }
             MenuSeparator {}
             MenuItem {
@@ -995,6 +1139,7 @@ ApplicationWindow {
             onToolRequested: name => root.pickTool(name)
             onSelectionRequested: mode => root.chooseSelection(mode)
             onImageRequested: imageDialog.open()
+            onTableRequested: root.openTablePlacement()
             onSyncRequested: syncAction.trigger()
             onCheckRequested: checkAction.trigger()
             onExportRequested: kind => root.openExport(kind)
@@ -1131,9 +1276,31 @@ ApplicationWindow {
                         anchors.topMargin: root.showRulers ? 19 : 0
                         workbench: root.backend
                         focus: true
+                        onSignalTextRequested: signalDialog.begin("text")
+                        onWireNameRequested: (kind, identity) => wireNameDialog.begin(kind, identity)
+                        Connections {
+                            target: surface.padOutline
+                            function onConfigureRequested(data) { shapedPadDialog.begin(surface.padOutline, data) }
+                            function onVertexRequested(index, x, y) { padVertexDialog.begin(surface.padOutline, index, x, y) }
+                        }
                         Keys.onTabPressed: event => {
-                            event.accepted = backend.activeTool === "port"
-                            if (event.accepted) portPlacementDialog.open()
+                            if (surface.tableTool.cellMode) surface.tableTool.step("next")
+                            else if (backend.activeTool === "port") portPlacementDialog.open()
+                            else if (backend.activeTool === "wire") wireNameDialog.begin("wire", "")
+                            else if (backend.activeTool === "part-shield") partShieldDialog.begin()
+                            else if (backend.activeTool === "table") root.openTablePlacement()
+                            else { event.accepted = false; return }
+                            event.accepted = true
+                        }
+                        Keys.onBacktabPressed: event => {
+                            event.accepted = surface.tableTool.cellMode
+                            if (event.accepted) surface.tableTool.step("previous")
+                        }
+                        Keys.onPressed: event => {
+                            if (!surface.tableTool.cellMode) return
+                            const direction = event.key === Qt.Key_Up ? "up" : event.key === Qt.Key_Down ? "down" :
+                                              event.key === Qt.Key_Left ? "left" : event.key === Qt.Key_Right ? "right" : ""
+                            if (direction) { event.accepted = true; surface.tableTool.step(direction) }
                         }
                         Component.onCompleted: Qt.callLater(function() { root.backend.fit(); root.focusCanvas() })
                         MouseArea {
@@ -1141,6 +1308,9 @@ ApplicationWindow {
                             acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
                             hoverEnabled: true
                             cursorShape: root.pendingAlignment ? Qt.CrossCursor : backend.activeTool === "pan" || (pressedButtons & Qt.MiddleButton) ? Qt.ClosedHandCursor :
+                                         surface.tableTool.cursorKind === "row" ? Qt.SizeVerCursor : surface.tableTool.cursorKind === "column" ? Qt.SizeHorCursor :
+                                         surface.tableTool.cursorKind === "diagonal-back" ? Qt.SizeFDiagCursor : surface.tableTool.cursorKind === "diagonal-forward" ? Qt.SizeBDiagCursor :
+                                         ["pick-row", "pick-column"].includes(surface.tableTool.cursorKind) ? Qt.PointingHandCursor : surface.tableTool.cursorKind === "move" ? Qt.SizeAllCursor :
                                          backend.activeTool === "select" && ["rect", "toggle"].includes(backend.selectionMode) ? Qt.ArrowCursor : Qt.CrossCursor
                             onPressed: mouse => {
                                 surface.forceActiveFocus()
@@ -1157,6 +1327,8 @@ ApplicationWindow {
                                 if (context === "connector") connectorMenu.popup(surface, mouse.x, mouse.y)
                                 else if (context === "bus") busMenu.popup(surface, mouse.x, mouse.y)
                                 else if (context === "block") blockMenu.popup(surface, mouse.x, mouse.y)
+                                else if (context === "table-cell") tableCellsMenu.popup(surface, mouse.x, mouse.y)
+                                else if (context === "table-object") tableObjectMenu.popup(surface, mouse.x, mouse.y)
                                 else if (context === "edit") objectEditMenu.popup(surface, mouse.x, mouse.y)
                                 else surface.press(mouse.x, mouse.y, mouse.button, mouse.modifiers)
                             }
@@ -1165,18 +1337,38 @@ ApplicationWindow {
                             onExited: surface.leave()
                             onCanceled: surface.releaseGrab()
                             onDoubleClicked: mouse => {
-                                if (["wire", "route", "bus"].includes(backend.activeTool)) surface.finish()
+                                if (backend.activeTool === "padoutline" && mouse.button === Qt.LeftButton) surface.editOutlineAt(mouse.x, mouse.y)
+                                else if (mouse.button === Qt.LeftButton && surface.editTableAt(mouse.x, mouse.y)) mouse.accepted = true
+                                else if (mouse.button === Qt.LeftButton && !(mouse.modifiers & Qt.ControlModifier) && surface.connectCrossingAt(mouse.x, mouse.y)) mouse.accepted = true
+                                else if (mouse.button === Qt.LeftButton && surface.activateSignalAt(mouse.x, mouse.y, !!(mouse.modifiers & Qt.ControlModifier))) mouse.accepted = true
+                                else if (mouse.button === Qt.LeftButton && !(mouse.modifiers & Qt.ControlModifier) && surface.nameWireAt(mouse.x, mouse.y)) mouse.accepted = true
+                                else if (["wire", "route", "bus"].includes(backend.activeTool)) surface.finish()
                                 else if (backend.activeTool === "select" && backend.selectionTitle.startsWith("复用模块 / 层次图 · ")) backend.crossProbe()
                                 else mouse.accepted = false
                             }
                             onWheel: event => { surface.wheelZoom(event.x, event.y, event.angleDelta.y); event.accepted = true }
+                        }
+                        TableTools { tool: surface.tableTool; z: 2; onFocusRequested: surface.forceActiveFocus(); onCommandRequested: command => root.tableCommand(command) }
+                        TableCellEditor { design: surface; z: 3; onFocusRequested: surface.forceActiveFocus() }
+                        Rectangle {
+                            visible: backend.currentSheetMasked
+                            objectName: "maskedSheetBanner"
+                            anchors.horizontalCenter: parent.horizontalCenter; anchors.top: parent.top; anchors.topMargin: 11
+                            width: Math.max(0, Math.min(parent.width - 32, maskedHint.implicitWidth + 24))
+                            height: 29; radius: 5; color: theme.panel; border.color: theme.accentBorder
+                            Text {
+                                id: maskedHint
+                                anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10
+                                text: "上级模块已被屏蔽 · 此图页不参与网表、BOM 或 PCB"
+                                color: theme.muted; font.pixelSize: 12; elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
+                            }
                         }
                         Rectangle {
                             id: transferBanner
                             objectName: "layoutTransferBanner"
                             readonly property var info: surface.transferInfo
                             readonly property bool blocked: !!info.error
-                            visible: backend.activeTool === "transfer" && !!info.count
+                            visible: ["transfer", "module-layout"].includes(backend.activeTool) && !!info.count
                             anchors.top: parent.top; anchors.horizontalCenter: parent.horizontalCenter; anchors.topMargin: 12
                             width: Math.max(0, Math.min(parent.width - 20, 420))
                             height: transferRow.implicitHeight + 16
@@ -1194,7 +1386,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 2
                                     Label {
                                         Layout.fillWidth: true; elide: Text.ElideRight; color: theme.text; font.weight: Font.DemiBold
-                                        text: "布局传递 · " + (transferBanner.info.count || 0) + " 个元件"
+                                        text: transferBanner.info.title || ("布局传递 · " + (transferBanner.info.count || 0) + " 个元件")
                                     }
                                     Label {
                                         Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11
@@ -1208,6 +1400,7 @@ ApplicationWindow {
                                 }
                             }
                         }
+                        PadOutlineHint { outlineTool: surface.padOutline; mode: backend.activeTool }
                         JumpPanel {
                             id: jumpPanel
                             anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 10
@@ -1224,6 +1417,11 @@ ApplicationWindow {
                         anchors.leftMargin: root.showRulers ? 19 : 0
                         anchors.topMargin: root.showRulers ? 19 : 0
                         editor: root.libraryEditor
+                        Connections {
+                            target: librarySurface.padOutline
+                            function onConfigureRequested(data) { shapedPadDialog.begin(librarySurface.padOutline, data) }
+                            function onVertexRequested(index, x, y) { padVertexDialog.begin(librarySurface.padOutline, index, x, y) }
+                        }
                         MouseArea {
                             anchors.fill: parent
                             acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
@@ -1238,10 +1436,15 @@ ApplicationWindow {
                             }
                             onPositionChanged: mouse => librarySurface.move(mouse.x, mouse.y)
                             onReleased: mouse => librarySurface.release(mouse.x, mouse.y, mouse.button)
+                            onDoubleClicked: mouse => {
+                                if (root.libraryEditor.activeTool === "padoutline" && mouse.button === Qt.LeftButton) librarySurface.editOutlineAt(mouse.x, mouse.y)
+                                else mouse.accepted = false
+                            }
                             onExited: librarySurface.leave()
                             onCanceled: librarySurface.releaseGrab()
                             onWheel: event => { librarySurface.wheelZoom(event.x, event.y, event.angleDelta.y); event.accepted = true }
                         }
+                        PadOutlineHint { outlineTool: librarySurface.padOutline; mode: root.libraryEditor.activeTool }
                     }
                     Rectangle {
                         id: emptyWorkspace
@@ -1320,6 +1523,7 @@ ApplicationWindow {
                         onSheetRequested: sheet => root.switchSheet(sheet)
                         onNameRequested: sheet => sheet ? sheetNameDialog.begin(sheet) : root.newSheet()
                         onRemoveRequested: sheet => { removeSheetDialog.entry = sheet; removeSheetDialog.open() }
+                        onNetNameRequested: name => pcbNetDialog.begin(name, false)
                         onBlockRequested: sheet => { root.switchView("schematic"); backend.useBlock(sheet); surface.forceActiveFocus() }
                         onFocusRequested: { if (!root.designMode) root.switchView(backend.mode); else surface.forceActiveFocus() }
                     }
@@ -1344,6 +1548,12 @@ ApplicationWindow {
                 visible: !root.measureMode && !root.arrayMode && !root.regionMode
                 backend: root.backend
                 onScopeRequested: keepoutLayersDialog.open()
+                onPadNetRequested: pcbNetDialog.begin("", true)
+                tableTool: surface.tableTool
+                onTableSetupRequested: root.openTablePlacement()
+                onShieldRequested: partShieldDialog.begin()
+                onSignalLinkRequested: signalDialog.begin("link")
+                onSignalTextRequested: signalDialog.begin("text")
                 onFocusRequested: surface.forceActiveFocus()
             }
             MeasurementInspector {
@@ -1424,6 +1634,16 @@ ApplicationWindow {
                 root.showRight("properties")
                 surface.forceActiveFocus()
             }
+            onModuleRequested: path => {
+                if (!backend.hasProject) return
+                root.switchView("schematic")
+                if (backend.useModule(path)) {
+                    docks.dismiss("library")
+                    root.showRight("properties")
+                    root.resumeCanvas()
+                }
+            }
+            onModuleImportRequested: moduleOpenDialog.open()
             onEntryRequested: (kind, identity) => root.openLibrary(kind, identity)
             onCreateEntry: kind => root.newLibrary(kind)
             onFocusRequested: root.focusCanvas()
@@ -1447,7 +1667,8 @@ ApplicationWindow {
                       root.pendingAlignment ? "点击参考对象 · Esc 取消" : root.previewMode ?
                       (root.previewKind === "3d" ? "左键旋转 · 中键平移 · 滚轮缩放" : "拖动平移 · 滚轮缩放 · Shift+F 切换板面") :
                       root.libraryMode ? (root.libraryEditor.activeTool === "paste" ? "移动鼠标预览 · 点击粘贴 · Esc 取消" :
-                                          "拖动框选 · Shift 加选 · 滚轮缩放 · 中键平移") : backend.hint
+                                          "拖动框选 · Shift 加选 · 滚轮缩放 · 中键平移") :
+                      surface.tableTool.cellMode ? "方向键 / Tab 切格 · F2 编辑 · Esc 选中整表" : backend.hint
                 Layout.fillWidth: true; Layout.preferredWidth: 275; font.pixelSize: 11
             }
             StatusBadge { visible: root.designMode || root.libraryMode; label: root.libraryMode ? librarySurface.coordinates : backend.cursorText; monospaced: true }
@@ -1552,6 +1773,17 @@ ApplicationWindow {
     LayoutSpacingDialog { id: layoutSpacingDialog; anchors.centerIn: parent; backend: root.backend; onClosed: root.focusCanvas() }
     FindDialog { id: findDialog; anchors.centerIn: parent; backend: root.backend; onResultsRequested: root.showBottom("search", false); onClosed: root.focusCanvas() }
     SimilarDialog { id: similarDialog; anchors.centerIn: parent; backend: root.backend; onResultsRequested: root.showBottom("search", false); onClosed: root.focusCanvas() }
+    PcbNetDialog { id: pcbNetDialog; anchors.centerIn: parent; backend: root.backend; onClosed: root.focusCanvas() }
+    ShapedPadDialog { id: shapedPadDialog; anchors.centerIn: parent; onClosed: root.focusCanvas() }
+    PadVertexDialog { id: padVertexDialog; anchors.centerIn: parent; onClosed: root.focusCanvas() }
+    SignalDialog { id: signalDialog; anchors.centerIn: parent; backend: root.backend; onClosed: root.focusCanvas() }
+    PartShieldDialog {
+        id: partShieldDialog
+        anchors.centerIn: parent
+        backend: root.backend
+        onPickingRequested: root.pickTool("part-shield")
+        onClosed: root.focusCanvas()
+    }
     Menu {
         id: libraryEditMenu
         objectName: "libraryEditMenu"
@@ -1569,8 +1801,63 @@ ApplicationWindow {
         MenuItem { action: pasteAction }
         MenuItem { action: cutAction }
         MenuItem { objectName: "objectTransferLayoutMenu"; action: transferLayoutAction; visible: transferLayoutAction.enabled; height: visible ? implicitHeight : 0 }
+        MenuItem { objectName: "wireContextName"; text: "编辑导线名称…"; visible: !!backend.wireContext.id; height: visible ? implicitHeight : 0; onTriggered: wireNameDialog.begin("wire", backend.wireContext.id) }
+        MenuItem { objectName: "wireContextSelectNet"; text: "选择网络"; visible: !!backend.wireContext.net; height: visible ? implicitHeight : 0; onTriggered: backend.actOnWireNetwork("select") }
+        MenuItem { objectName: "wireContextHighlight"; text: "高亮网络"; visible: !!backend.wireContext.net; height: visible ? implicitHeight : 0; onTriggered: backend.actOnWireNetwork("highlight") }
+        MenuItem { objectName: "wireContextClearHighlight"; text: "取消高亮网络"; visible: !!backend.wireContext.net; height: visible ? implicitHeight : 0; onTriggered: backend.focusNet("") }
+        MenuItem { objectName: "objectJumpGraphicLink"; text: "跳转至关联…"; visible: !!backend.graphicSignal.id; height: visible ? implicitHeight : 0; enabled: !!backend.graphicSignal.link; onTriggered: backend.jumpGraphicLink() }
+        MenuItem { objectName: "objectCopySignalImage"; text: "复制为图片"; visible: !!backend.graphicSignal.id; height: visible ? implicitHeight : 0; onTriggered: backend.copySignalImage(true) }
+        MenuItem { objectName: "maskContextToggle"; text: backend.maskInfo.enabled ? "收起屏蔽区域" : "展开屏蔽区域"; visible: !!backend.maskInfo.id; height: visible ? implicitHeight : 0; onTriggered: backend.toggleMask() }
+        MenuItem { objectName: "partContextShield"; text: "元件屏蔽…"; visible: !root.boardMode && backend.shieldDraft.selected > 0; height: visible ? implicitHeight : 0; onTriggered: partShieldDialog.begin() }
+        MenuItem { objectName: "objectPickPadNet"; text: "拾取网络"; visible: backend.canPickPadNet; height: visible ? implicitHeight : 0; onTriggered: backend.beginPadNetPick() }
         MenuItem { objectName: "objectSimilarMenu"; action: similarAction; enabled: backend.selectionCount > 0 }
         MenuItem { text: "删除选中对象"; enabled: backend.canRemove; onTriggered: backend.remove() }
+    }
+    Menu {
+        id: tableObjectMenu
+        objectName: "tableObjectMenu"
+        onClosed: surface.forceActiveFocus()
+        MenuItem { text: "适应选中"; onTriggered: surface.fitSelection() }
+        MenuItem { action: cutAction }
+        MenuItem { action: copyAction }
+        MenuItem { action: pasteAction }
+        MenuItem { text: "删除"; onTriggered: root.removeDesignObject() }
+        MenuSeparator {}
+        MenuItem { text: "属性"; onTriggered: root.showRight("properties") }
+    }
+    Menu {
+        id: tableCellsMenu
+        objectName: "tableCellsMenu"
+        readonly property var status: surface.tableTool.info
+        onClosed: surface.forceActiveFocus()
+        MenuItem { action: pasteAction }
+        MenuItem { objectName: "pasteTableTextOnly"; text: "粘贴为纯文本"; enabled: surface.tableTool.canPaste; onTriggered: surface.tableTool.paste(true) }
+        MenuItem { text: "适应选中"; onTriggered: surface.fitSelection() }
+        MenuItem { action: cutAction }
+        MenuItem { action: copyAction }
+        MenuSeparator {}
+        MenuItem { text: "选中行"; onTriggered: root.tableCommand("selectRow") }
+        MenuItem { text: "选中列"; onTriggered: root.tableCommand("selectColumn") }
+        Menu {
+            title: "添加"
+            MenuItem { text: "在上方插入行"; enabled: !!tableCellsMenu.status.addRows; onTriggered: root.tableCommand("above") }
+            MenuItem { text: "在下方插入行"; enabled: !!tableCellsMenu.status.addRows; onTriggered: root.tableCommand("below") }
+            MenuItem { text: "在左侧插入列"; enabled: !!tableCellsMenu.status.addColumns; onTriggered: root.tableCommand("left") }
+            MenuItem { text: "在右侧插入列"; enabled: !!tableCellsMenu.status.addColumns; onTriggered: root.tableCommand("right") }
+        }
+        Menu {
+            title: "删除"
+            MenuItem { text: "删除选中行"; enabled: !!tableCellsMenu.status.deleteRows; onTriggered: root.tableCommand("deleteRows") }
+            MenuItem { text: "删除选中列"; enabled: !!tableCellsMenu.status.deleteColumns; onTriggered: root.tableCommand("deleteColumns") }
+        }
+        Menu {
+            title: "清除"
+            MenuItem { text: "文字内容"; onTriggered: root.tableCommand("clearText") }
+            MenuItem { text: "单元格和文字格式"; onTriggered: root.tableCommand("clearStyle") }
+            MenuItem { text: "内容和格式"; onTriggered: root.tableCommand("clearAll") }
+        }
+        MenuItem { text: "合并单元格"; enabled: !!tableCellsMenu.status.merge; onTriggered: root.tableCommand("merge") }
+        MenuItem { text: "拆分单元格"; enabled: !!tableCellsMenu.status.split; onTriggered: root.tableCommand("split") }
     }
     BusFanoutDialog {
         id: fanoutDialog
@@ -1581,6 +1868,23 @@ ApplicationWindow {
         onClosed: { surface.clearFanoutPreview(); surface.forceActiveFocus() }
     }
     PortPlacementDialog { id: portPlacementDialog; anchors.centerIn: parent; backend: root.backend; onClosed: surface.forceActiveFocus() }
+    TablePlacementDialog { id: tablePlacementDialog; anchors.centerIn: parent; tool: surface.tableTool; onClosed: surface.forceActiveFocus() }
+    Dialog {
+        id: tableMergeDialog
+        objectName: "tableConfirmMerge"
+        anchors.centerIn: parent
+        title: "合并单元格"
+        modal: true
+        width: Math.min(378, parent.width - 28)
+        contentItem: Label { wrapMode: Text.Wrap; text: "合并只保留左上角单元格的内容和样式。确认合并吗？" }
+        footer: RowLayout {
+            Item { Layout.fillWidth: true }
+            ActionButton { text: "取消"; outlined: true; onClicked: tableMergeDialog.close() }
+            ActionButton { objectName: "tableMergeConfirm"; text: "确认"; solid: true; onClicked: { surface.tableTool.command("merge"); tableMergeDialog.close() } }
+            Item { Layout.preferredWidth: 8 }
+        }
+        onClosed: surface.forceActiveFocus()
+    }
     LibraryEntryDialog {
         id: libraryEntry
         backend: root.backend
@@ -1622,10 +1926,13 @@ ApplicationWindow {
         id: sheetScopeDialog
         objectName: "sheetScopeDialog"
         anchors.centerIn: parent
-        title: "工程设置 · 原理图"
-        width: 435
+        title: "原理图设置 · 通用"
+        width: Math.min(480, parent.width - 30)
         modal: true
-        onOpened: globalLabels.checked = root.backend.globalLabels
+        onOpened: {
+            globalLabels.checked = root.backend.globalLabels
+            wireMode.currentIndex = root.backend.wireNetworkMode === "flexible" ? 1 : 0
+        }
         onClosed: surface.forceActiveFocus()
         contentItem: ColumnLayout {
             spacing: 6
@@ -1634,12 +1941,21 @@ ApplicationWindow {
                 Layout.fillWidth: true; elide: Text.ElideNone; wrapMode: Text.Wrap
                 text: "关闭后，普通同名标签只连接各自图页。跨页连接标识仍会连到其他图页的同名标识。已布线的 PCB 需要重新同步并检查。"
             }
+            RowLayout {
+                Layout.fillWidth: true; Layout.topMargin: 8; spacing: 10
+                SmallText { text: "导线多网络"; color: root.colors.text }
+                ComboBox { id: wireMode; objectName: "wireNetworkMode"; Layout.fillWidth: true; model: ["严谨模式", "灵活模式"] }
+            }
+            SmallText {
+                Layout.fillWidth: true; elide: Text.ElideNone; wrapMode: Text.Wrap
+                text: wireMode.currentIndex === 1 ? "同一根导线保留多个名称，这些网名电气上视为同一网络。" : "不同名称的网络相接时，先选保留的网名，或改放短接符。"
+            }
         }
         footer: RowLayout {
             spacing: 7
             Item { Layout.fillWidth: true }
             ActionButton { text: "取消"; outlined: true; onClicked: sheetScopeDialog.close() }
-            ActionButton { objectName: "sheetScopeApply"; text: "应用"; primary: true; onClicked: if (root.backend.setGlobalLabels(globalLabels.checked)) sheetScopeDialog.close() }
+            ActionButton { objectName: "sheetScopeApply"; text: "应用"; primary: true; onClicked: if (root.backend.saveSchematicSettings(globalLabels.checked, wireMode.currentIndex === 1 ? "flexible" : "strict")) sheetScopeDialog.close() }
             Item { Layout.preferredWidth: 7 }
         }
     }
@@ -1709,6 +2025,35 @@ ApplicationWindow {
         onAccepted: { backend.openSchematicImage(selectedFile); root.resumeCanvas() }
         onRejected: root.resumeCanvas()
     }
+    ModuleDialog {
+        id: reuseDialog
+        objectName: "reuseDialog"
+        backend: root.backend
+        onDestinationRequested: moduleSaveDialog.open()
+        onDrawingRequested: { root.showRight("properties"); root.resumeCanvas() }
+        onClosed: root.focusCanvas()
+    }
+    SystemDialogs.FileDialog {
+        id: moduleOpenDialog
+        objectName: "reuseModuleOpenDialog"
+        title: "导入复用模块到本地库"
+        nameFilters: ["GenCircuit 复用模块 (*.gcm)"]
+        onAccepted: { backend.registerModule(selectedFile); root.resumeCanvas() }
+        onRejected: root.resumeCanvas()
+    }
+    SystemDialogs.FileDialog {
+        id: moduleSaveDialog
+        objectName: "reuseModuleSaveDialog"
+        title: "复用模块另存为"
+        fileMode: SystemDialogs.FileDialog.SaveFile
+        defaultSuffix: "gcm"
+        nameFilters: ["GenCircuit 复用模块 (*.gcm)"]
+        onAccepted: {
+            if (backend.saveModule(selectedFile)) { bottomDock.showModules(); root.showBottom("library", false) }
+            root.resumeCanvas()
+        }
+        onRejected: { backend.cancelModuleExport(); root.resumeCanvas() }
+    }
     SystemDialogs.FileDialog {
         id: exportDialog
         objectName: "exportDialog"
@@ -1721,6 +2066,20 @@ ApplicationWindow {
         onAccepted: { backend.exportProject(root.exportKind, selectedFile, root.bomExportFields); root.resumeCanvas() }
         onRejected: root.resumeCanvas()
     }
+    Connections {
+        target: root.backend
+        function onWireMergeRequested(conflict) {
+            if (sheetScopeDialog.visible) sheetScopeDialog.close()
+            Qt.callLater(function() { wireMergeDialog.begin(conflict) })
+        }
+    }
+    WireMergeDialog {
+        id: wireMergeDialog
+        onDecided: (choice, name) => { backend.answerWireMerge(choice, name); root.resumeCanvas() }
+    }
+    WireNameDialog { id: wireNameDialog; backend: root.backend; onClosed: root.resumeCanvas() }
+    DiffPairDialog { id: diffPairDialog; backend: root.backend; anchors.centerIn: parent; onClosed: root.resumeCanvas() }
+    SchematicWidthsDialog { id: schematicWidthsDialog; backend: root.backend; onClosed: root.resumeCanvas() }
     SyncDialog {
         id: syncDialog
         anchors.centerIn: parent
@@ -1776,6 +2135,19 @@ ApplicationWindow {
         onAccepted: { backend.exportPlacement(selectedFile, root.placementOptions); root.resumeCanvas() }
         onRejected: root.resumeCanvas()
     }
+    TestpointDialog {
+        id: testpointAuto
+        anchors.centerIn: parent
+        backend: root.backend
+        onGenerated: { root.pickTool("select"); root.showBottom("log", false) }
+        onClosed: root.focusCanvas()
+    }
+    TestpointExportDialog {
+        id: testpointReport
+        anchors.centerIn: parent
+        backend: root.backend
+        onClosed: root.resumeCanvas()
+    }
     SystemDialogs.FileDialog {
         id: previewPngDialog
         objectName: "previewPngDialog"
@@ -1800,7 +2172,7 @@ ApplicationWindow {
         standardButtons: Dialog.Close
         onClosed: root.focusCanvas()
         contentItem: SmallText {
-            text: "Ctrl+A  全选    Ctrl+C／X／V  复制／剪切／粘贴\nShift+点击  加选    Ctrl+拖动  复制\nCtrl+F  查找    Ctrl+Shift+F  查找相似对象\nJ  跳转    P／N  上一个／下一个    F8  设计检查\nF  适应全部（原理图）／翻转板子（PCB）\nHome  PCB 适应全部    Shift+F  2D 预览切换板面\nV、W、H／V／T／M  水平／垂直／平铺／合并\nW  导线    Alt+B  总线    Tab  放置端口参数\nL  网络标签    Shift+L  跨页标识\nAlt+L  折线    Alt+A  圆弧    Alt+Z  贝塞尔\nAlt+R  矩形    N  非连接    T  文本    F2  重命名\nCtrl+Shift+X  原理图 → PCB 布局传递\nX  PCB 布线    V  过孔 / 换层    E  铺铜\nAlt+M  PCB 测量距离    Shift+C  清除测量\nShift+P  PCB 元件区域分布\nCtrl+Shift+G  对齐网格    Ctrl+Shift+L  左对齐\nR  旋转    Delete  删除    Enter  确认预览 / 结束绘制\nEsc  取消    中键  平移    滚轮  缩放"
+            text: "Ctrl+A  全选    Ctrl+C／X／V  复制／剪切／粘贴\nShift+点击  加选    Ctrl+拖动  复制\nCtrl+F  查找    Ctrl+Shift+F  查找相似对象\nJ  跳转    P／N  上一个／下一个    F8  设计检查\nF  适应全部（原理图）／翻转板子（PCB）\nHome  PCB 适应全部    Shift+F  放置器件／2D 预览切换板面\nV、W、H／V／T／M  水平／垂直／平铺／合并\nAlt+W  导线    Alt+B  总线    Tab  放置端口参数\nAlt+N  网络标签    Shift+L  跨页标识    Alt+J  连接点\nAlt+L  折线    Alt+A  圆弧    Alt+Z  贝塞尔\nAlt+R/C/E  矩形／圆形／椭形    Ctrl+双击  跳转关联框图\nN  非连接    Alt+T  文本    F2  重命名\nCtrl+Shift+X  原理图 → PCB 布局传递\nX  PCB 布线    V  过孔 / 换层    E  铺铜\nAlt+M  PCB 测量距离    Shift+C  清除测量\nShift+P  PCB 元件区域分布\nCtrl+Shift+G  对齐网格    Ctrl+Shift+L  左对齐\nR  旋转    Delete  删除    Enter  确认预览 / 结束绘制\nEsc  取消    中键  平移    滚轮  缩放"
             lineHeight: 1.4
         }
     }

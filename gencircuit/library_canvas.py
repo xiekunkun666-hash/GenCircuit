@@ -1,18 +1,19 @@
-from PySide6.QtCore import QPointF, Property, QRectF, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QPointF, Property, QRectF, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtQuick import QQuickPaintedItem
 
 from . import board, fragments, library, paint, profile
 from .geometry import distance, point_segment_distance, snap
 from .library_editor import LibraryEditor, TERMINALS
+from .pad_outline_tool import DRAW_OUTLINE, EDIT_OUTLINE, PadOutlineTool
 from .validation import ProjectError
 from .workspace import library_tab
 
 
-def fit_entry(entry, pcb, width, height):
+def fit_entry(entry, pcb, width, height, copper):
     bounds = [library.graphic_bounds(graphic) for graphic in entry['graphics']]
     if pcb:
-        bounds.extend(library.make_pad(item).bounds(item['at']) for item in entry['pads'])
+        bounds.extend(board.pad_bounds(item['at'], library.make_pad(item), copper) for item in entry['pads'])
     else:
         for item in entry['pins']:
             pin = library.Pin(**item)
@@ -33,7 +34,6 @@ class LibraryDrawing(QQuickPaintedItem):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setRenderTarget(QQuickPaintedItem.RenderTarget.FramebufferObject)
         self.setOpaquePainting(True)
         self.setAntialiasing(True)
         self._ruler = {}
@@ -43,7 +43,8 @@ class LibraryDrawing(QQuickPaintedItem):
     def rulerViewport(self):
         return self._ruler
 
-    def present(self, kind, frame, grid, show_grid, graphics, terminals, cursor=None, marquee=None):
+    def present(self, kind, frame, grid, show_grid, graphics, terminals, cursor=None, marquee=None, outline_overlay=None,
+                *, copper, pad_layer):
         pcb = kind == 'footprint'
         width, height = self.width(), self.height()
         origin = drawing_origin(frame, width, height)
@@ -54,7 +55,8 @@ class LibraryDrawing(QQuickPaintedItem):
             self.rulerChanged.emit()
         self.snapshot = {'mode': 'pcb' if pcb else 'schematic', 'scale': scale, 'origin': origin,
                          'width': width, 'height': height, 'grid': grid, 'show_grid': show_grid,
-                         'graphics': graphics, 'terminals': terminals, 'cursor': cursor, 'marquee': marquee}
+                         'graphics': graphics, 'terminals': terminals, 'cursor': cursor, 'marquee': marquee,
+                         'pad_outline': outline_overlay, 'copper': copper, 'pad_layer': pad_layer}
         self.update()
 
     def paint(self, painter):
@@ -76,12 +78,14 @@ class LibraryDrawing(QQuickPaintedItem):
                                pixel, selected)
         for record, selected in scene['terminals']:
             if pcb:
-                pad = library.make_pad(record)
+                pad = library.make_pad(record).at_layer(scene['pad_layer'], scene['copper'])
                 paint.draw_pad(painter, pad.at, pad, pixel, selected)
             else:
                 paint.draw_custom_pin(painter, library.Pin(**record), paint.SELECT_BLUE if selected else paint.INK, pixel)
         if scene['cursor'] is not None:
             paint.circle(painter, scene['cursor'], 5 * pixel, None, paint.ACCENT if pcb else paint.SELECT_BLUE, pixel)
+        if scene['pad_outline'] is not None:
+            paint.draw_pad_outline(painter, scene['pad_outline'], pixel)
         if scene['marquee'] is not None:
             bounds, crossing = scene['marquee']
             color = paint.ACCENT if pcb else paint.SELECT_BLUE
@@ -101,6 +105,8 @@ class LibraryCanvas(LibraryDrawing):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._controller = None
+        self._pad_outline = PadOutlineTool(self, lambda: self._controller)
+        self._pad_outline.changed.connect(self.redraw)
         self._frames = {}
         self._fit_sizes = {}
         self._tool_key = None
@@ -109,6 +115,10 @@ class LibraryCanvas(LibraryDrawing):
         self.widthChanged.connect(self.redraw)
         self.heightChanged.connect(self.redraw)
         self.visibleChanged.connect(self.redraw)
+
+    @Property(QObject, constant=True)
+    def padOutline(self):
+        return self._pad_outline
 
     @Property(LibraryEditor, notify=editorChanged)
     def editor(self):
@@ -149,12 +159,12 @@ class LibraryCanvas(LibraryDrawing):
     def set_fit(self):
         active = self.editor.active
         self._fit_sizes[active] = size = self.width(), self.height()
-        self._frames[active] = fit_entry(self.editor.entry(), active[0] == 'footprint', *size)
+        self._frames[active] = fit_entry(self.editor.entry(), active[0] == 'footprint', *size, self.editor.editor.copper)
 
     def camera_for(self, tab, entry, width, height):
         size = width, height
         if tab not in self._frames or self._fit_sizes.get(tab, size) != size:
-            return fit_entry(entry, tab[0] == 'footprint', *size)
+            return fit_entry(entry, tab[0] == 'footprint', *size, self.editor.editor.copper)
         return self._frames[tab]
 
     def set_camera(self, frame):
@@ -201,7 +211,8 @@ class LibraryCanvas(LibraryDrawing):
         margin = 6 / self.frame()[0]
         for terminal in reversed(entry[group]):
             if group == 'pads':
-                close = board.hit_pad(at, terminal['at'], library.make_pad(terminal), margin)
+                pad = library.make_pad(terminal).at_layer(self.editor.pad_layer_for(self.editor.active), self.editor.editor.copper)
+                close = board.hit_pad(at, terminal['at'], pad, margin)
             else:
                 pin = library.Pin(**terminal)
                 close = point_segment_distance(at, pin.at, pin.end) <= margin
@@ -240,7 +251,10 @@ class LibraryCanvas(LibraryDrawing):
         if button == 4 or (button == 1 and tool == 'pan'):
             self._press = ('pan', button, self._cursor, self.frame())
         elif button == 2:
-            self.cancel()
+            if tool == DRAW_OUTLINE and self._pad_outline.sections:
+                self.finish()
+            else:
+                self.cancel()
         elif button == 1:
             if tool == 'select':
                 target = self.pick(at)
@@ -257,6 +271,11 @@ class LibraryCanvas(LibraryDrawing):
                     self._press = ('drag', button, self._cursor, None)
             elif tool == 'paste':
                 self.editor.finish_paste(snap(at, self.editor.grid))
+            elif tool == DRAW_OUTLINE:
+                self._pad_outline.add(at, snap(at, self.editor.grid), 6 / self.frame()[0])
+            elif tool == EDIT_OUTLINE:
+                if self._pad_outline.press_vertex(at, 8 / self.frame()[0]):
+                    self._press = ('pad-vertex', button, self._cursor, None)
             elif tool in ('pin', 'pad'):
                 self.editor.add_terminal(snap(at, self.editor.grid))
             elif tool in library.DRAW_GRAPHICS:
@@ -275,6 +294,8 @@ class LibraryCanvas(LibraryDrawing):
             if kind == 'pan':
                 scale, center_x, center_y = value
                 self.set_camera((scale, center_x - (x - start[0]) / scale, center_y - (y - start[1]) / scale))
+            elif kind == 'pad-vertex':
+                self._pad_outline.preview_vertex(snap(self.world(self._cursor), self.editor.grid) if distance(start, self._cursor) > 3 else None)
             elif kind == 'drag' and distance(self._cursor, start) >= 4:
                 scale = self.frame()[0]
                 self._shift = snap(((x - start[0]) / scale, (y - start[1]) / scale), self.editor.grid)
@@ -289,7 +310,9 @@ class LibraryCanvas(LibraryDrawing):
             kind, _, start, value = self._press
             shift = self._shift
             self._press = self._shift = None
-            if kind == 'drag' and shift and any(shift):
+            if kind == 'pad-vertex':
+                self._pad_outline.release_vertex()
+            elif kind == 'drag' and shift and any(shift):
                 self.editor.move_selection(shift)
             elif kind == 'marquee' and distance(self._cursor, start) >= 4:
                 self.select_area(profile.edge_bounds(self.world(start), self.world(self._cursor)), x < start[0], value)
@@ -304,7 +327,25 @@ class LibraryCanvas(LibraryDrawing):
     @Slot()
     def releaseGrab(self):
         self._press = self._shift = None
+        self._pad_outline.preview_vertex(None)
         self.redraw()
+
+    @Slot(float, float)
+    def editOutlineAt(self, x, y):
+        self._press = self._shift = None
+        self._pad_outline.double(self.world((x, y)), 8 / self.frame()[0])
+
+    @Slot()
+    def finish(self):
+        if self.editor.tool == DRAW_OUTLINE:
+            self._pad_outline.finish()
+        elif self.editor.tool == EDIT_OUTLINE:
+            self.editor.togglePadOutline()
+
+    @Slot()
+    def backPoint(self):
+        if self.editor.tool == DRAW_OUTLINE:
+            self._pad_outline.back()
 
     @Slot()
     def cancel(self):
@@ -324,7 +365,8 @@ class LibraryCanvas(LibraryDrawing):
                 pin = library.Pin(**item)
                 limits = profile.edge_bounds(pin.at, pin.end)
             else:
-                limits = library.make_pad(item).bounds(item['at'])
+                pad = library.make_pad(item).at_layer(editor.pad_layer_for(editor.active), editor.editor.copper)
+                limits = pad.bounds(pad.at)
             if profile.bounds_overlap(bounds, limits) if crossing else (
                     bounds[0] <= limits[0] <= limits[2] <= bounds[2] and bounds[1] <= limits[1] <= limits[3] <= bounds[3]):
                 selected.append((group, key))
@@ -341,6 +383,7 @@ class LibraryCanvas(LibraryDrawing):
         key = editor.active, editor.tool
         if key != self._tool_key:
             self._anchor = self._press = self._shift = None
+            self._pad_outline.reset()
             if self._tool_key is None or self._tool_key[0] != editor.active:
                 self._cursor = None
             self._tool_key = key
@@ -380,7 +423,9 @@ class LibraryCanvas(LibraryDrawing):
             start = self._press[2]
             if distance(start, self._cursor) >= 4:
                 marquee = profile.edge_bounds(self.world(start), self.world(self._cursor)), self._cursor[0] < start[0]
-        self.present(editor.kind, self.frame(), editor.grid, editor.grid_visible, graphics, terminals, cursor, marquee)
+        outline = self._pad_outline.overlay(editor.tool, at if self._cursor is not None else None)
+        self.present(editor.kind, self.frame(), editor.grid, editor.grid_visible, graphics, terminals, cursor, marquee, outline,
+                     copper=editor.editor.copper, pad_layer=editor.pad_layer_for(editor.active))
 
     def _preview(self, group, item, key):
         if self._shift and (group, item[key]) in self.editor.selection:
@@ -435,4 +480,5 @@ class LibraryReferenceCanvas(LibraryDrawing):
         kind = tab[0]
         frame = self._source.camera_for(tab, entry, self.width(), self.height())
         self.present(kind, frame, editor.grid_for(kind), editor.grid_visible, [(item, False) for item in entry['graphics']],
-                     [(item, False) for item in entry[TERMINALS[kind]]])
+                     [(item, False) for item in entry[TERMINALS[kind]]],
+                     copper=editor.editor.copper, pad_layer=editor.pad_layer_for(tab))

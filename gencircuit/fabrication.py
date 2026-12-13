@@ -1,22 +1,42 @@
 from collections import defaultdict
 from dataclasses import replace
 
-from . import board, library, profile
+from . import board, library, pours, profile
 
 MASK_ALLOWANCE = 0.1
 
 
-def pad_opening(pad, surface):
+def opening_expansion(pad, surface):
     expansion = getattr(pad, surface)
     if expansion is None:
-        if surface == 'paste' and pad.drill:
+        if surface == 'paste' and (pad.drill or pad.testpoint):
             return None
         expansion = MASK_ALLOWANCE / 2 if surface == 'mask' else 0
+    return expansion
+
+
+def pad_opening(pad, surface):
+    expansion = opening_expansion(pad, surface)
+    if expansion is None or pad.outline:
+        return None
     width, height = (round(dimension + 2 * expansion, 6) for dimension in pad.size)
     if min(width, height) < 0.000002:
         return None
     corner = min(50, max(0, pad.radius + expansion) * 100 / min(width, height)) if pad.corner else 0
     return replace(pad, diameter=width, height=height, corner=corner)
+
+
+def shaped_openings(at, pad, surface):
+    expansion = opening_expansion(pad, surface)
+    if expansion is not None:
+        core = board.pad_shape(at, pad).core
+        yield from pours.polygons(pours.rounded(core, abs(expansion), inward=expansion < 0))
+
+
+def surface_pads(pads, layer, stack):
+    for at, pad in pads:
+        if layer in pad.layers:
+            yield at, pad.at_layer(layer, stack)
 
 
 def drill_spans(layout, pads, layers):

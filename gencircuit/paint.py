@@ -2,9 +2,9 @@ from functools import lru_cache
 import math
 
 from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPainterPathStroker, QPen, QPolygonF, QTransform
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPainterPathStroker, QPen, QPolygonF, QTextLayout, QTextOption, QTransform
 
-from . import board, bus, library, measurement, profile, references, schematic, schematic_graphics, silk
+from . import board, bus, fabrication, library, measurement, network_marks, profile, references, schematic, schematic_graphics, schematic_masks, schematic_table, silk, wire_markers
 from .geometry import transform
 from .library import BUILTIN
 
@@ -150,9 +150,13 @@ def draw_custom_pin(painter, pin, color, pixel):
 
 
 def pad_path(at, pad):
+    path = QPainterPath()
+    if pad.outline:
+        path.addPolygon(QPolygonF([QPointF(*point) for point in pad.core_points(at)]))
+        path.closeSubpath()
+        return path
     width, height = pad.size
     rect = QRectF(-width / 2, -height / 2, width, height)
-    path = QPainterPath()
     if pad.shape == 'circle':
         path.addEllipse(rect)
     elif pad.radius:
@@ -162,10 +166,32 @@ def pad_path(at, pad):
     return QTransform().translate(*at).rotate(pad.rotation).map(path)
 
 
+def draw_pad_outline(painter, overlay, pixel):
+    points, extension, closed, center, active = overlay
+    shade = QColor(ACCENT)
+    shade.setAlpha(55 if closed else 36)
+    polygon = QPolygonF([QPointF(*at) for at in (*points, *extension)])
+    if len(polygon) >= 3:
+        painter.setBrush(shade)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawPolygon(polygon)
+    path(painter, [*points, points[0]] if closed else points, ACCENT, 1.6 * pixel)
+    if extension:
+        path(painter, [points[-1], *extension, points[0]], '#9ecbff', 1.4 * pixel, dashed=True)
+    if center:
+        circle(painter, center, 3 * pixel, BACKGROUND, '#d2e7ff', pixel)
+    for index, at in enumerate(points):
+        radius = (4.7 if active == index else 3.4) * pixel
+        box(painter, (at[0] - radius, at[1] - radius, at[0] + radius, at[1] + radius),
+            fill='#edf6ff' if active == index or (not closed and index == 0) else '#12365f', border=ACCENT, width=1.2 * pixel)
+
+
 def draw_pad(painter, at, pad, pixel, chosen=False, show_number=True, x_direction=1, ghost=False):
     color = '#5189cb' if ghost else '#e6b861' if pad.drill else board.layer_color(pad.side)
     border = ACCENT if chosen else ('#f7d490' if pad.drill else color)
     stroke = pixel * (2 if chosen else 0.65)
+    if pad.testpoint and (opening := fabrication.pad_opening(pad, 'mask')) is not None and min(opening.size) > min(pad.size):
+        painter.fillPath(pad_path(at, opening), QColor('#4c6c9d'))
     painter.setPen(pen(border, stroke))
     painter.setBrush(QColor(color))
     painter.drawPath(pad_path(at, pad))
@@ -177,7 +203,11 @@ def draw_pad(painter, at, pad, pixel, chosen=False, show_number=True, x_directio
         else:
             line(painter, first, last, bore, pad.drill)
     size = min(pad.size)
-    if show_number and size / pixel > 17:
+    if show_number and pad.testpoint and size / pixel > 14:
+        height = min(0.55, size / 2)
+        offset = size / 2 + height if pad.drill else height * 0.33
+        text(painter, (at[0], at[1] + offset), pad.number, height, TEXT, True, 'center', x_direction)
+    elif show_number and size / pixel > 17:
         text(painter, (at[0], at[1] + min(0.17, size / 8)), pad.number, min(0.52, size / 3),
              TEXT if pad.drill else '#331b23', True, 'center', x_direction)
 
@@ -185,11 +215,14 @@ def draw_pad(painter, at, pad, pixel, chosen=False, show_number=True, x_directio
 def symbol_labels(part, at, symbol):
     left, top, right, bottom = symbol.body
     half_y = max(abs(top), abs(bottom)) if part['rotation'] % 180 == 0 else max(abs(left), abs(right))
-    yield (at[0], at[1] - half_y - (16 if symbol.drawing == 'led' else 9)), references.display(part), 12, True, 'center'
     if symbol.drawing == 'testpoint':
-        yield (at[0] + 10, at[1] + 13), part['value'], 10.5, False, None
-    else:
-        yield (at[0], at[1] + half_y + 17), part['value'], 10.5, False, 'center'
+        label_at = transform((17, 34), at, part['rotation'])
+        yield label_at, references.display(part), 12, True, 'center'
+        if part['value'] not in ('', symbol.value):
+            yield (label_at[0], label_at[1] + 13), part['value'], 10.5, False, 'center'
+        return
+    yield (at[0], at[1] - half_y - (16 if symbol.drawing == 'led' else 9)), references.display(part), 12, True, 'center'
+    yield (at[0], at[1] + half_y + 17), part['value'], 10.5, False, 'center'
 
 
 def symbol_label_bounds(part, symbol):
@@ -199,7 +232,7 @@ def symbol_label_bounds(part, symbol):
         yield QRectF(left, at_y - size, width, size * 1.28)
 
 
-def draw_symbol(painter, part, at, pixel, selected=False, ghost=False, symbol=None):
+def draw_symbol(painter, part, at, pixel, selected=False, ghost=False, symbol=None, shield_style=None):
     symbol = BUILTIN.symbols[part['symbol']] if symbol is None else symbol
     kind = symbol.drawing
     rotation = part['rotation']
@@ -229,14 +262,28 @@ def draw_symbol(painter, part, at, pixel, selected=False, ghost=False, symbol=No
                 path(painter, [(shift, -13), tip, (tip[0], tip[1] + 5)], color, stroke)
                 line(painter, tip, (tip[0] - 5, tip[1]), color, stroke)
     if kind == 'testpoint':
-        circle(painter, (0, 0), 5, '#fff5e6', color, stroke)
+        path(painter, [(0, 20), (5, 11), (11, -6), (17, -4), (11, 13), (5, 13)], color, stroke)
+        tail = QPainterPath(QPointF(16, -5))
+        tail.cubicTo(21, -14, 26, -10, 26, -3)
+        tail.cubicTo(26, 3, 32, 5, 37, 0)
+        painter.strokePath(tail, pen(color, stroke))
+    if not all(part.get(key, True) for key in schematic_masks.PART_FIELDS):
+        options = shield_style or schematic_masks.SHIELD_STYLE
+        style = {'cross': Qt.BrushStyle.DiagCrossPattern, 'diagonal': Qt.BrushStyle.BDiagPattern,
+                 'solid': Qt.BrushStyle.SolidPattern}[options['pattern']]
+        tint = QColor(options['color'])
+        tint.setAlpha(68 if options['pattern'] == 'solid' else 160)
+        brush = QBrush(tint, style)
+        brush.setTransform(QTransform.fromScale(max(1, pixel), max(1, pixel)))
+        painter.fillRect(area_rect(symbol.body), brush)
     for pin in symbol.pins:
         if symbol.custom:
             draw_custom_pin(painter, pin, color, pixel)
             continue
         pin_x, pin_y = pin.at
-        inside = (min(max(pin_x, left), right), min(max(pin_y, top), bottom))
-        line(painter, inside, pin.at, color, stroke)
+        inside = schematic_masks.pin_end(symbol, pin)
+        if kind != 'testpoint':
+            line(painter, inside, pin.at, color, stroke)
         circle(painter, pin.at, 2.7, SHEET, color, stroke)
         if kind.startswith('header'):
             circle(painter, (10, pin_y), 2.6, color)
@@ -282,7 +329,12 @@ def schematic_graphic_path(item):
     kind, points = item['type'], item['points']
     outline = QPainterPath()
     if kind in ('image', 'rect'):
-        outline.addRect(area_rect(schematic_graphics.limits(points)))
+        bounds = area_rect(schematic_graphics.frame(item))
+        radius = min(item.get('corner_radius', 0), bounds.width() / 2, bounds.height() / 2)
+        if radius:
+            outline.addRoundedRect(bounds, radius, radius)
+        else:
+            outline.addRect(bounds)
     elif kind == 'ellipse':
         outline.addEllipse(area_rect(schematic_graphics.limits(points)))
     elif kind == 'circle':
@@ -302,18 +354,56 @@ def schematic_graphic_path(item):
     return outline
 
 
-def graphic_area(item, tolerance=0):
+@lru_cache(maxsize=256)
+def caption_metrics(content, family, size, line_spacing, bold, italic, underline):
+    silk.ensure_gui()
+    font = QFont(family)
+    font.setPixelSize(max(1, round(size * 10)))
+    font.setBold(bold)
+    font.setItalic(italic)
+    font.setUnderline(underline)
+    metrics = QFontMetricsF(font)
+    lines = content.split('\n')
+    advances = [metrics.horizontalAdvance(line) for line in lines]
+    step = metrics.height() * line_spacing
+    height = metrics.height() + (len(lines) - 1) * step
+    baseline = metrics.ascent() - height / 2
+    rows = [(line, -advance / 2, baseline + index * step) for index, (line, advance) in enumerate(zip(lines, advances))]
+    width = max((max(advance, metrics.boundingRect(line).width()) for line, advance in zip(lines, advances)), default=0)
+    return font, rows, (width + size * 2) / 10, height / 10
+
+
+def graphic_caption(item):
+    caption = item.get('caption') or {}
+    if not caption.get('text', '').strip():
+        return None
+    return caption_metrics(*(caption[key] for key in ('text', 'font', 'size', 'line_spacing', 'bold', 'italic', 'underline')))
+
+
+def graphic_area(item, tolerance=0, *, interior=False):
     outline = schematic_graphic_path(item)
     if item['type'] == 'image':
         return outline
     band = stroke_area(outline, item['width'] + 2 * tolerance)
-    return band.united(outline) if item['fill'] else band
+    if item['fill'] or (interior and item['type'] in schematic_graphics.CLOSED):
+        band = band.united(outline)
+    if (caption := graphic_caption(item)) is not None:
+        _, _, width, height = caption
+        center = outline.boundingRect().center()
+        area = QPainterPath()
+        area.addRect(QRectF(center.x() - width / 2, center.y() - height / 2, width, height))
+        band = band.united(area)
+    return band
 
 
 def graphic_handles(item):
+    if item['type'] == 'circle':
+        center_x, center_y = item['points'][0]
+        radius = math.dist(*item['points'])
+        return ((center_x, center_y - radius), (center_x + radius, center_y), (center_x, center_y + radius), (center_x - radius, center_y))
     if item['type'] not in ('image', 'rect', 'ellipse'):
         return item['points']
-    left, top, right, bottom = schematic_graphics.limits(item['points'])
+    left, top, right, bottom = schematic_graphics.frame(item)
     return ((left, top), (right, top), (right, bottom), (left, bottom))
 
 
@@ -336,6 +426,16 @@ def draw_sheet_graphic(painter, item, pixel, chosen=False, controls=False, ghost
         if not ghost and item['style'] in ('dash', 'dot'):
             brush.setStyle(Qt.PenStyle.DashLine if item['style'] == 'dash' else Qt.PenStyle.DotLine)
         painter.strokePath(outline, brush)
+        if (caption := graphic_caption(item)) is not None:
+            font, rows, _, _ = caption
+            painter.save()
+            painter.translate(outline.boundingRect().center())
+            painter.scale(0.1, 0.1)
+            painter.setFont(font)
+            painter.setPen(QColor(item['caption']['color']))
+            for value, left, baseline in rows:
+                painter.drawText(QPointF(left, baseline), value)
+            painter.restore()
     if controls:
         if kind == 'bezier':
             for index in range(0, len(item['points']) - 1, 3):
@@ -355,18 +455,162 @@ def rotated_corners(limits, at, rotation):
     return [transform((x_coord, y_coord), at, rotation) for x_coord in (left, right) for y_coord in (top, bottom)]
 
 
+def short_area(item, padding=0):
+    area = QPainterPath()
+    area.setFillRule(Qt.FillRule.WindingFill)
+    left, top, right, bottom = wire_markers.SHORT_BODY
+    span = wire_markers.SHORT_HALF_SPAN
+    area.addRect(area_rect((left - padding, top - padding, right + padding, bottom + padding)))
+    area.addRect(area_rect((-span - padding, -2 - padding, span + padding, 2 + padding)))
+    return QTransform().translate(*item['at']).rotate(item['rotation']).map(area)
+
+
+def draw_short(painter, item, pixel, chosen=False, ghost=False):
+    span = wire_markers.SHORT_HALF_SPAN
+    left, top, right, bottom = wire_markers.SHORT_BODY
+    color = SELECT_BLUE if chosen or ghost else WIRE
+    painter.save()
+    painter.translate(*item['at'])
+    painter.rotate(item['rotation'])
+    line(painter, (-span, 0), (span, 0), color, max(1.65, pixel * 1.4))
+    painter.setPen(pen(color, max(1.15, pixel)))
+    painter.setBrush(QColor('#dbeafe' if chosen or ghost else WIRE))
+    painter.drawPolygon(QPolygonF([QPointF(left, 0), QPointF(0, top), QPointF(right, 0), QPointF(0, bottom)]))
+    if chosen or ghost:
+        for terminal in (-span, span):
+            circle(painter, (terminal, 0), max(2, pixel * 1.65), '#ffffff', color, max(1, pixel))
+    painter.restore()
+
+
+def net_marker_name(kind, mark):
+    if kind == 'power' and mark['style'] in ('gnd', 'agnd', 'pe') and mark['name'] == network_marks.POWER_STYLES[mark['style']][1]:
+        return ''
+    return mark['name']
+
+
+def net_marker_label_at(kind, mark, at):
+    if kind == 'diffmarker':
+        offset = (23, -20)
+    else:
+        supply = mark['style'] in ('vcc', '5v')
+        if mark['rotation'] in (90, 270):
+            direction = 1 if (mark['rotation'] == 90) == supply else -1
+            reach = (16 if supply else 25) + 6 + text_width(mark['name'], 11.5, True) / 2
+            return at[0] + direction * reach, at[1] + 4
+        offset = (0, -22 if supply else 30)
+    at_x, at_y = transform(offset, at, mark['rotation'])
+    return at_x, at_y + (11 if mark['rotation'] == 180 else 0)
+
+
+def net_marker_area(kind, mark, at, padding=0):
+    limits = (-2, -20, 41, 2) if kind == 'diffmarker' else (-12, -20, 12, 2) if mark['style'] in ('vcc', '5v') else (-12, -2, 12, 27)
+    left, top, right, bottom = limits
+    area = QPainterPath()
+    area.setFillRule(Qt.FillRule.WindingFill)
+    area.addRect(area_rect((left - padding, top - padding, right + padding, bottom + padding)))
+    area = QTransform().translate(*at).rotate(mark['rotation']).map(area)
+    if name := net_marker_name(kind, mark):
+        at_x, at_y = net_marker_label_at(kind, mark, at)
+        extent = text_width(name, 11.5, True) / 2 + padding + 2
+        area.addRect(area_rect((at_x - extent, at_y - 9 - padding, at_x + extent, at_y + 8 + padding)))
+    return area
+
+
+def draw_net_marker(painter, kind, mark, at, pixel, chosen=False):
+    color = SELECT_BLUE if chosen else INK if kind == 'diffmarker' else WIRE
+    stroke = max(1.5, pixel * 1.25)
+    painter.save()
+    painter.translate(*at)
+    painter.rotate(mark['rotation'])
+    if kind == 'diffmarker':
+        path(painter, [(0, 0), (11, -10), (17, -10), (23, -6), (29, -6), (34, -10), (39, -10)], color, stroke)
+        path(painter, [(11, -14), (17, -14), (23, -18), (29, -18), (34, -14), (39, -14)], color, stroke)
+    else:
+        style = mark['style']
+        if style in ('vcc', '5v'):
+            line(painter, (0, 0), (0, -16), color, stroke)
+            line(painter, (-12, -16), (12, -16), color, stroke)
+        elif style == 'agnd':
+            path(painter, [(0, 0), (0, 11)], color, stroke)
+            path(painter, [(-11, 11), (11, 11), (0, 24), (-11, 11)], color, stroke)
+        else:
+            line(painter, (0, 0), (0, 13), color, stroke)
+            for depth, width in ((13, 9), (17, 6), (21, 3)):
+                line(painter, (-width, depth), (width, depth), color, stroke)
+            if style == 'pe':
+                circle(painter, (0, 13), 12, None, color, stroke)
+    if chosen:
+        circle(painter, (0, 0), max(2.2, pixel * 1.5), '#ffffff', color, max(1, pixel))
+    painter.restore()
+    if pixel < 3 and (name := net_marker_name(kind, mark)):
+        text(painter, net_marker_label_at(kind, mark, at), name, 11.5, color, True, 'center')
+
+
+def mask_outline(item):
+    outline = QPainterPath()
+    outline.addRect(area_rect(schematic_graphics.limits(schematic_masks.drawn_points(item))))
+    return outline
+
+
+def mask_badge(item, pixel):
+    area = mask_outline(item).boundingRect()
+    inset = min(5 * pixel, area.width() / 8, area.height() / 8)
+    width = min(86 * pixel, area.width() - 2 * inset)
+    height = min(21 * pixel, area.height() - 2 * inset)
+    return QRectF(area.left() + inset, area.top() + inset, width, height) if width >= 13 * pixel and height >= 12 * pixel else QRectF()
+
+
+def mask_handles(item):
+    return schematic_masks.body_corners(schematic_graphics.limits(item['points']), (0, 0))
+
+
+def draw_mask(painter, item, pixel, chosen=False, controls=False, ghost=False):
+    outline = mask_outline(item)
+    color = SELECT_BLUE if chosen or ghost else item['color']
+    if item['fill'] or not item['enabled']:
+        tint = QColor(item['fill'] or '#f2f6fc')
+        tint.setAlpha(74 if ghost else 169 if item['enabled'] else 245)
+        painter.fillPath(outline, tint)
+    stroke = pen(color, max(item['width'], pixel * 1.2), ghost or not item['enabled'] or item['style'] == 'dash')
+    if item['style'] == 'dot' and not ghost and item['enabled']:
+        stroke.setStyle(Qt.PenStyle.DotLine)
+    painter.strokePath(outline, stroke)
+    badge = mask_badge(item, pixel)
+    if not badge.isEmpty():
+        accent = QColor('#eaf2ff' if item['enabled'] else '#f8faff')
+        painter.setPen(pen(color, 0.8 * pixel))
+        painter.setBrush(accent)
+        painter.drawRoundedRect(badge, 3 * pixel, 3 * pixel)
+        center_x, center_y = badge.left() + 7 * pixel, badge.center().y()
+        arrow = ((-3, 1.7), (0, -1.7), (3, 1.7)) if item['enabled'] else ((-3, -1.7), (0, 1.7), (3, -1.7))
+        path(painter, [(center_x + dx * pixel, center_y + dy * pixel) for dx, dy in arrow], color, 1.2 * pixel)
+        if badge.width() > 62 * pixel and badge.height() >= 15 * pixel:
+            caption = '屏蔽区域' if item['enabled'] else '已收起'
+            text(painter, (center_x + 9 * pixel, center_y + 3.4 * pixel), caption, 10.5 * pixel, color, True)
+    if controls and item['enabled']:
+        for at in mask_handles(item):
+            circle(painter, at, 3.1 * pixel, '#ffffff', color, 1.3 * pixel)
+
+
 def schematic_bounds(sheet, catalog=BUILTIN, pages=None):
     pins, wires, marks = schematic.sheet_geometry(sheet, catalog, pages)
     positions = list(pins.values())
     positions.extend(at for path in wires.values() for at in path)
     for part in sheet['parts']:
-        body = catalog.symbols[part['symbol']].body
-        positions.extend(rotated_corners(body, part['at'], part['rotation']))
+        symbol = catalog.symbols[part['symbol']]
+        positions.extend(rotated_corners(symbol.body, part['at'], part['rotation']))
+        if part['symbol'] == schematic.PROBE_SYMBOL:
+            for rect in symbol_label_bounds(part, symbol):
+                positions.extend(((rect.left(), rect.top()), (rect.right(), rect.bottom())))
     for kind, mark, at in marks:
         if kind in ('connector', 'port'):
             positions.extend(rotated_corners(connector_limits(mark), at, mark['rotation']))
-        else:
+        elif kind != 'power':
             positions.extend((at, (at[0] + text_width(mark['name'], 11.5, True) + 6, at[1] - 23)))
+    for kind in ('power', 'diffmarker'):
+        for item in sheet[schematic.ANCHOR_COLLECTIONS[kind]]:
+            area = net_marker_area(kind, item, schematic.anchor_at(pins, item['anchor'])).boundingRect()
+            positions.extend(((area.left(), area.top()), (area.right(), area.bottom())))
     for item in sheet['texts']:
         positions.extend(rotated_corners(annotation_limits(item), item['at'], item['rotation']))
     for item in sheet['buses']:
@@ -378,6 +622,14 @@ def schematic_bounds(sheet, catalog=BUILTIN, pages=None):
         positions.extend(rotated_corners(limits, item['at'], 0))
     for item in sheet['graphics']:
         area = graphic_area(item).boundingRect()
+        positions.extend(((area.left(), area.top()), (area.right(), area.bottom())))
+    for item in sheet['tables']:
+        bounds = schematic_table.bounds(item)
+        positions.extend((bounds[:2], bounds[2:]))
+    for item in sheet['mask_regions']:
+        positions.extend(schematic_masks.drawn_points(item))
+    for item in sheet['shorts']:
+        area = short_area(item).boundingRect()
         positions.extend(((area.left(), area.top()), (area.right(), area.bottom())))
     if not positions:
         return -140, -80, 140, 80
@@ -477,6 +729,100 @@ def draw_block(painter, item, child, pixel, selected):
     painter.restore()
 
 
+def table_text(painter, area, value, style):
+    area = area.adjusted(4, 2, -4, -2)
+    font = drawing_font(style['size'], style['bold'])
+    if style['font']:
+        font.setFamily(style['font'])
+    font.setItalic(style['italic'])
+    font.setUnderline(style['underline'])
+    layout = QTextLayout(value.replace('\n', '\u2028'), font)
+    option = QTextOption()
+    option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    option.setAlignment({'left': Qt.AlignmentFlag.AlignLeft, 'center': Qt.AlignmentFlag.AlignHCenter,
+                         'right': Qt.AlignmentFlag.AlignRight}[style['horizontal']])
+    layout.setTextOption(option)
+    offset, height = 0, 0
+    layout.beginLayout()
+    while (row := layout.createLine()).isValid():
+        row.setLineWidth(area.width() * 10)
+        row.setPosition(QPointF(0, offset))
+        height = offset + row.height()
+        if height >= area.height() * 10:
+            break
+        offset += row.height() * style['line_spacing']
+    layout.endLayout()
+    extra = max(0, area.height() * 10 - height)
+    rise = extra * {'top': 0, 'middle': 0.5, 'bottom': 1}[style['vertical']]
+    painter.save()
+    painter.setClipRect(area, Qt.ClipOperation.IntersectClip)
+    painter.translate(area.topLeft())
+    painter.scale(0.1, 0.1)
+    painter.setPen(QColor(style['text_color']))
+    layout.draw(painter, QPointF(0, rise))
+    painter.restore()
+
+
+def draw_table(painter, item, pixel, *, selected=False, handles=False, cells=(), editing=None, ghost=False):
+    grid = schematic_table.Grid(item)
+    keys = [[grid.owner((row, column)) for column in range(grid.columns)] for row in range(grid.rows)]
+    styles = {key: grid.style(key) for key in {key for row in keys for key in row}}
+    for key, style in styles.items():
+        area = area_rect(grid.area(grid.span(key)))
+        if style['fill']:
+            painter.fillRect(area, QColor(style['fill']))
+        if ghost or key in cells:
+            painter.fillRect(area, QColor('#361873f1' if key in cells else '#161873f1'))
+
+    lines = {}
+    edge_fields = {'borders', 'border', 'line_width'}
+
+    def segment(first, second, adjacent):
+        if adjacent[0][0] == adjacent[1][0]:
+            return
+        candidates = []
+        for key, side in adjacent:
+            if key is None:
+                continue
+            overrides = grid.records.get(key, {}).get('style', {})
+            style = styles[key]
+            visible = side in style['borders']
+            priority = 2 if 'borders' in overrides else int(bool(edge_fields & overrides.keys()))
+            candidates.append((priority, visible, style['line_width'], style['border']))
+        _, visible, width, color = max(candidates)
+        if visible:
+            lines.setdefault((SELECT_BLUE if ghost else color, max(pixel * 0.72, width) if ghost else width), []).append(
+                QLineF(QPointF(*first), QPointF(*second)))
+
+    left, top = item['at']
+    xs, ys = [left + coord for coord in grid.x], [top + coord for coord in grid.y]
+    for row in range(grid.rows):
+        for column in range(grid.columns + 1):
+            segment((xs[column], ys[row]), (xs[column], ys[row + 1]),
+                    ((keys[row][column - 1] if column else None, 'right'),
+                     (keys[row][column] if column < grid.columns else None, 'left')))
+    for row in range(grid.rows + 1):
+        for column in range(grid.columns):
+            segment((xs[column], ys[row]), (xs[column + 1], ys[row]),
+                    ((keys[row - 1][column] if row else None, 'bottom'),
+                     (keys[row][column] if row < grid.rows else None, 'top')))
+    for (color, width), segments in lines.items():
+        painter.setPen(pen(color, width))
+        painter.drawLines(segments)
+    if pixel < 4:
+        for key, record in grid.records.items():
+            if key != editing and record['text']:
+                table_text(painter, area_rect(grid.area(grid.span(key))), record['text'], styles[key])
+    if selected or ghost:
+        outline = schematic_table.bounds(item)
+        box(painter, outline, border=SELECT_BLUE, width=pixel * (1.6 if selected else 1.1))
+        if handles and not cells:
+            for corner in ((outline[0], outline[1]), (outline[2], outline[1]), (outline[0], outline[3]), (outline[2], outline[3])):
+                circle(painter, corner, pixel * 3.2, '#ffffff', SELECT_BLUE, pixel * 1.35)
+    for key in cells:
+        box(painter, grid.area(grid.span(key)), border=SELECT_BLUE, width=pixel * 1.4)
+
+
 def draw_schematic(painter, sheet, pixel, junctions, scene=None, catalog=BUILTIN, pages=None):
     scene = scene or {}
     preview = scene.get('drag', {})
@@ -490,11 +836,20 @@ def draw_schematic(painter, sheet, pixel, junctions, scene=None, catalog=BUILTIN
         target = ('graphic', item['id'])
         draw_sheet_graphic(painter, scene.get('graphic_drag', {}).get(item['id'], item), pixel,
                            target in selection, controls=primary == target)
+    table_id, cells, editing = scene.get('table_cells', (None, (), None))
+    for original in sheet['tables']:
+        target = ('table', original['id'])
+        item = scene.get('table_drag', {}).get(original['id'], original)
+        draw_table(painter, item, pixel, selected=target in selection, handles=primary == target,
+                   cells=cells if table_id == item['id'] else (), editing=editing if table_id == item['id'] else None)
     for item in sheet['buses']:
         draw_bus(painter, item, pixel, ('bus', item['id']) in selection)
     for wire in sheet['wires']:
         chosen = ('wire', wire['id']) in selection or (net and membership['wire'].get(wire['id']) == net)
         path(painter, schematic.wire_points(pins, wire), SELECT_BLUE if chosen else WIRE, max(1.65, pixel * 1.4) * (1.7 if chosen else 1))
+    for item in sheet['shorts']:
+        chosen = ('short', item['id']) in selection or (net and membership['short'].get(item['id']) == net)
+        draw_short(painter, item, pixel, chosen)
     if not preview:
         for at in junctions:
             circle(painter, at, max(2.8, pixel * 1.8), WIRE)
@@ -503,7 +858,7 @@ def draw_schematic(painter, sheet, pixel, junctions, scene=None, catalog=BUILTIN
         draw_block(painter, {**item, 'at': origin}, pages[item['child']], pixel, ('block', item['id']) in selection)
     for part in sheet['parts']:
         draw_symbol(painter, part, preview.get(part['ref'], part['at']), pixel, ('part', part['ref']) in selection,
-                    symbol=catalog.symbols[part['symbol']])
+                    symbol=catalog.symbols[part['symbol']], shield_style=scene.get('shield_style'))
     for label in sheet['labels']:
         at = schematic.anchor_at(pins, label['anchor'])
         chosen = ('label', label['id']) in selection or (net and membership['label'].get(label['id']) == net)
@@ -515,6 +870,12 @@ def draw_schematic(painter, sheet, pixel, junctions, scene=None, catalog=BUILTIN
                 at = (scene.get('port_drag') or {}).get(mark['id'], at)
             chosen = (kind, mark['id']) in selection or (net and membership[kind].get(mark['id']) == net)
             draw_connector(painter, at, mark, pixel, chosen, port=kind == 'port')
+    for kind in ('power', 'diffmarker'):
+        for item in sheet[schematic.ANCHOR_COLLECTIONS[kind]]:
+            at = schematic.anchor_at(pins, item['anchor'])
+            at = scene.get('marker_drag', {}).get((kind, item['id']), at)
+            chosen = (kind, item['id']) in selection or (net and membership[kind].get(item['id']) == net)
+            draw_net_marker(painter, kind, item, at, pixel, chosen)
     for entry in sheet['bus_entries']:
         chosen = ('busentry', entry['id']) in selection or (net and membership['busentry'].get(entry['id']) == net)
         draw_bus_entry(painter, entry, member_names[entry['bus']][entry['member']], pixel, chosen)
@@ -523,6 +884,12 @@ def draw_schematic(painter, sheet, pixel, junctions, scene=None, catalog=BUILTIN
     for item in sheet['no_connects']:
         identity = f'{item["ref"]}.{item["pin"]}'
         draw_no_connect(painter, pins[(item['ref'], item['pin'])], pixel, ('noconnect', identity) in selection)
+    for original in sheet['mask_regions']:
+        target = 'mask', original['id']
+        item = scene.get('mask_drag', {}).get(original['id'], original)
+        draw_mask(painter, item, pixel, target in selection, primary == target)
+    if ghost_mask := scene.get('mask_ghost'):
+        draw_mask(painter, ghost_mask, pixel, ghost=True)
     for pin in scene.get('net_pins', ()):
         if (at := pins.get(tuple(pin))) is not None:
             circle(painter, at, max(4.5, pixel * 3.5), None, SELECT_BLUE, max(1.25, pixel))
@@ -538,7 +905,7 @@ def draw_schematic(painter, sheet, pixel, junctions, scene=None, catalog=BUILTIN
         at, mark = scene['port_ghost']
         draw_connector(painter, at, mark, pixel, True, port=True)
     if (ghost := scene.get('block_ghost')) is not None:
-        draw_block(painter, ghost, pages[ghost['child']], pixel, True)
+        draw_block(painter, ghost, ghost.get('page') or pages[ghost['child']], pixel, True)
     if (ghost := scene.get('bus_ghost')) is not None:
         draw_bus(painter, ghost, pixel, True, ghost=True)
     for entry, name in scene.get('entry_ghosts', ()):
@@ -550,8 +917,25 @@ def draw_schematic(painter, sheet, pixel, junctions, scene=None, catalog=BUILTIN
         draw_annotation(painter, annotation['at'], annotation, pixel, True)
     if scene.get('nc_ghost') is not None:
         draw_no_connect(painter, scene['nc_ghost'], pixel, True)
+    if (ghost := scene.get('short_ghost')) is not None:
+        draw_short(painter, ghost, pixel, ghost=True)
+    if (ghost := scene.get('net_marker_ghost')) is not None:
+        kind, item, at = ghost
+        draw_net_marker(painter, kind, item, at, pixel, True)
+    if (junction := scene.get('junction_ghost')) is not None:
+        at, snapped = junction
+        at_x, at_y = at
+        span = 9 * pixel
+        color = SELECT_BLUE if snapped else '#8495ae'
+        line(painter, (at_x - span, at_y), (at_x + span, at_y), color, pixel)
+        line(painter, (at_x, at_y - span), (at_x, at_y + span), color, pixel)
+        circle(painter, at, max(2.8, 2.7 * pixel), color if snapped else None, color, pixel)
     if (ghost := scene.get('graphic_ghost')) is not None:
         draw_sheet_graphic(painter, ghost, pixel, ghost=True)
+    if (ghost := scene.get('table_ghost')) is not None:
+        draw_table(painter, ghost, pixel, ghost=True)
+    if (origin := scene.get('table_origin')) is not None:
+        point_handles(painter, [origin], pixel)
     if (points := scene.get('graphic_guide')):
         path(painter, points, SELECT_BLUE, pixel, dashed=True)
         point_handles(painter, points, pixel)
@@ -757,7 +1141,10 @@ def draw_pcb(painter, scene, pixel, outlines):
         for endpoint, (at, pad, pad_net) in pads.items():
             identity = endpoint[0]
             kind = 'placement' if len(endpoint) == 2 else 'pad'
-            if (kind == 'placement' and identity in floating) or not any(show[layer] for layer in board.pad_layers(pad, copper)):
+            if kind == 'placement' and identity in floating:
+                continue
+            pad = board.visible_pad(pad, copper, show, active)
+            if pad is None:
                 continue
             chosen = (kind, identity) in selection or (net and pad_net == net)
             draw_pad(painter, at, pad, pixel, chosen, x_direction=x_direction)
@@ -789,9 +1176,11 @@ def draw_pcb(painter, scene, pixel, outlines):
     if scene['shape_tool'] == 'route':
         path(painter, scene['draft'], BLOCKED if scene['route_blocked'] else board.layer_color(active),
              max(scene['route_width'], pixel * 1.75), dashed=True)
+    if overlay := scene.get('pad_outline'):
+        draw_pad_outline(painter, overlay, pixel)
 
 
-def draw_paste(painter, preview, pixel, x_direction):
+def draw_paste(painter, preview, pixel, x_direction, copper, active):
     fragment, offset, catalog, pages, keys = preview
     painter.save()
     painter.translate(*offset)
@@ -802,9 +1191,10 @@ def draw_paste(painter, preview, pixel, x_direction):
         for kind, items in fragment['objects'].items():
             for item in items:
                 if kind == 'placement':
-                    draw_placement_ghost(painter, item, catalog, pixel, x_direction)
+                    draw_placement_ghost(painter, item, catalog, pixel, x_direction, copper, active)
                 elif kind == 'pad':
-                    draw_pad(painter, item['at'], library.make_pad(item), pixel, True, x_direction=x_direction, ghost=True)
+                    pad = library.make_pad(item).at_layer(active, copper)
+                    draw_pad(painter, item['at'], pad, pixel, True, x_direction=x_direction, ghost=True)
                 elif 'shape' in item:
                     width = max(item['width'], pixel) if kind == 'silkshape' else pixel * 1.6
                     painter.strokePath(profile_path(item['shape']), pen(ACCENT, width, dashed=True))
@@ -817,8 +1207,8 @@ def draw_paste(painter, preview, pixel, x_direction):
     painter.restore()
 
 
-def draw_placement_ghost(painter, item, catalog, pixel, x_direction):
-    outline = board.footprint_bounds(item, catalog)
+def draw_placement_ghost(painter, item, catalog, pixel, x_direction, copper, active):
+    outline = board.footprint_bounds(item, catalog, copper)
     shade = QColor(ACCENT)
     shade.setAlpha(40)
     area = area_rect(outline)
@@ -828,7 +1218,7 @@ def draw_placement_ghost(painter, item, catalog, pixel, x_direction):
     painter.drawRect(area)
     footprint = catalog.footprints[item['footprint']]
     for at, pad in board.placed_pads(item, footprint):
-        draw_pad(painter, at, pad, pixel, True, False, x_direction=x_direction, ghost=True)
+        draw_pad(painter, at, pad.at_layer(active, copper), pixel, True, False, x_direction=x_direction, ghost=True)
     if area.width() > pixel * 21:
         text(painter, (area.center().x(), area.top() - 4 * pixel), item['ref'], pixel * 12,
              '#a9d5ff', True, 'center', x_direction)
@@ -952,12 +1342,18 @@ def draw(painter, scene):
     pixel = 1 / scale
     if mode == 'schematic':
         draw_schematic(painter, scene['sheet'], pixel, scene['junctions'], scene, scene['catalog'], scene['pages'])
+        if (focus := scene.get('table_mask')) is not None:
+            mask = QPainterPath()
+            mask.setFillRule(Qt.FillRule.OddEvenFill)
+            mask.addRect(QRectF(-origin_x * pixel, -origin_y * pixel, width * pixel, height * pixel).united(area_rect(focus)))
+            mask.addRect(area_rect(focus))
+            painter.fillPath(mask, QColor('#541c2333'))
     else:
         draw_pcb(painter, scene, pixel, outlines)
     if (region_overlay := scene.get('region_overlay')) is not None:
         draw_region_overlay(painter, region_overlay, pixel)
     if (preview := scene.get('paste_preview')) is not None:
-        draw_paste(painter, preview, pixel, scene['x_direction'])
+        draw_paste(painter, preview, pixel, scene['x_direction'], scene['copper'], scene['active_layer'])
     if (array_overlay := scene.get('array_overlay')) is not None:
         draw_array_overlay(painter, array_overlay, pixel, SELECT_BLUE if mode == 'schematic' else ACCENT)
     if (moving := scene.get('moving')) is not None:

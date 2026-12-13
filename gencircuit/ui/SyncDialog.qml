@@ -41,14 +41,17 @@ Dialog {
         sortBy = "subject"
         ascending = true
         updateTracks.checked = true
+        includeRules.checked = false
         filter.clear()
         refresh()
         open()
     }
-    function refresh() {
-        report = backend.previewSync(destination)
+    function refresh(preserve) {
+        const previous = new Set(report.rows.map(row => row.id))
+        report = backend.previewSync(destination, forward && includeRules.checked)
         const enabled = {}
-        for (const row of report.rows) if (row.allowed) enabled[row.id] = true
+        for (const row of report.rows)
+            if (row.allowed && (!preserve || !previous.has(row.id) || selected[row.id])) enabled[row.id] = true
         selected = enabled
         folded = ({})
         stale = false
@@ -88,7 +91,7 @@ Dialog {
             if (!groups.has(key)) groups.set(key, [])
             groups.get(key).push(row)
         }
-        const order = ["添加元件", "修改属性", "修改网络", "移除元件", "电气错误"]
+        const order = ["添加元件", "修改属性", "修改网络", "设计规则", "差分对", "移除元件", "电气错误"]
         const headers = Array.from(groups.keys()).sort((left, right) => grouping === "action" ? order.indexOf(left) - order.indexOf(right) : left.localeCompare(right))
         const result = []
         for (const key of headers) {
@@ -293,6 +296,13 @@ Dialog {
         RowLayout {
             Layout.fillWidth: true; spacing: 8
             FindCheck {
+                id: includeRules
+                objectName: "syncIncludeRules"
+                visible: dialog.forward; enabled: !dialog.report.blocked && !dialog.stale
+                text: "包含设计规则"
+                onClicked: dialog.refresh(true)
+            }
+            FindCheck {
                 id: updateTracks
                 objectName: "syncUpdateTracks"
                 visible: dialog.forward; enabled: !dialog.report.blocked && !dialog.stale
@@ -300,7 +310,7 @@ Dialog {
             }
             Text {
                 Layout.fillWidth: true
-                text: dialog.forward ? "仅同步能一一对应的网络名，保留走线路径" : "不能回传的元件和网络差异可在操作日志中定位"
+                text: dialog.forward ? "已确认的网名变化可保留走线路径" : "不能回传的元件和网络差异可在操作日志中定位"
                 color: tones.soft; font.pixelSize: 11; elide: Text.ElideRight
             }
             Text {

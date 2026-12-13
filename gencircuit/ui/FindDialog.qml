@@ -16,8 +16,8 @@ Dialog {
     readonly property int currentIndex: backend.findIndex
     readonly property bool currentReplaceable: ready && currentIndex >= 0 && currentIndex < report.rows.length && report.rows[currentIndex].replaceable
     readonly property var groups: [
-        {key: ["part", "block"], name: "元件 / 模块"}, {key: ["wire", "label", "port", "connector", "noconnect", "bus", "busentry"], name: "网络 / 总线"},
-        {key: ["pin"], name: "引脚"}, {key: ["text"], name: "文本"}, {key: ["graphic"], name: "图形 / 图片"}
+        {key: ["part", "block"], name: "元件 / 模块"}, {key: ["wire", "label", "port", "connector", "noconnect", "bus", "busentry", "power", "diffmarker"], name: "网络 / 总线"},
+        {key: ["pin"], name: "引脚"}, {key: ["text"], name: "文本"}, {key: ["graphic", "table", "mask"], name: "图形 / 图片"}
     ]
     signal resultsRequested()
     title: "查找和替换"

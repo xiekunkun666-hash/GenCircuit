@@ -1,4 +1,4 @@
-from . import board
+from . import board, library, schematic
 from .references import UID
 from .validation import ProjectError, array, identifier, lookup, mapping, number, point, unique
 
@@ -26,7 +26,7 @@ def _matched_placement(placements_by_uid, uid, source_ref):
     return place
 
 
-def plan(document, refs, sheet=None, scale=DEFAULT_SCALE):
+def plan(document, refs, sheet=None, scale=DEFAULT_SCALE, *, catalog=None):
     refs = array(refs, '所选元件位号')
     if not 1 <= len(refs) <= MAX_PARTS:
         raise ProjectError(f'请选择 1–{MAX_PARTS} 个原理图元件')
@@ -36,11 +36,15 @@ def plan(document, refs, sheet=None, scale=DEFAULT_SCALE):
     sheets = document['schematic']['sheets']
     page = sheets[0] if sheet is None else lookup(sheet, {page['id']: page for page in sheets}, '原理图图页')
     parts = {part['ref']: part for part in page['parts']}
+    catalog = library.Catalog(document['library']) if catalog is None else catalog
+    active = {part['ref'] for part in schematic.active_parts(document['schematic'], catalog, purpose='to_pcb')}
     placements_by_uid = _pcb_index(document['pcb'])
     rows, origins = [], []
     for ref in refs:
         if ref not in parts:
             raise ProjectError(f'图页 {page["id"]} 中找不到元件 {ref}')
+        if ref not in active:
+            raise ProjectError(f'{ref} 已屏蔽，不转到 PCB')
         part = parts[ref]
         uid = part.get(UID)
         place = _matched_placement(placements_by_uid, uid, ref)
@@ -73,7 +77,7 @@ def check(placements, keepouts, layers):
 
 def apply(document, data, catalog):
     mapping(data, '布局传递', REQUIRED, OPTIONAL)
-    rows = plan(document, data['refs'], data.get('sheet'), data.get('scale', DEFAULT_SCALE))
+    rows = plan(document, data['refs'], data.get('sheet'), data.get('scale', DEFAULT_SCALE), catalog=catalog)
     layout = document['pcb']
     placements_by_uid = _pcb_index(layout)
     placements = positioned(rows, data['at'], placements_by_uid)

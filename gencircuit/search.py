@@ -2,14 +2,15 @@ from dataclasses import dataclass
 import fnmatch
 import re
 
-from . import arrange, board, bus, fragments, library, project, references, schematic, schematic_graphics
+from . import arrange, board, bus, fragments, library, project, references, schematic, schematic_graphics, schematic_masks
 from .validation import ProjectError, array, identifier, lookup, mapping, number, unique
 
 
 KINDS = {
     'schematic': {'part': '元件', 'wire': '导线', 'label': '网络标签', 'port': '网络端口',
                   'connector': '跨页连接标识', 'bus': '总线', 'busentry': '总线分支', 'block': '层次模块',
-                  'noconnect': '非连接标识', 'pin': '引脚', 'text': '文本', 'graphic': '图形 / 图片'},
+                  'noconnect': '非连接标识', 'pin': '引脚', 'text': '文本', 'graphic': '图形 / 图片', 'table': '表格', 'short': '短接符',
+                  'power': '网络标识', 'diffmarker': '差分对标识', 'mask': '屏蔽区域'},
     'pcb': {'placement': '元件', 'track': '走线', 'via': '过孔', 'silkline': '丝印折线', 'silktext': '丝印文本',
             'silkshape': '丝印图形',
             'pour': '铺铜区域', 'keepout': '禁止区域', 'cutout': '挖槽', 'outline': '板框', 'pad': '焊盘'},
@@ -18,14 +19,17 @@ FIELDS = {'ref': '位号', 'id': '对象 ID', 'symbol': '器件', 'value': '数�
           'net': '网络', 'name': '名称', 'direction': '方向', 'bus': '所属总线', 'member': '分支编号', 'child': '子图页',
           'text': '文字', 'size': '字高', 'type': '图形类型', 'style': '线型', 'width': '线宽', 'color': '线色', 'fill': '填充色',
           'side': '面别', 'layer': '层', 'span': '起止层', 'diameter': '外径', 'drill': '孔径', 'priority': '优先级',
-          'locked': '锁定', 'shape': '形状', 'layers': '适用层', 'pin': '编号', 'electrical': '电气类型'}
+          'locked': '锁定', 'shape': '形状', 'layers': '适用层', 'pin': '编号', 'electrical': '电气类型', 'link': '关联文档',
+          'in_bom': '加入 BOM', 'to_pcb': '转到 PCB', 'enabled': '启用屏蔽'}
 KIND_FIELDS = {
-    'part': ('ref', 'symbol', 'value', 'footprint', 'rotation'), 'wire': ('id', 'net'), 'label': ('id', 'name'),
+    'part': ('ref', 'symbol', 'value', 'footprint', 'rotation', 'in_bom', 'to_pcb'), 'wire': ('id', 'net'), 'label': ('id', 'name'),
     'port': ('id', 'name', 'direction', 'rotation'), 'connector': ('id', 'name', 'direction', 'rotation'),
+    'power': ('id', 'name', 'net', 'style', 'rotation'), 'diffmarker': ('id', 'name', 'net', 'rotation'),
     'bus': ('id', 'name'), 'busentry': ('id', 'bus', 'member', 'net'), 'block': ('id', 'child', 'name'),
     'noconnect': ('id', 'ref', 'pin'), 'pin': ('id', 'ref', 'pin', 'name', 'electrical', 'net'),
-    'text': ('id', 'text', 'size', 'rotation'),
-    'graphic': ('id', 'type', 'width', 'style', 'color', 'fill'),
+    'text': ('id', 'text', 'size', 'rotation'), 'short': ('id', 'net', 'rotation'),
+    'graphic': ('id', 'type', 'width', 'style', 'color', 'fill', 'text', 'link'), 'table': ('id', 'text'),
+    'mask': ('id', 'enabled', 'width', 'style', 'color', 'fill'),
     'placement': ('ref', 'footprint', 'value', 'side', 'rotation', 'layer'), 'track': ('id', 'net', 'layer', 'width'),
     'via': ('id', 'net', 'span', 'diameter', 'drill'), 'silkline': ('id', 'layer', 'width'), 'silkshape': ('id', 'layer', 'width', 'shape'),
     'silktext': ('id', 'text', 'layer', 'size', 'rotation'), 'pour': ('id', 'name', 'net', 'layer', 'priority', 'locked', 'shape'),
@@ -33,19 +37,21 @@ KIND_FIELDS = {
     'pad': ('id', 'ref', 'pin', 'net', 'layers', 'shape', 'drill'),
 }
 EDITABLE = {
-    'part': ('value', 'footprint', 'rotation'), 'label': ('name',), 'port': ('name', 'direction', 'rotation'),
+    'part': ('value', 'footprint', 'rotation', *schematic_masks.PART_FIELDS), 'label': ('name',), 'port': ('name', 'direction', 'rotation'),
     'connector': ('name', 'direction', 'rotation'), 'text': ('text', 'size', 'rotation'),
-    'graphic': ('width', 'style', 'color', 'fill'), 'bus': ('name',),
+    'graphic': ('width', 'style', 'color', 'fill'), 'mask': ('enabled', 'width', 'style', 'color', 'fill'), 'bus': ('name',),
     'placement': ('side', 'rotation'), 'track': ('layer', 'width'), 'via': ('diameter', 'drill'),
     'silkline': ('layer', 'width'), 'silktext': ('text', 'layer', 'size', 'rotation'), 'silkshape': ('layer', 'width'),
     'pour': ('name', 'layer', 'priority', 'locked'), 'keepout': ('name',),
 }
-REPLACEABLE = {'part': ('ref', 'value'), 'text': ('text',), **dict.fromkeys(('label', 'port', 'connector', 'bus'), ('name',))}
+REPLACEABLE = {'part': ('ref', 'value'), 'text': ('text',), 'graphic': ('text',),
+               **dict.fromkeys(('label', 'port', 'connector', 'bus'), ('name',))}
 SCOPES = {'schematic': ('sheet', 'hierarchy', 'project', 'selection'), 'pcb': ('board', 'selection')}
 TEXT_MATCH = ('contains', 'exact', 'wildcard', 'regex')
 PROPERTY_MATCH = ('eq', 'ne', 'contains', 'wildcard', 'regex')
 NUMERIC = ('rotation', 'size', 'width', 'member', 'diameter', 'drill', 'priority')
 INTEGERS = ('rotation', 'member', 'priority')
+BOOLEANS = ('locked', 'enabled', 'in_bom', 'to_pcb')
 MAX_TEXT = 500
 MAX_ROWS = 5000
 
@@ -103,12 +109,12 @@ def as_text(value, field, allow_empty=False):
 
 
 def property_value(key, value):
-    if key == 'locked':
+    if key in BOOLEANS:
         if type(value) is bool:
             return value
         if value in ('true', 'false'):
             return value == 'true'
-        raise ProjectError('锁定须为 true 或 false')
+        raise ProjectError(f'{FIELDS[key]}须为 true 或 false')
     if key == 'fill' and value in ('', None):
         return None
     if key not in NUMERIC:
@@ -221,7 +227,7 @@ def sections(document, view, scope, sheet):
 def records(document, catalog, view, scope, sheet, objects=None, kinds=None, membership=None):
     keys = selected_keys(objects, view) if scope == 'selection' else None
     kinds = set(KINDS[view] if kinds is None else kinds)
-    if view == 'schematic' and membership is None and kinds & {'wire', 'pin'}:
+    if view == 'schematic' and membership is None and kinds & {'wire', 'pin', 'short', 'power', 'diffmarker'}:
         membership = {}
         schematic.analyze(document['schematic'], membership, catalog)
     membership = membership or {}
@@ -244,14 +250,20 @@ def records(document, catalog, view, scope, sheet, objects=None, kinds=None, mem
                 values['id'] = object_id
             if entity in ('part', 'placement'):
                 values['ref'] = references.display(item)
+            if entity == 'part':
+                values.update(in_bom=item.get('in_bom', True), to_pcb=item.get('to_pcb', True))
             if entity == 'placement':
                 values.update(layer=board.component_layer(item), value=item.get('value'))
-            if entity == 'wire':
-                values['net'] = membership.get(identity, {}).get('wire', {}).get(object_id)
+            if entity in ('wire', 'short', 'power', 'diffmarker'):
+                values['net'] = membership.get(identity, {}).get(entity, {}).get(object_id)
             elif entity == 'busentry':
                 values['net'] = buses[item['bus']][item['member']]
             elif entity == 'block':
                 values['name'] = pages[item['child']]
+            elif entity == 'table':
+                values['text'] = '\n'.join(cell['text'] for cell in item['cells'] if cell['text'])
+            elif entity == 'graphic':
+                values['text'] = item.get('caption', {}).get('text')
             elif entity == 'pad' and owner is None:
                 values.update(pin=item['number'], layers=board.pad_layers(library.make_pad(item), board.copper_layers(section)))
             if 'shape' in values and isinstance(item['shape'], dict):
@@ -423,6 +435,9 @@ def replace(document, data, catalog):
             refs[record.identity] = identifier(value, '替换后的位号')
         elif record.kind == 'part':
             record.item[key] = value
+        elif record.kind == 'graphic':
+            project.change_sheet(document['schematic'], 'graphic.update',
+                                 {'sheet': record.sheet, 'id': record.identity, 'caption': {**record.item['caption'], 'text': value}}, catalog)
         else:
             project.change_sheet(document['schematic'], record.kind + '.update',
                                  {'sheet': record.sheet, 'id': record.identity, key: value}, catalog)
@@ -440,6 +455,10 @@ def editable_fields(kind, items):
     return keys
 
 
+def stored_property(item, key):
+    return item.get(key, True) if key in schematic_masks.PART_FIELDS else item[key]
+
+
 def batch_edit(document, data, catalog):
     view, sheet = data.get('view', 'schematic'), data.get('sheet')
     section = fragments.section_for(document, view, sheet)
@@ -452,7 +471,8 @@ def batch_edit(document, data, catalog):
     if not values:
         raise ProjectError('请指定要修改的属性')
     values = {key: property_value(key, value) for key, value in values.items()}
-    changes = [(identity, item) for (_, identity), item in targets.items() if any(item[key] != value for key, value in values.items())]
+    changes = [(identity, item) for (_, identity), item in targets.items()
+               if any(stored_property(item, key) != value for key, value in values.items())]
     if view == 'schematic':
         field = 'ref' if kind == 'part' else 'id'
         for identity, _ in changes:

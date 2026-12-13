@@ -4,11 +4,11 @@ import math
 import operator
 import re
 
-from . import library, placement, references, schematic, search
+from . import library, placement, references, schematic, schematic_graphics, search
 from .validation import ProjectError, array, lookup, mapping, number
 
 
-KINDS = {'origin': (), 'point': ('at',), 'object': ('field', 'text'), 'sheet': ('sheet',)}
+KINDS = {'origin': (), 'point': ('at',), 'object': ('field', 'text'), 'sheet': ('sheet',), 'association': ('sheet', 'id')}
 FIELDS = {'ref': '位号', 'name': '名称', 'footprint': '封装', 'net': '网络'}
 VIEW_FIELDS = {'schematic': tuple(FIELDS), 'pcb': ('ref', 'name', 'footprint')}
 UNITS = {'schematic': {'drawing': 1}, 'pcb': placement.UNITS}
@@ -76,31 +76,51 @@ def net_targets(document, catalog, matches, membership):
         members = membership[identity]
         names = {name for entries in members.values() for name in entries.values() if name and matches(name)}
         aliases = {name for kind, collection in schematic.MARK_COLLECTIONS.items() for mark in page[collection]
-                   if (name := members[kind][mark['id']]) and matches(mark['name'])}
+                   if (name := members[kind].get(mark['id'])) and matches(mark['name'])}
         if not (names or aliases or page['bus_entries']):
             continue
         pins, wires, marks = schematic.sheet_geometry(page, catalog, pages)
         preferred, positions = {}, {}
         for kind, mark, at in marks:
-            name = members[kind][mark['id']]
+            name = members[kind].get(mark['id'])
             if name and matches(mark['name']):
                 names.add(name)
                 preferred.setdefault(name, (mark['name'], at))
             positions.setdefault(name, at)
         for wire_id, points in wires.items():
             first, second = points[:2]
-            positions.setdefault(members['wire'][wire_id], tuple((start + end) / 2 for start, end in zip(first, second)))
+            positions.setdefault(members['wire'].get(wire_id), tuple((start + end) / 2 for start, end in zip(first, second)))
+        for item in page['shorts']:
+            positions.setdefault(members['short'].get(item['id']), item['at'])
         for key, at in pins.items():
             pin = '.'.join(key if len(key) == 2 else key[1:])
-            positions.setdefault(members['pin' if len(key) == 2 else 'block_pin'][pin], at)
+            positions.setdefault(members['pin' if len(key) == 2 else 'block_pin'].get(pin), at)
+        for item in page['diff_markers']:
+            positions.setdefault(members['diffmarker'].get(item['id']), schematic.anchor_at(pins, item['anchor']))
         for name in sorted(names, key=lambda value: (value.casefold(), value)):
             label, at = preferred.get(name, (name, positions[name]))
             yield {'kind': 'net', 'sheet': identity, 'sheet_name': page['name'], 'id': name,
                    'detail': label if label != name else '', 'at': list(at)}
 
 
+def association_target(diagram, item):
+    if item.get('link') == 'pcb':
+        return {'view': 'pcb', 'kind': 'document', 'document': 'pcb', 'sheet': '', 'id': 'PCB1', 'sheet_name': 'PCB'}
+    sheets = diagram['sheets']
+    if item.get('link') == 'schematic':
+        owners = schematic.sheet_owners(sheets)
+        page = next(page for page in sheets if page['id'] not in owners)
+    else:
+        identity = schematic_graphics.sheet_link(item)
+        page = next((page for page in sheets if page['id'] == identity), None)
+    if page is None:
+        return None
+    return {'view': 'schematic', 'kind': 'sheet', 'document': schematic_graphics.SHEET_LINK + page['id'],
+            'sheet': page['id'], 'id': page['id'], 'sheet_name': page['name']}
+
+
 def report(document, query, catalog=None, membership=None):
-    mapping(query, '跳转查询', ('kind',), ('view', 'at', 'unit', 'field', 'text', 'sheet'))
+    mapping(query, '跳转查询', ('kind',), ('view', 'at', 'unit', 'field', 'text', 'sheet', 'id'))
     view, kind = query.get('view', 'schematic'), query['kind']
     units = lookup(view, UNITS, '编辑器')
     required = lookup(kind, KINDS, '跳转类型')
@@ -113,13 +133,20 @@ def report(document, query, catalog=None, membership=None):
         catalog = catalog or library.Catalog(document['library'])
         rows = list(net_targets(document, catalog, matches, membership) if field == 'net' else
                     component_targets(document, catalog, view, field, matches))
-    elif kind == 'sheet':
+    elif kind in ('sheet', 'association'):
         if view != 'schematic':
-            raise ProjectError('PCB 不支持图页跳转')
+            raise ProjectError('请从原理图图页查找跳转目标')
         page = next((page for page in document['schematic']['sheets'] if page['id'] == query['sheet']), None)
         if page is None:
             raise ProjectError(f'找不到图页 {query["sheet"]}')
-        rows = [{'kind': kind, 'id': page['id'], 'sheet': page['id'], 'sheet_name': page['name']}]
+        if kind == 'association':
+            item = next((graphic for graphic in page['graphics'] if graphic['id'] == query['id']), None)
+            if item is None or item['type'] not in schematic_graphics.CLOSED:
+                raise ProjectError(f'图页 {page["id"]} 找不到信号框图 {query["id"]}')
+            target = association_target(document['schematic'], item)
+            rows = [target] if target else []
+        else:
+            rows = [{'kind': kind, 'id': page['id'], 'sheet': page['id'], 'sheet_name': page['name']}]
     else:
         unit = query.get('unit', next(iter(units)))
         factor = lookup(unit, units, '跳转坐标单位')

@@ -5,7 +5,8 @@ import math
 import re
 import struct
 
-from .validation import ProjectError, array, identifier, lookup, mapping, number, point
+from .geometry import transform
+from .validation import ProjectError, array, identifier, lookup, mapping, number, point, title
 
 
 TYPES = {'polyline': '折线', 'arc': '圆弧', 'bezier': '贝塞尔曲线', 'circle': '圆形',
@@ -13,6 +14,11 @@ TYPES = {'polyline': '折线', 'arc': '圆弧', 'bezier': '贝塞尔曲线', 'ci
 STYLES = {'solid': '实线', 'dash': '虚线', 'dot': '点线'}
 CLOSED = ('rect', 'circle', 'ellipse')
 DEFAULTS = {'width': 1.6, 'color': '#344a70', 'style': 'solid', 'fill': None}
+CAPTION_STYLE = {'font': 'Arial', 'size': 18, 'color': '#1b2b45', 'line_spacing': 1.2, 'bold': False, 'italic': False, 'underline': False}
+SIGNAL_FIELDS = ('caption', 'link', 'corner_radius', 'rotation')
+SHEET_LINK = 'sheet:'
+DOCUMENT_LINKS = ('schematic', 'pcb')
+CAPTION_LIMIT = 500
 STROKE_RANGE = (0.05, 80)
 POINT_LIMIT = 512
 IMAGE_BYTE_LIMIT = 6 * 1024 * 1024
@@ -55,6 +61,57 @@ def limits(points):
     return min(x_coords), min(y_coords), max(x_coords), max(y_coords)
 
 
+def turn_box(points, rotation):
+    if not rotation:
+        return points
+    center = tuple((first + last) / 2 for first, last in zip(*points))
+    return [transform((at[0] - center[0], at[1] - center[1]), center, rotation) for at in points]
+
+
+def frame(item):
+    return limits(turn_box(item['points'], item.get('rotation', 0)))
+
+
+def caption_record(value):
+    mapping(value, '框图文字', ('text',), CAPTION_STYLE)
+    style = {**CAPTION_STYLE, **value}
+    content = style['text']
+    if not isinstance(content, str):
+        raise ProjectError('框图文字必须是字符串')
+    content = content.replace('\r\n', '\n').replace('\r', '\n')
+    if len(content) > CAPTION_LIMIT or content.count('\n') >= 16 or any(not character.isprintable() and character != '\n' for character in content):
+        raise ProjectError('框图文字最多 500 个可显示字符、16 行')
+    for key in ('bold', 'italic', 'underline'):
+        if type(style[key]) is not bool:
+            raise ProjectError('粗体、斜体和下划线属性须为布尔值')
+    return {**style, 'text': content, 'font': title(style['font'], '字体名称', 80), 'color': color(style['color']),
+            'size': number(style['size'], '文字字号', 4, 200), 'line_spacing': number(style['line_spacing'], '行距', 0.5, 4)}
+
+
+def link_record(value):
+    if not isinstance(value, str):
+        raise ProjectError('关联文档须为原理图、PCB 或图页')
+    if value in DOCUMENT_LINKS:
+        return value
+    if not value.startswith(SHEET_LINK):
+        raise ProjectError('关联文档请用 schematic、pcb 或 sheet:图页ID')
+    return SHEET_LINK + identifier(value[len(SHEET_LINK):], '关联图页 ID')
+
+
+def sheet_link(item):
+    link = item.get('link', '')
+    return link[len(SHEET_LINK):] if link.startswith(SHEET_LINK) else ''
+
+
+def remap_link(item, identities, available):
+    if target := sheet_link(item):
+        updated = identities.get(target, target)
+        if updated in available:
+            item['link'] = SHEET_LINK + updated
+        else:
+            del item['link']
+
+
 def check_image_size(width, height):
     if not (0 < width <= IMAGE_SIDE_LIMIT and 0 < height <= IMAGE_SIDE_LIMIT and width * height <= IMAGE_PIXEL_LIMIT):
         raise ProjectError('图片边长不能超过 4096 像素，总像素不能超过 8 Mi')
@@ -82,7 +139,7 @@ def image_data(encoded):
 
 
 def normalized(graphic):
-    mapping(graphic, '原理图图形', ('id', 'type', 'points'), ('data', *DEFAULTS))
+    mapping(graphic, '原理图图形', ('id', 'type', 'points'), ('data', *DEFAULTS, *SIGNAL_FIELDS))
     kind = graphic['type']
     lookup(kind, TYPES, '原理图图形类型')
     raw = array(graphic['points'], '图形控制点')
@@ -110,7 +167,7 @@ def normalized(graphic):
     result = {'id': identifier(graphic['id'], '图形 ID'), 'type': kind, 'points': points}
     if kind == 'image':
         encoded = graphic.get('data')
-        if set(graphic) & DEFAULTS.keys() or not isinstance(encoded, str):
+        if set(graphic).intersection((*DEFAULTS, *SIGNAL_FIELDS)) or not isinstance(encoded, str):
             raise ProjectError('图片只接受坐标和 PNG 数据')
         image_data(encoded)
         return {**result, 'data': encoded}
@@ -121,5 +178,24 @@ def normalized(graphic):
     fill = values['fill']
     if fill is not None and kind not in CLOSED:
         raise ProjectError('只可填充矩形、圆形或椭形')
-    return {**result, 'width': number(values['width'], '图形线宽', *STROKE_RANGE), 'color': color(values['color']),
-            'style': values['style'], 'fill': None if fill is None else color(fill)}
+    result.update(width=number(values['width'], '图形线宽', *STROKE_RANGE), color=color(values['color']),
+                  style=values['style'], fill=None if fill is None else color(fill))
+    if kind not in CLOSED and set(graphic).intersection(SIGNAL_FIELDS):
+        raise ProjectError('只有矩形、圆形和椭圆形可用作信号框图')
+    if graphic.get('caption') is not None:
+        result['caption'] = caption_record(graphic['caption'])
+    if graphic.get('link') is not None:
+        result['link'] = link_record(graphic['link'])
+    if set(graphic).intersection(('corner_radius', 'rotation')):
+        if kind != 'rect':
+            raise ProjectError('圆角与方向只能用于矩形')
+        rotation = graphic.get('rotation', 0)
+        if type(rotation) is not int or rotation not in (0, 90):
+            raise ProjectError('矩形方向只能是 0 或 90 度')
+        if rotation:
+            result['rotation'] = rotation
+            for at in turn_box(points, rotation):
+                point(at, '旋转后矩形坐标')
+        if radius := number(graphic.get('corner_radius', 0), '矩形圆角', 0, 100000):
+            result['corner_radius'] = radius
+    return result

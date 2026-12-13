@@ -52,7 +52,7 @@ def run(output=None):
         assert QTest.qWaitForWindowExposed(window, 4000)
         QTest.qWait(180)
 
-        names = ('tool-wire', 'tool-bus', 'tool-label', 'tool-port', 'tool-connector', 'tool-noconnect', 'tool-block', 'tool-text')
+        names = ('tool-wire', 'tool-bus', 'tool-label', 'tool-port', 'tool-noconnect', 'tool-connector', 'tool-text', 'tool-block')
         positions = [item.mapToScene(QPointF()).x() for item in (find_item(window, name) for name in names)]
         assert positions == sorted(set(positions)), positions
         click_item(window, 'menu-放置')

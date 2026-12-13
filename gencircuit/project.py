@@ -1,10 +1,10 @@
 from copy import deepcopy
 
-from . import annotation, board, bus, layout_transfer, library, pours, profile, references, region_layout, schematic, schematic_graphics
+from . import annotation, board, bus, layout_transfer, library, network_marks, pad_outline, pours, profile, references, region_layout, schematic, schematic_graphics, schematic_masks, schematic_table, testpoints, wire_markers
 from .geometry import distance, point_segment_distance
 from .validation import ProjectError, angle, array, identifier, lookup, mapping, number, point, title, unique
 
-FORMAT = 12
+FORMAT = 20
 READABLE_FORMATS = tuple(range(1, FORMAT + 1))
 PCB_V2_FIELDS = ('outline', 'cutouts', 'stackup', 'placements', 'nets', 'tracks', 'vias', 'rules')
 PCB_REGION_FIELDS = ('pours', 'keepouts', 'net_classes')
@@ -24,12 +24,16 @@ POUR_CONNECTIONS = {'solid': '直连', 'thermal': '热焊盘'}
 KEEPOUT_DEFAULTS = {'layers': 'all', 'blocks': tuple(board.KEEPOUT_BLOCKS)}
 NET_CLASS_FIELDS = ('name', 'nets', 'clearance', 'track_width', 'via_diameter', 'via_drill')
 PORT_SLOT_LIMIT = 3000
+DIAGRAM_NET_FIELDS = ('wire_mode', 'diff_pairs', 'resolved_nets', 'pcb_widths', 'shield_style')
 
 
-def blank(name='未命名工程'):
+def blank(name='未命名工程', *, wire_mode=None):
+    settings = {} if wire_mode is None else {'wire_mode': wire_mode}
+    if settings:
+        lookup(wire_mode, network_marks.WIRE_MODES, '导线多网络模式')
     return {'format': FORMAT, 'name': title(name, '工程名称'), 'revision': 0,
             'library': library.empty(),
-            'schematic': {'sheets': [schematic.new_sheet()], 'global_labels': True, references.COUNTER: 1},
+            'schematic': {'sheets': [schematic.new_sheet()], 'global_labels': True, references.COUNTER: 1, **settings},
             'pcb': {'outline': profile.rectangle([0, 0, 50, 35]), 'cutouts': [], 'stackup': board.preset_stackup(),
                     'placements': [], 'nets': [], 'tracks': [], 'vias': [], 'rules': dict(board.DEFAULT_RULES),
                     **{field: [] for field in (*PCB_REGION_FIELDS, *PCB_SILK_FIELDS, *PCB_PAD_FIELDS)}}}
@@ -227,6 +231,8 @@ def validate_regions(layout, layers, nets):
         title(group['name'], '网络类名')
         number(group['clearance'], '网络类间距 (mm)', 0.01, 20)
         number(group['track_width'], '网络类线宽 (mm)', 0.01, 20)
+        if group['track_width'] > layout['rules'].get('max_track_width', 20):
+            raise ProjectError(f'网络类 {group["name"]} 的最小线宽大于 PCB 最大线宽')
         if number(group['via_drill'], '网络类过孔孔径 (mm)', 0.05, 10) >= number(group['via_diameter'], '网络类过孔外径 (mm)', 0.1, 20):
             raise ProjectError('网络类过孔外径必须大于孔径')
         for net in array(group['nets'], '网络类成员'):
@@ -252,18 +258,22 @@ def migrate(document):
         saved_sheet = mapping(root['schematic'], '旧版原理图', ('parts', 'wires', 'labels'))
         root['schematic'] = {'sheets': [{**schematic.new_sheet(), **saved_sheet}], 'global_labels': True}
     else:
-        diagram = mapping(root['schematic'], '旧版原理图', ('sheets', 'global_labels'), (references.COUNTER,))
-        sheet_fields = (('next_port_slot', *schematic.SHEET_CONTENTS) if version >= 8 else
+        diagram = mapping(root['schematic'], '旧版原理图', ('sheets', 'global_labels'), (references.COUNTER, *DIAGRAM_NET_FIELDS))
+        sheet_fields = (('next_port_slot', *schematic.SHORT_CONTENTS) if version >= 17 else
+                        ('next_port_slot', *schematic.TABLE_CONTENTS) if version == 16 else
+                        ('next_port_slot', *schematic.GRAPHIC_CONTENTS) if version >= 8 else
                         ('next_port_slot', *schematic.HIERARCHY_CONTENTS) if version == 7 else schematic.LEGACY_CONTENTS)
         root['schematic'] = {**diagram, 'sheets': [
-            {**schematic.new_sheet(), **mapping(sheet, '旧版图页', ('id', 'name', *sheet_fields))}
+            {**schematic.new_sheet(), **mapping(sheet, '旧版图页', ('id', 'name', *sheet_fields), ('power_flags', 'diff_markers', 'mask_regions'))}
             for sheet in array(diagram['sheets'], '图页列表')]}
     pcb_fields = ('outline', 'placements', 'nets', 'tracks', 'vias', 'rules') if version == 1 else PCB_V2_FIELDS
     if version >= 3:
         pcb_fields = (*pcb_fields, *PCB_REGION_FIELDS)
     if version >= 6:
         pcb_fields = (*pcb_fields, *(PCB_SILK_FIELDS if version >= 11 else PCB_V6_SILK_FIELDS))
-    layout = dict(mapping(root['pcb'], '旧版 PCB', pcb_fields))
+    if version >= 12:
+        pcb_fields = (*pcb_fields, *PCB_PAD_FIELDS)
+    layout = dict(mapping(root['pcb'], '旧版 PCB', pcb_fields, ('diff_pairs',)))
     if version == 1:
         array(layout['outline'], '旧版板框', 4)
         vias = [{**mapping(via, '旧版过孔', ('id', 'net', 'at', 'diameter', 'drill')), 'span': list(board.OUTER_LAYERS)}
@@ -277,7 +287,8 @@ def migrate(document):
                                 for place in array(layout['placements'], '封装列表')]
         layout.update({field: [] for field in PCB_V6_SILK_FIELDS})
     layout.setdefault('silk_shapes', [])
-    layout.update({field: [] for field in PCB_PAD_FIELDS})
+    if version < 12:
+        layout.update({field: [] for field in PCB_PAD_FIELDS})
     if version >= 10:
         return {**root, 'format': FORMAT, 'pcb': layout}
     migrated_parts = {}
@@ -374,9 +385,11 @@ def validate_buses(sheet):
         unique([item['id'] for item in sheet[collection]], '图页内对象 ID')
 
 
-def validate_sheet(sheet, catalog, pages):
+def validate_sheet(sheet, catalog, pages, *, fragment=False):
     for part in array(sheet['parts'], '元件列表'):
-        mapping(part, '元件', ('ref', 'symbol', 'footprint', 'value', 'at', 'rotation'), (references.PENDING, references.UID))
+        mapping(part, '元件', ('ref', 'symbol', 'footprint', 'value', 'at', 'rotation'),
+                (references.PENDING, references.UID, *schematic_masks.PART_FIELDS))
+        schematic_masks.preferences(part)
         identifier(part['ref'], '位号')
         references.validate_pending(part)
         lookup(part['symbol'], catalog.symbols, '器件')
@@ -394,15 +407,20 @@ def validate_sheet(sheet, catalog, pages):
             raise ProjectError('导线至少需要两个点')
         for item in wire['points']:
             anchor(item, pins)
-    for kind, collection in schematic.MARK_COLLECTIONS.items():
-        extra = {'label': (), 'connector': ('direction', 'rotation'), 'port': ('direction', 'rotation', 'slot')}[kind]
+    for kind, collection in schematic.ANCHOR_COLLECTIONS.items():
+        extra = {'label': (), 'connector': ('direction', 'rotation'), 'port': ('direction', 'rotation', 'slot'),
+                 'power': ('style', 'rotation'), 'diffmarker': ('rotation',)}[kind]
         for mark in array(sheet[collection], '标识列表'):
             mapping(mark, '网络标识', ('id', 'name', 'anchor', *extra))
             identifier(mark['id'], '标识 ID')
-            if label_name(mark['name']) != mark['name']:
+            name = network_marks.caption(mark['name']) if kind == 'diffmarker' else label_name(mark['name'])
+            if name != mark['name']:
                 raise ProjectError('网络名首尾不能有空格')
-            if extra:
-                lookup(mark['direction'], schematic.CONNECTOR_DIRECTIONS, '网络标识样式')
+            if kind in ('connector', 'port'):
+                lookup(mark['direction'], schematic.CONNECTOR_DIRECTIONS, '网络端口样式')
+            if kind == 'power':
+                lookup(mark['style'], network_marks.POWER_STYLES, '电源标识样式')
+            if 'rotation' in mark:
                 angle(mark['rotation'])
             anchor(mark['anchor'], pins)
     disconnected = []
@@ -422,21 +440,44 @@ def validate_sheet(sheet, catalog, pages):
     for graphic in array(sheet['graphics'], '图形列表'):
         if schematic_graphics.normalized(graphic) != graphic:
             raise ProjectError('图形数据未规范化，请用 graphic 操作保存')
-    for kind in ('wires', *schematic.MARK_COLLECTIONS.values(), 'texts', 'graphics'):
+        if not fragment and (related := schematic_graphics.sheet_link(graphic)) and related not in pages:
+            raise ProjectError(f'找不到关联图页 {related}')
+    for table in array(sheet['tables'], '表格列表'):
+        if schematic_table.normalized(table) != table:
+            raise ProjectError('表格数据未规范化，请用 table 操作保存')
+    for short in array(sheet['shorts'], '短接符列表'):
+        if wire_markers.short_record(short) != short:
+            raise ProjectError('短接符坐标未规范化')
+    for mask in array(sheet['mask_regions'], '屏蔽区域列表'):
+        if schematic_masks.normalized(mask) != mask:
+            raise ProjectError('屏蔽区域数据未规范化，请用 mask 操作保存')
+    for kind in ('wires', *schematic.ANCHOR_COLLECTIONS.values(), 'texts', 'graphics', 'tables', 'shorts', 'mask_regions'):
         unique([item['id'] for item in sheet[kind]], '图页内对象 ID')
     validate_buses(sheet)
 
 
-def validate_diagram(diagram, catalog):
-    mapping(diagram, '原理图', ('sheets', 'global_labels'), (references.COUNTER,))
+def validate_diagram(diagram, catalog, *, fragment=False):
+    mapping(diagram, '原理图', ('sheets', 'global_labels'), (references.COUNTER, *DIAGRAM_NET_FIELDS, 'module_layouts'))
     if type(diagram['global_labels']) is not bool:
         raise ProjectError('global_labels 必须是布尔值')
+    lookup(diagram.get('wire_mode', 'strict'), network_marks.WIRE_MODES, '导线多网络模式')
+    network_marks.validate_pairs(diagram.get('diff_pairs', []))
+    if 'pcb_widths' in diagram:
+        network_marks.widths(diagram['pcb_widths'])
+    if 'shield_style' in diagram and schematic_masks.shield_style(diagram['shield_style']) != diagram['shield_style']:
+        raise ProjectError('元件屏蔽样式未规范化')
+    aliases = diagram.get('resolved_nets', {})
+    if not isinstance(aliases, dict):
+        raise ProjectError('已合并网络必须是对象')
+    for old, new in aliases.items():
+        if title(old, '原网络名') != old or title(new, '最终网络名') != new or old == new:
+            raise ProjectError('已合并的网络名无效')
     sheets = array(diagram['sheets'], '图页列表')
     if not sheets:
         raise ProjectError('原理图至少保留一个图页')
     pages = validate_hierarchy(sheets)
     for sheet in sheets:
-        validate_sheet(sheet, catalog, pages)
+        validate_sheet(sheet, catalog, pages, fragment=fragment)
     unique([sheet['name'].casefold() for sheet in sheets], '图页名称')
     unique([part['ref'] for part in schematic.all_parts(diagram)], '工程元件位号')
     return pages
@@ -449,11 +490,29 @@ def component_value(value):
 
 
 def normalize_pad(item):
-    mapping(item, '独立焊盘', ('id', 'net', 'connection', *library.PAD_GEOMETRY), library.PAD_EXTRAS)
+    mapping(item, '独立焊盘', ('id', 'net', 'connection', *library.PAD_GEOMETRY), (*library.PAD_EXTRAS, 'testpoint'))
     geometry = library.validate_pad({key: item[key] for key in (*library.PAD_GEOMETRY, *library.PAD_EXTRAS) if key in item})
     net = None if item['net'] is None else title(item['net'], '网络名')
-    return {'id': identifier(item['id'], '焊盘 ID'), 'net': net,
-            'connection': lookup(item['connection'], PAD_CONNECTIONS, '焊盘连接方式'), **geometry}
+    connection = item['connection']
+    lookup(connection, PAD_CONNECTIONS, '焊盘连接方式')
+    result = {'id': identifier(item['id'], '焊盘 ID'), 'net': net, 'connection': connection, **geometry}
+    if 'testpoint' in item:
+        if item['testpoint'] is not True:
+            raise ProjectError('测试点标记必须为 true')
+        if geometry.get('slot'):
+            raise ProjectError('多层测试点使用圆形钻孔')
+        if geometry['shape'] == pad_outline.SHAPE:
+            raise ProjectError('测试点的焊盘形状须为圆形、矩形或长圆形')
+        if 'layer_shapes' in geometry:
+            raise ProjectError('测试点使用统一焊盘尺寸')
+        result['testpoint'] = True
+    return result
+
+
+def require_pad_unlocked(item):
+    if item.get('locked', False):
+        label = '测试点' if item.get('testpoint') else '焊盘'
+        raise ProjectError(f'{label} {item["number"]} 已锁定，请先解锁')
 
 
 def validate(project, catalog=None):
@@ -464,10 +523,23 @@ def validate(project, catalog=None):
         raise ProjectError('revision 必须是非负整数')
     title(project['name'], '工程名称')
     catalog = library.validate(project['library']) if catalog is None else catalog
-    validate_diagram(project['schematic'], catalog)
-    part_ids = [identifier(item.get(references.UID), '原理图元件 ID') for item in schematic.all_parts(project['schematic'])]
+    diagram = project['schematic']
+    pages = validate_diagram(diagram, catalog)
+    part_ids = [identifier(item.get(references.UID), '原理图元件 ID') for item in schematic.all_parts(diagram)]
     unique(part_ids, '原理图元件 ID')
-    layout = mapping(project['pcb'], 'PCB', (*PCB_V2_FIELDS, *PCB_REGION_FIELDS, *PCB_SILK_FIELDS, *PCB_PAD_FIELDS))
+    place_ids = validate_layout(project['pcb'], catalog)
+    counter = diagram.get(references.COUNTER)
+    if type(counter) is not int or not references.next_serial((*part_ids, *place_ids)) <= counter <= 10**12:
+        raise ProjectError('下一个元件 ID 的编号无效')
+    if 'module_layouts' in diagram:
+        from . import reuse
+
+        reuse.validate_layouts(diagram['module_layouts'], pages, catalog)
+    return project
+
+
+def validate_layout(layout, catalog):
+    mapping(layout, 'PCB', (*PCB_V2_FIELDS, *PCB_REGION_FIELDS, *PCB_SILK_FIELDS, *PCB_PAD_FIELDS), ('diff_pairs',))
     outline = profile.Boundary(shape(layout['outline'], '板框', 1))
     stackup(layout['stackup'])
     layers = board.copper_layers(layout)
@@ -481,9 +553,11 @@ def validate(project, catalog=None):
         if any(geometry.overlaps(existing) for existing in cutouts):
             raise ProjectError(f'挖槽 {identity} 与另一个挖槽相交或重叠')
         cutouts.append(geometry)
-    rules = mapping(layout['rules'], '设计规则', board.DEFAULT_RULES.keys())
+    rules = mapping(layout['rules'], '设计规则', board.DEFAULT_RULES.keys(), board.OPTIONAL_RULES)
     for rule, value in rules.items():
         number(value, rule, 0.01, 20)
+    board.validate_width_limits(rules)
+    network_marks.validate_pairs(layout.get('diff_pairs', []), allow_source=True)
     for place in array(layout['placements'], '封装列表'):
         mapping(place, '封装', ('ref', 'footprint', 'at', 'rotation', 'side', references.UID), (references.PENDING, 'symbol', 'value'))
         identifier(place['ref'], '位号')
@@ -500,9 +574,6 @@ def validate(project, catalog=None):
     unique([place['ref'] for place in layout['placements']], '封装位号')
     place_ids = [place[references.UID] for place in layout['placements']]
     unique(place_ids, 'PCB 元件 ID')
-    counter = project['schematic'].get(references.COUNTER)
-    if type(counter) is not int or not references.next_serial((*part_ids, *place_ids)) <= counter <= 10**12:
-        raise ProjectError('下一个元件 ID 的编号无效')
     for kind, (collection, _, fields, defaults) in SILK_FIELDS.items():
         for item in array(layout[collection], '丝印列表'):
             mapping(item, '丝印', ('id', 'layer', *fields, *defaults))
@@ -539,6 +610,7 @@ def validate(project, catalog=None):
     for pad in array(layout['pads'], '独立焊盘列表'):
         if normalize_pad(pad) != pad:
             raise ProjectError('独立焊盘须使用规范的尺寸、坐标和开口设置')
+    unique([item['number'].casefold() for item in testpoints.entries(layout)], '测试点编号')
     for track in array(layout['tracks'], '走线列表'):
         mapping(track, '走线', ('id', 'net', 'layer', 'width', 'points'))
         identifier(track['id'], '走线 ID')
@@ -561,7 +633,7 @@ def validate(project, catalog=None):
     for items in (layout['tracks'], layout['vias'], layout['cutouts'], layout['pads'],
                   *(layout[field] for field in (*PCB_REGION_FIELDS, *PCB_SILK_FIELDS))):
         unique([item['id'] for item in items], '对象 ID')
-    return project
+    return place_ids
 
 
 def next_id(items, prefix, key='id'):
@@ -581,8 +653,9 @@ def find(items, key, value):
 
 def arrange(footprint, layout, occupied, outer, cutouts, keepouts, catalog):
     left, top, right, bottom = outer.bounds
+    layers = board.copper_layers(layout)
     template = {'footprint': footprint, 'at': (0, 0), 'rotation': 0, 'side': 'top'}
-    local_left, local_top, local_right, local_bottom = board.footprint_bounds(template, catalog)
+    local_left, local_top, local_right, local_bottom = board.footprint_bounds(template, catalog, layers)
     edge = layout['rules']['edge_clearance'] + 0.75
     separation = layout['rules']['clearance'] + 0.75
     start_x, start_y = left + edge - local_left, top + edge - local_top
@@ -590,14 +663,14 @@ def arrange(footprint, layout, occupied, outer, cutouts, keepouts, catalog):
 
     def free(at):
         place = {**template, 'at': at}
-        bounds = board.footprint_bounds(place, catalog)
+        bounds = board.footprint_bounds(place, catalog, layers)
         if not all(bounds[2] + separation <= old[0] or old[2] + separation <= bounds[0]
                    or bounds[3] + separation <= old[1] or old[3] + separation <= bounds[1] for old in occupied):
             return False
         margin = max(edge - 0.25, 0.01)
         candidate = profile.Boundary(profile.rectangle((bounds[0] - margin, bounds[1] - margin, bounds[2] + margin, bounds[3] + margin)))
         return (outer.encloses(candidate) and not any(hole.overlaps(candidate) for hole in cutouts)
-                and not keepouts.placement(place, board.copper_layers(layout)))
+                and not keepouts.placement(place, layers))
 
     columns = max(0, min(120, 1 + int((end_x - start_x) // 5)))
     rows = max(0, min(120, 1 + int((end_y - start_y) // 5)))
@@ -610,23 +683,33 @@ def arrange(footprint, layout, occupied, outer, cutouts, keepouts, catalog):
     return [round(outer_x, 6), round(start_y, 6)]
 
 
-def reassign_net_references(layout, renames, nets, *, update_copper=True):
-    renames = {old: new for old, new in renames.items() if old not in layout['local_nets']}
-    if update_copper and renames:
+def reassign_net_references(layout, renames, nets, *, update_copper=True, merges=None):
+    merges = {old: new for old, new in (merges or {}).items() if old not in layout['local_nets'] and new not in layout['local_nets']}
+    renames = {old: new for old, new in renames.items() if old not in layout['local_nets'] and old not in merges}
+    renamed = {**renames, **merges}
+    if update_copper and renamed:
         conductors = copper_records(layout)
-        unaffected = {item['net'] for item in conductors} - renames.keys()
+        unaffected = {item['net'] for item in conductors} - renamed.keys()
         if collisions := unaffected & set(renames.values()):
             raise ProjectError(f'PCB 有旧铜对象使用网络 {min(collisions)}，请先处理旧走线、过孔、铺铜或焊盘')
         for conductor in conductors:
-            conductor['net'] = renames.get(conductor['net'], conductor['net'])
+            conductor['net'] = renamed.get(conductor['net'], conductor['net'])
     owners = {net: group['id'] for group in layout['net_classes'] for net in group['nets']}
     claimed = {new: owners[old] for old, new in renames.items() if old in owners}
     for old, group in owners.items():
-        if old not in renames:
+        if old not in renamed:
             claimed.setdefault(old, group)
+    for old, new in sorted(merges.items()):
+        if old in owners:
+            claimed.setdefault(new, owners[old])
     names = dict.fromkeys([*(net['name'] for net in nets), *layout['local_nets']])
     for group in layout['net_classes']:
         group['nets'] = [name for name in names if claimed.get(name) == group['id']]
+    for pair in layout.get('diff_pairs', []):
+        if 'source' not in pair:
+            positive, negative = (renamed.get(pair[key], pair[key]) for key in ('positive', 'negative'))
+            if positive != negative:
+                pair.update(positive=positive, negative=negative)
 
 
 def copper_records(layout):
@@ -647,8 +730,8 @@ def change_local_net(layout, action, data):
     conductors = [item for item in copper_records(layout) if item['net'] == name]
     groups = [group for group in layout['net_classes'] if name in group['nets']]
     if action == 'remove':
-        if not synced and (conductors or groups):
-            raise ProjectError(f'网络 {name} 仍在使用，请先更改铜对象和网络类')
+        if not synced and (conductors or groups or any(name in network_marks.pair_nets(pair) for pair in layout.get('diff_pairs', []))):
+            raise ProjectError(f'网络 {name} 仍在使用，请先更改铜对象、网络类或差分对')
         local.remove(name)
         return
     target = label_name(data['new_name'])
@@ -663,14 +746,20 @@ def change_local_net(layout, action, data):
         item['net'] = target
     for group in groups:
         group['nets'] = [target if net == name else net for net in group['nets']]
+    for pair in layout.get('diff_pairs', []):
+        for key in ('positive', 'negative'):
+            if pair[key] == name and pair['negative' if key == 'positive' else 'positive'] != target:
+                pair[key] = target
 
 
 def change_copper_region(layout, kind, action, data):
     if kind == 'pour':
         collection, field, prefix = layout['pours'], '铺铜', 'Pour'
         defaults = {**POUR_DEFAULTS, 'layer': 'F.Cu'}
-        if data.get('net') is not None and title(data['net'], '网络名') not in board.net_names(layout):
-            raise ProjectError(f'PCB 中找不到网络 {data["net"]}，请更新 PCB')
+        if data.get('net') is not None:
+            data['net'] = title(data['net'], '网络名')
+            if data['net'] not in board.net_names(layout):
+                raise ProjectError(f'PCB 中找不到网络 {data["net"]}，请更新 PCB')
     else:
         collection, field, prefix = layout['keepouts'], '禁区', 'Keepout'
         defaults = KEEPOUT_DEFAULTS
@@ -702,15 +791,27 @@ def change_copper_region(layout, kind, action, data):
 
 
 SHEET_OPERATIONS = {
-    'part.add': (('symbol', 'at'), ('ref', 'value', 'footprint', 'rotation', references.PENDING)),
-    'part.update': (('ref',), ('at', 'value', 'footprint', 'rotation')),
+    'part.add': (('symbol', 'at'), ('ref', 'value', 'footprint', 'rotation', references.PENDING, *schematic_masks.PART_FIELDS)),
+    'part.update': (('ref',), ('at', 'value', 'footprint', 'rotation', *schematic_masks.PART_FIELDS)),
     'part.remove': (('ref',), ()),
+    'part.shield': (('refs', *schematic_masks.PART_FIELDS), ()),
+    'part.testpoint': (('anchor',), ('ref', 'value', 'rotation', *schematic_masks.PART_FIELDS)),
     'wire.add': (('points',), ('id',)), 'wire.remove': (('id',), ()),
+    'wire.name': (('id', 'name'), ()), 'network.merge': (('kind', 'id', 'name'), ()),
+    'junction.add': (('at',), ()),
+    'short.add': (('at',), ('id', 'rotation')), 'short.insert': (('wire', 'segment', 'at'), ('id',)),
+    'short.update': (('id',), ('at', 'rotation')), 'short.remove': (('id',), ()),
     'label.add': (('name', 'anchor'), ('id',)), 'label.update': (('id', 'name'), ()), 'label.remove': (('id',), ()),
     'connector.add': (('name', 'anchor'), ('id', 'direction', 'rotation')),
     'connector.update': (('id',), ('name', 'anchor', 'direction', 'rotation')), 'connector.remove': (('id',), ()),
     'port.add': (('name', 'anchor'), ('id', 'direction', 'rotation')),
     'port.update': (('id',), ('name', 'anchor', 'direction', 'rotation')), 'port.remove': (('id',), ()),
+    'power.add': (('anchor',), ('id', 'style', 'name', 'rotation')),
+    'power.update': (('id',), ('anchor', 'style', 'name', 'rotation')), 'power.remove': (('id',), ()),
+    'diffmarker.add': (('anchor',), ('id', 'name', 'rotation')),
+    'diffmarker.update': (('id',), ('anchor', 'name', 'rotation')), 'diffmarker.remove': (('id',), ()),
+    'mask.add': (('points',), ('id', *schematic_masks.DEFAULTS)),
+    'mask.update': (('id',), ('points', *schematic_masks.DEFAULTS)), 'mask.remove': (('id',), ()),
     'bus.add': (('name', 'points'), ('id',)), 'bus.update': (('id',), ('name', 'points')), 'bus.remove': (('id',), ()),
     'busentry.add': (('bus', 'member', 'at', 'anchor'), ('id',)),
     'busentry.update': (('id',), ('member', 'at', 'anchor')), 'busentry.remove': (('id',), ()),
@@ -719,15 +820,20 @@ SHEET_OPERATIONS = {
     'noconnect.set': (('ref', 'pin', 'enabled'), ()),
     'text.add': (('text', 'at'), ('id', 'size', 'rotation')),
     'text.update': (('id',), ('text', 'at', 'size', 'rotation')), 'text.remove': (('id',), ()),
-    'graphic.add': (('type', 'points'), ('id', 'data', *schematic_graphics.DEFAULTS)),
-    'graphic.update': (('id',), ('points', 'data', *schematic_graphics.DEFAULTS)), 'graphic.remove': (('id',), ()),
+    'graphic.add': (('type', 'points'), ('id', 'data', *schematic_graphics.DEFAULTS, *schematic_graphics.SIGNAL_FIELDS)),
+    'graphic.update': (('id',), ('points', 'data', *schematic_graphics.DEFAULTS, *schematic_graphics.SIGNAL_FIELDS)), 'graphic.remove': (('id',), ()),
+    **schematic_table.OPERATIONS,
 }
 
 
 OPERATIONS = {
     'project.rename': (('name',), ()),
     'sheet.add': ((), ('id', 'name')), 'sheet.update': (('id',), ('name', 'index')), 'sheet.remove': (('id',), ()),
-    'schematic.settings': (('global_labels',), ()),
+    'module.new': (('name', 'at'), ('sheet',)),
+    'module.place': (('module', 'at'), ('sheet',)), 'module.layout': (('root', 'at'), ()),
+    'schematic.settings': ((), ('global_labels', 'wire_mode', 'shield_style')),
+    'schematic.pcb_widths': (('widths',), ()),
+    'diffpair.set': (('view', 'pairs'), ()),
     **library.OPERATIONS,
     **{op: (required, (*optional, 'sheet')) for op, (required, optional) in SHEET_OPERATIONS.items()},
     'selection.paste': (('fragment', 'offset'), ('sheet', 'view', 'entry', 'layer')),
@@ -741,8 +847,8 @@ OPERATIONS = {
     'search.replace': (('query', 'replacement'), ('target', 'local')),
     'designator.assign': (annotation.REQUIRED, annotation.OPTIONAL),
     'designator.rename': (('ref', 'new_ref'), ('view',)),
-    'sync.apply': (('target', 'preview', 'changes'), ('update_track_nets',)),
-    'pcb.sync': ((), ()), 'pcb.outline': (('outline',), ()), 'pcb.rules': (('rules',), ()),
+    'sync.apply': (('target', 'preview', 'changes'), ('update_track_nets', 'include_rules')),
+    'pcb.sync': ((), ('include_rules',)), 'pcb.outline': (('outline',), ()), 'pcb.rules': (('rules',), ()),
     'pcb.stackup': ((), ('count', 'thickness', 'stackup')),
     'pcb.net.add': (('name',), ()), 'pcb.net.rename': (('name', 'new_name'), ()), 'pcb.net.remove': (('name',), ()),
     'cutout.add': (('shape',), ('id',)), 'cutout.update': (('id', 'shape'), ()), 'cutout.remove': (('id',), ()),
@@ -763,6 +869,10 @@ OPERATIONS = {
                                           ('update', ('id',), ('layer', *fields, *defaults)), ('remove', ('id',), ()))},
     'pad.add': (('at',), ('id', *PAD_DEFAULTS, *library.PAD_EXTRAS)),
     'pad.update': (('id',), ('at', *PAD_DEFAULTS, *library.PAD_EXTRAS)), 'pad.remove': (('id',), ()),
+    'testpoint.add': (('at',), ('id', 'number', 'net', 'connection', 'side', *testpoints.GEOMETRY, 'locked')),
+    'testpoint.update': (('id',), ('at', 'number', 'net', 'connection', 'side', *testpoints.GEOMETRY, 'locked')),
+    'testpoint.remove': (('id',), ()),
+    'testpoint.generate': (testpoints.REQUIRED, testpoints.OPTIONAL),
     'track.add': (('net', 'layer', 'points'), ('id', 'width')),
     'track.update': (('id',), ('width', 'layer', 'net', 'points')), 'track.remove': (('id',), ()),
     'via.add': (('net', 'at'), ('id', 'diameter', 'drill', 'span')),
@@ -773,7 +883,7 @@ OPERATIONS = {
 def remap_anchors(sheet, replace):
     for wire in sheet['wires']:
         wire['points'] = [replace(item) for item in wire['points']]
-    for collection in schematic.MARK_COLLECTIONS.values():
+    for collection in schematic.ANCHOR_COLLECTIONS.values():
         for mark in sheet[collection]:
             mark['anchor'] = replace(mark['anchor'])
 
@@ -885,9 +995,11 @@ def detach_anchors(sheet, pins, matches):
                   if isinstance(target, dict) and matches(target) else target)
 
 
-def copy_block_tree(diagram, source, pages, catalog):
+def copy_block_tree(diagram, source, pages, catalog, *, link_ids=None, part_ids=None, reserved=(), keep_templates=False):
     sheets = diagram['sheets']
-    reserved_parts = schematic.all_parts(diagram)
+    reserved_parts = [*schematic.all_parts(diagram), *reserved]
+    if keep_templates and part_ids is None:
+        part_ids = {}
     names = {sheet['name'].casefold() for sheet in sheets}
     queue, copies = [source], {}
     for identity in queue:
@@ -906,7 +1018,10 @@ def copy_block_tree(diagram, source, pages, catalog):
         for part in new['parts']:
             ref = next_id(reserved_parts, catalog.symbols[part['symbol']].prefix, 'ref')
             reference_map[part['ref']] = part['ref'] = ref
+            original_uid = part.get(references.UID)
             part[references.UID] = references.new_uid(diagram)
+            if part_ids is not None:
+                part_ids[original_uid] = part[references.UID]
             part.pop(references.PENDING, None)
             reserved_parts.append(part)
         remap_anchors(new, lambda target: {'pin': [reference_map[target['pin'][0]], target['pin'][1]]}
@@ -917,6 +1032,18 @@ def copy_block_tree(diagram, source, pages, catalog):
     for new in copies.values():
         for block in new['blocks']:
             block['child'] = copies[block['child']]['id']
+    remapped = {original: copy['id'] for original, copy in copies.items()}
+    if link_ids is None:
+        available = {sheet['id'] for sheet in sheets}
+        for page in copies.values():
+            for item in page['graphics']:
+                schematic_graphics.remap_link(item, remapped, available)
+    else:
+        link_ids.update(remapped)
+    if keep_templates and diagram.get('module_layouts'):
+        from . import reuse
+
+        reuse.copy_layouts(diagram, remapped, part_ids)
     return copies[source]['id']
 
 
@@ -960,8 +1087,65 @@ def change_sheet(diagram, kind, data, catalog):
     def pins(page=sheet):
         return schematic.pin_positions(page, catalog=catalog, pages=pages)
 
+    if kind == 'wire.name':
+        wire = find(sheet['wires'], 'id', data['id'])
+        name = label_name(data['name'])
+        details = {}
+        schematic.analyze(diagram, catalog=catalog, wire_data=details)
+        names = details['wire_names'][sheet['id']]
+        if wire['id'] not in names:
+            raise ProjectError('导线已被屏蔽，请先收起屏蔽区域再改名')
+        if name not in names[wire['id']]:
+            marks = sheet['labels']
+            marks.append({'id': next_id(marks, 'L'), 'name': name, 'anchor': deepcopy(wire['points'][0])})
+        return
+    if kind == 'network.merge':
+        resolve_network(diagram, sheet['id'], data, catalog)
+        return
+    if entity == 'junction' or kind == 'short.insert':
+        positions, wires, marks = schematic.sheet_geometry(sheet, catalog, pages)
+        occupied = schematic.electrical_points(sheet, positions, marks)
+        at = point(data['at'], '导线标识坐标')
+        if entity == 'junction':
+            wire_markers.connect(sheet, wires, occupied, at)
+        else:
+            insert_short(sheet, wires, occupied, data, at)
+        return
+    if entity == 'short':
+        items = sheet['shorts']
+        if action == 'add':
+            items.append(wire_markers.short_record({'id': next_id(items, 'Short'), 'rotation': 0, **data}))
+        else:
+            item = find(items, 'id', data['id'])
+            if action == 'remove':
+                items.remove(item)
+            else:
+                item.update(wire_markers.short_record({**item, **data}))
+        return
     if entity in ('bus', 'busentry'):
         change_bus(sheet, entity, action, data)
+        return
+    if entity == 'table':
+        items = sheet['tables']
+        if action == 'add':
+            items.append(schematic_table.create(next_id(items, 'Table'), data))
+        else:
+            item = find(items, 'id', data['id'])
+            if action == 'remove':
+                items.remove(item)
+            else:
+                items[items.index(item)] = schematic_table.change(item, action, data)
+        return
+    if entity == 'mask':
+        items = sheet['mask_regions']
+        if action == 'add':
+            items.append(schematic_masks.normalized({'id': next_id(items, 'Mask'), **data}))
+        else:
+            item = find(items, 'id', data['id'])
+            if action == 'remove':
+                items.remove(item)
+            else:
+                items[items.index(item)] = schematic_masks.normalized({**item, **data})
         return
     if entity == 'graphic':
         items = sheet['graphics']
@@ -972,7 +1156,7 @@ def change_sheet(diagram, kind, data, catalog):
             if action == 'remove':
                 items.remove(item)
             else:
-                item.update(schematic_graphics.normalized({**item, **data}))
+                items[items.index(item)] = schematic_graphics.normalized({**item, **data})
         return
     if entity == 'block':
         if action == 'add':
@@ -983,7 +1167,7 @@ def change_sheet(diagram, kind, data, catalog):
             if type(copy) is not bool:
                 raise ProjectError('复制图页 copy 须为布尔值')
             if copy:
-                data['child'] = copy_block_tree(diagram, child, pages, catalog)
+                data['child'] = copy_block_tree(diagram, child, pages, catalog, keep_templates=True)
             sheet['blocks'].append({'id': next_id(sheet['blocks'], 'Block'), **data, 'at': point(data['at'], '层次图位置')})
         else:
             block = find(sheet['blocks'], 'id', data['id'])
@@ -994,6 +1178,24 @@ def change_sheet(diagram, kind, data, catalog):
                 block['at'] = point(data['at'], '层次图位置')
         return
     if entity == 'part':
+        if action == 'shield':
+            options = schematic_masks.preferences(data)
+            refs = [identifier(ref, '待屏蔽元件位号') for ref in array(data['refs'], '待屏蔽元件列表')]
+            unique(refs, '待屏蔽元件位号')
+            if not refs:
+                raise ProjectError('请先选择待屏蔽的元件')
+            for ref in refs:
+                find(sheet['parts'], 'ref', ref).update(options)
+            return
+        if action == 'testpoint':
+            positions, wires, marks = schematic.sheet_geometry(sheet, catalog, pages)
+            target = schematic.anchor_at(positions, anchor(data.pop('anchor'), positions))
+            occupied = schematic.electrical_points(sheet, positions, marks)
+            if wire_markers.crossing(wires, occupied, target, wire_markers.TOLERANCE) is not None:
+                raise ProjectError('此处是未连接的导线交叉点，请把测试点移到其中一条线上')
+            rotation = angle(data.get('rotation', 0))
+            data.update(symbol=schematic.PROBE_SYMBOL, at=schematic.testpoint_origin(target, rotation, catalog), rotation=rotation)
+            action = 'add'
         if action == 'add':
             symbol = lookup(data['symbol'], catalog.symbols, '器件')
             sheet['parts'].append({
@@ -1024,7 +1226,8 @@ def change_sheet(diagram, kind, data, catalog):
             sheet['no_connects'].remove(candidate)
         return
     collection, prefix = {'wire': ('wires', 'W'), 'label': ('labels', 'L'),
-                          'connector': ('connectors', 'Link'), 'port': ('ports', 'Port'), 'text': ('texts', 'Text')}[entity]
+                          'connector': ('connectors', 'Link'), 'port': ('ports', 'Port'), 'text': ('texts', 'Text'),
+                          'power': ('power_flags', 'Power'), 'diffmarker': ('diff_markers', 'Diff')}[entity]
     items = sheet[collection]
     if action == 'remove':
         if entity == 'port' and (owner := schematic.sheet_owners(sheets).get(sheet['id'])):
@@ -1036,9 +1239,9 @@ def change_sheet(diagram, kind, data, catalog):
     if entity == 'wire':
         positions = pins()
         data['points'] = [anchor(item, positions) for item in array(data['points'], '导线路径')]
-    elif entity in schematic.MARK_COLLECTIONS:
+    elif entity in schematic.ANCHOR_COLLECTIONS:
         if 'name' in data:
-            data['name'] = label_name(data['name'])
+            data['name'] = network_marks.caption(data['name']) if entity == 'diffmarker' else label_name(data['name'])
         if 'anchor' in data:
             data['anchor'] = anchor(data['anchor'], pins())
     else:
@@ -1050,10 +1253,65 @@ def change_sheet(diagram, kind, data, catalog):
         find(items, 'id', data['id']).update(data)
     else:
         defaults = {'direction': 'bidirectional', 'rotation': 0} if entity in ('connector', 'port') else {'size': 18, 'rotation': 0} if entity == 'text' else {}
+        if entity == 'power':
+            style = data.get('style', 'vcc')
+            defaults = {'style': style, 'name': lookup(style, network_marks.POWER_STYLES, '电源标识样式')[1], 'rotation': 0}
+        elif entity == 'diffmarker':
+            defaults = {'name': '', 'rotation': 0}
         if entity == 'port':
             defaults['slot'] = sheet['next_port_slot']
             sheet['next_port_slot'] += 1
         items.append({'id': next_id(items, prefix), **defaults, **data})
+
+
+def resolve_network(diagram, sheet_id, data, catalog):
+    details = {}
+    schematic.analyze(diagram, catalog=catalog, wire_data=details)
+    key = (sheet_id, data['kind'], data['id'])
+    conflict = next((conflict for conflict in details['conflicts']
+                     if any((mark['sheet'], mark['kind'], mark['id']) == key for mark in conflict['marks'])), None)
+    if conflict is None:
+        raise ProjectError('网络连接已变化，请重新选择要合并的网络')
+    name = label_name(data['name'])
+    if name not in conflict['allowed']:
+        raise ProjectError('请选择列表里可用的网络名，总线成员不能直接改名')
+    pages = {sheet['id']: sheet for sheet in diagram['sheets']}
+    changed = set()
+    for mark in conflict['marks']:
+        if mark['name'] != name:
+            items = pages[mark['sheet']][schematic.MARK_COLLECTIONS[mark['kind']]]
+            find(items, 'id', mark['id'])['name'] = name
+            changed.add(mark['net'])
+    membership = {}
+    schematic.analyze(diagram, membership, catalog)
+    final = membership[sheet_id][data['kind']].get(data['id'])
+    if final:
+        previously = diagram.get('resolved_nets', {})
+        updated = {old: (final if target in changed else target) for old, target in previously.items()}
+        updated.update((old, final) for old in changed)
+        diagram['resolved_nets'] = {old: target for old, target in updated.items() if old != target}
+
+
+def insert_short(sheet, wires, occupied, data, at):
+    identity, index = identifier(data['wire'], '导线 ID'), data['segment']
+    short, start, end = wire_markers.inline_short(wires, occupied, identity, index, at)
+    wire = find(sheet['wires'], 'id', identity)
+    path = wires[identity]
+    left, right = wire['points'][:index + 1], wire['points'][index + 1:]
+    if path[index] != start:
+        left.append(list(start))
+    if path[index + 1] != end:
+        right.insert(0, list(end))
+    sections = [side for side in (left, right) if len(side) > 1]
+    if sections:
+        wire['points'] = sections[0]
+        if len(sections) == 2:
+            items = sheet['wires']
+            items.insert(items.index(wire) + 1, {'id': next_id(items, 'W'), 'points': sections[1]})
+    else:
+        sheet['wires'].remove(wire)
+    short_items = sheet['shorts']
+    short_items.append(wire_markers.short_record({'id': data.get('id', next_id(short_items, 'Short')), **short}))
 
 
 def change_silk(layout, kind, action, data):
@@ -1077,10 +1335,14 @@ def change_silk(layout, kind, action, data):
             items.remove(item)
 
 
-def change_pad(layout, action, data, catalog):
+def change_pad(layout, action, data, catalog, *, is_testpoint=False):
     items = layout['pads']
     if action == 'add':
-        item = normalize_pad({'id': next_id(items, 'Pad'), **PAD_DEFAULTS, **data})
+        defaults = {**PAD_DEFAULTS, 'drill': 0} if data.get('shape') == pad_outline.SHAPE else PAD_DEFAULTS
+        if is_testpoint:
+            serial = data['number'] if 'number' in data else next(testpoints.numbers(items))
+            defaults = {**testpoints.DEFAULTS, 'testpoint': True, 'net': None, 'number': serial}
+        item = normalize_pad({'id': next_id(items, 'TPad' if is_testpoint else 'Pad'), **defaults, **data})
         if 'net' not in data:
             pad = library.make_pad(item)
             nets = board.nets_at(layout, pad.at, board.pad_layers(pad, board.copper_layers(layout)), catalog)
@@ -1088,10 +1350,25 @@ def change_pad(layout, action, data, catalog):
                 item['net'] = next(iter(nets))
     else:
         previous = find(items, 'id', data['id'])
+        if is_testpoint and not previous.get('testpoint'):
+            raise ProjectError(f'{previous["id"]} 不是测试点')
         if action == 'remove':
+            require_pad_unlocked(previous)
             items.remove(previous)
             return
-        item = normalize_pad({**previous, **data})
+        raw = {**previous, **data}
+        if previous['shape'] == pad_outline.SHAPE and raw['shape'] != pad_outline.SHAPE and 'outline' not in data:
+            raw.pop('outline')
+        if 'layer_shapes' in previous and 'layer_shapes' not in data:
+            if raw['drill'] == 0:
+                raw.pop('layer_shapes')
+                raw.pop('slot', None)
+            elif previous['layer_shapes'].get('F.Cu') is not None and any(key in data for key in library.PAD_DIMENSIONS):
+                raise ProjectError('请通过 layer_shapes 修改分层尺寸，或设为 null 后修改通用尺寸')
+        item = normalize_pad(raw)
+        if item.get('locked', False) and any(previous.get(key) != item.get(key)
+                                             for key in library.PAD_LOCKED_FIELDS):
+            require_pad_unlocked(previous)
     if 'net' in data and item['net'] is not None and item['net'] not in board.net_names(layout):
         raise ProjectError(f'PCB 中找不到网络 {item["net"]}')
     if action == 'add':
@@ -1107,10 +1384,20 @@ def flip(layout, kind, identity):
         return
     if kind == 'pad':
         item = find(layout['pads'], 'id', identity)
+        require_pad_unlocked(item)
         if not item['drill']:
             item['side'] = board.opposite(item['side'])
         if item.get('rotation'):
             item['rotation'] = round(360 - item['rotation'], 6)
+        if 'outline' in item:
+            item['outline'] = [[-at_x, at_y] for at_x, at_y in item['outline']]
+        if 'layer_shapes' in item:
+            stack = board.copper_layers(layout)
+            profiles = library.pad_layer_profiles(item, stack)
+            profiles.update({layer: profiles[other] for layer, other in zip(stack, reversed(stack))})
+            updated = normalize_pad({**item, 'layer_shapes': profiles})
+            item.clear()
+            item.update(updated)
         return
     collection, _, _, _ = lookup(kind, SILK_FIELDS, '可翻面对象类型')
     item = find(layout[collection], 'id', identity)
@@ -1120,13 +1407,14 @@ def flip(layout, kind, identity):
         item['points'] = [point((2 * anchor_x - at_x, at_y), '丝印折线坐标') for at_x, at_y in item['points']]
 
 
-def apply(project, operations):
-    from . import exchange, fragments, search
+def apply(project, operations, *, reports=None):
+    from . import exchange, fragments, reuse, search
 
     result = deepcopy(project)
     diagram, layout = result['schematic'], result['pcb']
     catalog = library.Catalog(result['library'])
     sheets = diagram['sheets']
+    generated_reports = []
     for index, operation in enumerate(array(operations, 'ops'), 1):
         try:
             if not isinstance(operation, dict):
@@ -1159,8 +1447,40 @@ def apply(project, operations):
                 if data['id'] in schematic.sheet_owners(sheets):
                     raise ProjectError('该图页被层次图引用，请先删除父页上的层次图符号')
                 sheets.remove(find(sheets, 'id', data['id']))
+                if 'module_layouts' in diagram:
+                    diagram['module_layouts'] = [item for item in diagram['module_layouts'] if item['root'] != data['id']]
+                for page in sheets:
+                    for item in page['graphics']:
+                        if schematic_graphics.sheet_link(item) == data['id']:
+                            del item['link']
             elif kind == 'schematic.settings':
+                if 'shield_style' in data:
+                    data['shield_style'] = schematic_masks.shield_style(data['shield_style'])
                 diagram.update(data)
+            elif kind == 'schematic.pcb_widths':
+                if data['widths'] is None:
+                    diagram.pop('pcb_widths', None)
+                else:
+                    diagram['pcb_widths'] = network_marks.widths(data['widths'])
+            elif kind == 'diffpair.set':
+                section = lookup(data['view'], {'schematic': diagram, 'pcb': layout}, '差分对所在编辑器')
+                names = (board.net_names(layout) if section is layout else
+                         {net['name'] for net in schematic.analyze(diagram, catalog=catalog)[0]})
+                retained = [pair for pair in section.get('diff_pairs', []) if 'source' in pair]
+                existing = {pair['id']: pair for pair in section.get('diff_pairs', [])}
+                manual = [network_marks.pair_record(pair) for pair in array(data['pairs'], '差分对列表')]
+                network_marks.validate_pairs([pair for pair in manual if pair != existing.get(pair['id'])], names)
+                section['diff_pairs'] = [*retained, *manual]
+            elif kind == 'module.new':
+                reuse.new(result, data)
+            elif kind == 'module.place':
+                catalog, report = reuse.place(result, data)
+                if reports is not None:
+                    generated_reports.append({'op': kind, **report})
+            elif kind == 'module.layout':
+                report = reuse.apply_layout(result, data, catalog)
+                if reports is not None:
+                    generated_reports.append({'op': kind, **report})
             elif kind in SHEET_OPERATIONS:
                 change_sheet(diagram, kind, data, catalog)
             elif kind == 'search.replace':
@@ -1178,13 +1498,28 @@ def apply(project, operations):
             elif kind.startswith('selection.'):
                 catalog = fragments.change(result, kind, data, catalog)
             elif kind == 'pcb.sync':
-                exchange.Transfer(result, 'pcb', catalog).apply()
+                exchange.Transfer(result, 'pcb', catalog, include_rules=data.get('include_rules', False)).apply()
             elif kind == 'sync.apply':
                 exchange.apply(result, data, catalog)
             elif kind == 'pcb.outline':
                 layout['outline'] = shape(data['outline'], '板框', 1, legacy=True)
             elif kind == 'pcb.stackup':
+                previous = board.copper_layers(layout)
                 layout['stackup'] = set_stackup(layout, data)
+                current = board.copper_layers(layout)
+                if current != previous:
+                    known = tuple(dict.fromkeys((*previous, *current)))
+                    for pad in layout['pads']:
+                        if 'layer_shapes' in pad:
+                            pad['layer_shapes'] = library.pad_layer_profiles(pad, known)
+                    changed = False
+                    for footprint in result['library']['footprint']:
+                        for pad in footprint['pads']:
+                            if 'layer_shapes' in pad:
+                                pad['layer_shapes'] = library.pad_layer_profiles(pad, known)
+                                changed = True
+                    if changed:
+                        catalog = library.validate(result['library'])
             elif kind.startswith('pcb.net.'):
                 change_local_net(layout, kind.rsplit('.', 1)[-1], data)
             elif kind in ('cutout.add', 'cutout.update'):
@@ -1206,8 +1541,12 @@ def apply(project, operations):
                 else:
                     find(layout['net_classes'], 'id', data['id']).update(data)
             elif kind == 'pcb.rules':
-                mapping(data['rules'], '设计规则', (), board.DEFAULT_RULES.keys())
-                layout['rules'].update(data['rules'])
+                mapping(data['rules'], '设计规则', (), (*board.DEFAULT_RULES, *board.OPTIONAL_RULES))
+                for key, value in data['rules'].items():
+                    if value is None and key in board.OPTIONAL_RULES:
+                        layout['rules'].pop(key, None)
+                    else:
+                        layout['rules'][key] = value
             elif kind == 'pcb.place':
                 if 'at' in data:
                     data['at'] = point(data['at'], '封装坐标')
@@ -1227,10 +1566,20 @@ def apply(project, operations):
                 change_silk(layout, *kind.split('.'), data)
             elif kind.startswith('pad.'):
                 change_pad(layout, kind.split('.')[-1], data, catalog)
+            elif kind == 'testpoint.generate':
+                report = testpoints.plan(layout, data, catalog)
+                removed = {item['id'] for item in report['removed']}
+                layout['pads'] = [item for item in layout['pads'] if item['id'] not in removed] + report['added']
+                if reports is not None:
+                    generated_reports.append(deepcopy({'op': kind, **report}))
+            elif kind.startswith('testpoint.'):
+                change_pad(layout, kind.split('.')[-1], data, catalog, is_testpoint=True)
             elif kind in ('track.add', 'track.update', 'via.add', 'via.update'):
                 collection, prefix = (layout['tracks'], 'T') if kind.startswith('track') else (layout['vias'], 'V')
-                if 'net' in data and title(data['net'], '网络名') not in board.net_names(layout):
-                    raise ProjectError(f'PCB 中找不到网络 {data["net"]}，请更新 PCB')
+                if 'net' in data:
+                    data['net'] = title(data['net'], '网络名')
+                    if data['net'] not in board.net_names(layout):
+                        raise ProjectError(f'PCB 中找不到网络 {data["net"]}，请更新 PCB')
                 if 'points' in data:
                     data['points'] = track_points(data['points'])
                 if 'at' in data:
@@ -1258,6 +1607,8 @@ def apply(project, operations):
             validate(result, catalog)
         except ProjectError as error:
             raise ProjectError(f'第 {index} 条操作：{error}') from error
+    if reports is not None:
+        reports.extend(generated_reports)
     return result
 
 
@@ -1274,8 +1625,9 @@ def check(project, view, fills=None, catalog=None):
 
 def check_layout(project, nets, fills=None, sheet_issues=(), catalog=None):
     catalog = library.Catalog(project['library']) if catalog is None else catalog
-    issues, airwires = board.analyze(project['pcb'], nets, fills, catalog)
-    if not references.synchronized(schematic.all_parts(project['schematic']), project['pcb']['placements']):
+    parts = schematic.active_parts(project['schematic'], catalog, purpose='to_pcb')
+    issues, airwires = board.analyze(project['pcb'], schematic.pcb_nets(nets, parts), fills, catalog)
+    if not references.synchronized(parts, project['pcb']['placements']):
         issues.insert(0, {'severity': 'error', 'code': 'placements-outdated', 'message': '原理图与 PCB 的元件不一致，请在「设计」里同步变更'})
     if any(issue['severity'] == 'error' for issue in sheet_issues):
         issues.insert(0, {'severity': 'error', 'code': 'schematic-errors', 'message': '原理图存在电气错误，请先修正后更新 PCB'})

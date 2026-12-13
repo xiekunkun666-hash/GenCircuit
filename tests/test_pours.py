@@ -174,7 +174,7 @@ class DesignRulesTests(unittest.TestCase):
         legacy['format'], legacy['revision'] = 2, 13
         del legacy['library']
         legacy['schematic'] = {field: legacy['schematic']['sheets'][0][field] for field in ('parts', 'wires', 'labels')}
-        for field in (*project.PCB_REGION_FIELDS, *project.PCB_SILK_FIELDS):
+        for field in (*project.PCB_REGION_FIELDS, *project.PCB_SILK_FIELDS, *project.PCB_PAD_FIELDS):
             del legacy['pcb'][field]
         for place in legacy['pcb']['placements']:
             del place['side']

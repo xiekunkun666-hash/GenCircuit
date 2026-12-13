@@ -5,14 +5,16 @@ from math import dist
 from pathlib import Path
 import re
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QMimeData, QObject, Property, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QMimeData, QObject, Property, QStandardPaths, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QGuiApplication, QImage, QImageReader
 
-from . import annotation, arrange, board, bom, bus, exchange, fragments, jump, layout_transfer, library, placement, pours, profile, project, references, schematic, schematic_graphics, search, storage, toolbar
+from . import annotation, arrange, board, bom, bus, exchange, fragments, jump, layout_transfer, library, network_marks, pad_outline, placement, pours, profile, project, references, schematic, schematic_graphics, schematic_masks, schematic_table, search, storage, testpoints, toolbar, wire_markers
 from .demo import led_demo
 from .export import write_bom, write_gerber
 from .library_editor import LibraryEditor
+from .pad_outline_tool import DRAW_OUTLINE, EDIT_OUTLINE
 from .recent import RecentProjects
+from . import reuse
 from .workspace import BOARD, PREVIEWS, SHEET, DocumentLayout, library_tab
 
 TOOLS = {
@@ -28,9 +30,21 @@ TOOLS = {
     'label': ('网络标签', '在属性里输入网名，点击引脚或导线放置'),
     'connector': ('跨页连接标识', '输入网名后点引脚或导线放置；同名跨页相连，R 旋转'),
     'noconnect': ('非连接标识', '点一个故意不接的引脚；选中标识后按 Delete 可清除'),
+    'short': ('短接符', '点击直导线插入，或在空白处放置后接上两端；R 旋转'),
+    'junction': ('连接点标识', '移动到未连通的导线交叉处，吸附后点击连接'),
+    'power': ('网络标识', '点击引脚或导线放置 · R 旋转 · 右侧修改名称和样式'),
+    'diffmarker': ('差分对标识', '在差分网络的两条导线上分别放置标识 · R 旋转'),
+    'schematic-testpoint': ('放置测试点', '点击引脚或导线放置单引脚测试点 · R 旋转 · Esc 结束'),
+    'mask': ('屏蔽区域', '点击两个对角点 · Shift 绘制正方形 · Esc 取消'),
+    'part-shield': ('元件屏蔽', '点选或框选元件 · Tab 调整规则 · Shift 临时反转 · Esc 退出'),
     'text': ('文本', '在属性里修改文字和字高，点击画布放置，R 旋转'),
     'route': ('走线', '从有网络的焊盘开始；V 按属性中的目标层换层，Enter 结束'),
     'via': ('放过孔', '点击有网络的焊盘或走线，放置一个过孔'),
+    'pad': ('放置焊盘', '在右侧设置焊盘，点击放置 · R 旋转 · Esc 结束'),
+    DRAW_OUTLINE: ('放置异形焊盘', '点击绘制顶点 · L 切换拐角 · 右键或 Enter 闭合'),
+    EDIT_OUTLINE: ('编辑焊盘形状', '拖动顶点 · 双击顶点输入坐标 · 双击边加点 · Delete 删点'),
+    'testpoint': ('放置测试点', '在右侧设置测试点，点击放置 · R 旋转 · Esc 结束'),
+    'padpick': ('拾取铜箔网络', '点击带网络的焊盘、走线、过孔或铺铜 · Esc 取消'),
     'outline': ('板框', ''),
     'cutout': ('挖槽', ''),
     'pour': ('铺铜区域', ''),
@@ -42,6 +56,7 @@ TOOLS = {
     'array': ('阵列对象', '在右侧设置阵列，先看蓝色预览，再应用 · Esc 退出'),
     'region': ('元件区域分布', '在板上拖出一个矩形，预览后按 Enter 或点击应用'),
     'transfer': ('布局传递', '移动鼠标预览封装位置 · 点击放置 · Esc 或右键取消'),
+    'module-layout': ('复用布局布线', '移动鼠标预览封装和走线 · 点击检查并放置 · Esc 或右键取消'),
     'graphic-polyline': ('折线', '逐点点击；右键或 Enter 完成，Backspace 退一个点'),
     'graphic-arc': ('圆弧', '先点起点和终点，再拉出圆弧'),
     'graphic-bezier': ('贝塞尔曲线', '依次选择起点、两个控制点、终点；右键或 Enter 完成'),
@@ -49,16 +64,20 @@ TOOLS = {
     'graphic-ellipse': ('椭形', '点击两个对角点'),
     'graphic-rect': ('矩形', '点击两个对角点'),
     'graphic-image': ('图片', '移动鼠标预览，点击嵌入图页；拖动图片角点调整大小'),
+    'table': ('表格', '点击画布绘制表格 · Tab 设置行列与样式 · Esc 结束'),
 }
 SHAPE_TOOLS = ('outline', 'cutout', 'pour', 'keepout')
 PROFILE_OBJECTS = (*SHAPE_TOOLS, 'silkshape')
 GRAPHIC_TOOLS = tuple(f'graphic-{kind}' for kind in schematic_graphics.TYPES)
 SILK_TOOLS = tuple(project.SILK_FIELDS)
-COPPER_TOOLS = ('route', 'via', 'pour')
+PAD_TOOLS = ('pad', 'testpoint')
+COPPER_TOOLS = ('route', 'via', *PAD_TOOLS, DRAW_OUTLINE, 'padpick', 'pour')
 SILK_NAMES = {layer: name for layer, (name, _) in board.SILK_LAYERS.items()}
 SILK_IDS = {name: layer for layer, name in SILK_NAMES.items()}
-VIEW_TOOLS = {'schematic': ('select', 'pan', 'paste', 'array', 'part', 'wire', 'bus', 'label', 'port', 'connector', 'noconnect', 'block', 'text', *GRAPHIC_TOOLS),
-              'pcb': ('select', 'pan', 'paste', 'array', 'region', 'transfer', 'route', 'via', 'measure', *SHAPE_TOOLS, *SILK_TOOLS)}
+VIEW_TOOLS = {'schematic': ('select', 'pan', 'paste', 'array', 'part', 'wire', 'bus', 'label', 'short', 'power', 'port', 'connector',
+                           'noconnect', 'junction', 'diffmarker', 'schematic-testpoint', 'mask', 'part-shield', 'block', 'text', *GRAPHIC_TOOLS, 'table'),
+              'pcb': ('select', 'pan', 'paste', 'array', 'region', 'transfer', 'module-layout', 'route', 'via', *PAD_TOOLS, DRAW_OUTLINE, EDIT_OUTLINE,
+                      'padpick', 'measure', *SHAPE_TOOLS, *SILK_TOOLS)}
 SHAPE_NAMES = {'rect': '矩形', 'circle': '圆形', 'polygon': '多边形'}
 SILK_SHAPE_IDS = {SHAPE_NAMES[kind]: kind for kind in project.SILK_SHAPE_TYPES}
 AUTO_NET, NO_NET, NET_PREFIX = '根据区域自动选网', '不连接网络', '网络：'
@@ -71,11 +90,11 @@ DISPLAY_LAYERS = (
 )
 COLLECTION = {kind: (view, field, identity) for view, kinds in fragments.VIEWS.items() for kind, (field, identity, _) in kinds.items()}
 OBJECTS = {'part': ('元件', 'part'), 'wire': ('导线', 'wire'), 'label': ('网络标签', 'label'),
-           **{kind: (TOOLS[kind][0], kind) for kind in ('bus', 'busentry', 'port', 'connector', 'noconnect', 'block', 'text')},
-           'placement': ('元件', 'part'), 'track': ('走线', 'route'), 'via': ('过孔', 'via'),
+           **{kind: (TOOLS[kind][0], kind) for kind in ('bus', 'busentry', 'port', 'connector', 'noconnect', 'short', 'power', 'diffmarker', 'mask', 'block', 'text')},
+           'placement': ('元件', 'part'), 'track': ('走线', 'route'), 'via': ('过孔', 'via'), 'pad': ('焊盘', 'pad'),
            **{kind: (TOOLS[kind][0], kind) for kind in SHAPE_TOOLS},
            'silkline': (TOOLS['silkline'][0], 'line'), 'silktext': (TOOLS['silktext'][0], 'text'),
-           'silkshape': (TOOLS['silkshape'][0], 'rect'), 'graphic': ('图形 / 图片', 'line')}
+           'silkshape': (TOOLS['silkshape'][0], 'rect'), 'graphic': ('图形 / 图片', 'line'), 'table': ('表格', 'table')}
 VIEW_OBJECTS = {view: tuple(kind for kind, entry in COLLECTION.items() if entry[0] == view)
                 + (('outline',) if view == 'pcb' else ()) for view in VIEW_TOOLS}
 ROUTE_ANGLES = (45, 90, 0)
@@ -95,12 +114,14 @@ class Workbench(QObject):
     diagnosticsChanged = Signal()
     navigationChanged = Signal()
     recentProjectsChanged = Signal()
+    modulesChanged = Signal()
     toolbarChanged = Signal()
     searchChanged = Signal()
     findIndexChanged = Signal()
     fitRequested = Signal()
     resetViewport = Signal()
     centerRequested = Signal(float, float)
+    wireMergeRequested = Signal('QVariantMap')
 
     def __init__(self, startup=None, *, demo=False, settings=None):
         super().__init__()
@@ -108,6 +129,11 @@ class Workbench(QObject):
         self.saved = self.doc
         self._project_open = demo
         self._recent = RecentProjects(settings)
+        self._module_settings = settings
+        self._module_rows = self._load_module_rows()
+        self._module_export = None
+        self.module_draft = self.module_layout_draft = None
+        self.module_layout_feedback = None
         self._toolbars = toolbar.ToolbarSettings(settings)
         self.path = None
         self.stamp = None
@@ -124,19 +150,26 @@ class Workbench(QObject):
         self._find_index = -1
         self._designator_preview = None
         self._sync_preview = None
+        self._wire_pending = None
         self.documentChanged.connect(self.searchChanged.emit)
         self.clipboard_state = (False, False)
         self.paste_data = None
         self.transfer_data = None
         self.symbol_key = 'resistor'
         self.place_rotation = 0
+        self.probe_rotation = 0
+        self.shield_options = dict.fromkeys(schematic_masks.PART_FIELDS, False)
         self.label_text = 'GND'
+        self.wire_name = ''
+        self.marker_options = {'power': {'style': 'vcc', 'name': 'VCC', 'rotation': 0},
+                               'diffmarker': {'name': '', 'rotation': 0}}
         self.bus_name = 'NET[0:7]'
         self.port_options = {'name': 'PORT1', 'direction': 'bidirectional', 'rotation': 0}
         self.port_step = 0
         self.block_source_id = ''
         self.block_copy = False
         self.connector_name, self.connector_direction, self.connector_rotation = 'SIG', 'bidirectional', 0
+        self.short_rotation = 0
         self.text_value, self.text_size, self.text_rotation = '说明文字', 18, 0
         self.graphic_options = dict(schematic_graphics.DEFAULTS)
         self.image_draft = None
@@ -150,6 +183,10 @@ class Workbench(QObject):
         self.silk_size, self.silk_rotation = (project.SILK_FIELDS['silktext'][3][key] for key in ('size', 'rotation'))
         self.next_layer = 'B.Cu'
         self.via_through = True
+        self.pad_options = {key: value for key, value in project.PAD_DEFAULTS.items() if key != 'net'}
+        self.pad_net = AUTO_SELECTION
+        self.testpoint_options = dict(testpoints.DEFAULTS)
+        self.testpoint_net = AUTO_SELECTION
         self.shape_kind = 'rect'
         self.pour_options = dict(project.POUR_DEFAULTS, net=AUTO_SELECTION)
         self.keepout_layers = 'all'
@@ -195,7 +232,10 @@ class Workbench(QObject):
         if self.symbol_key not in self.catalog.symbols:
             self.symbol_key = 'resistor'
         self.net_membership = {}
-        self.nets, self.erc, self.junctions = schematic.analyze(self.doc['schematic'], self.net_membership, self.catalog)
+        self.short_aliases = {}
+        self.wire_data = {}
+        self.nets, self.erc, self.junctions = schematic.analyze(self.doc['schematic'], self.net_membership, self.catalog,
+                                                              short_aliases=self.short_aliases, wire_data=self.wire_data)
         self.pages = {sheet['id']: sheet for sheet in self.sheets}
         self.sheet_owners = schematic.sheet_owners(self.sheets)
         self.part_sheets = {part['ref']: sheet['id'] for sheet in self.sheets for part in sheet['parts']}
@@ -210,7 +250,7 @@ class Workbench(QObject):
                 for name in set(entries.values()) - {None}:
                     self.net_pages[name].add(sheet_id)
         layout = self.doc['pcb']
-        copper_input = {field: layout[field] for field in (*project.PCB_V2_FIELDS, *project.PCB_REGION_FIELDS)}
+        copper_input = {field: layout[field] for field in (*project.PCB_V2_FIELDS, *project.PCB_REGION_FIELDS, *project.PCB_PAD_FIELDS)}
         if library_changed or copper_input != self._fill_layout:
             self.fill = board.fill_pours(layout, catalog=self.catalog)
             self.keepouts = board.Keepouts(layout, self.catalog)
@@ -253,7 +293,7 @@ class Workbench(QObject):
 
     def _activate_workspace_document(self):
         key = self.document_layout.active
-        if key != BOARD and self.tool == 'transfer':
+        if key != BOARD and self.tool in ('transfer', 'module-layout'):
             self.setTool('select')
         self.library_editor.activate(library_tab(key))
         if key == BOARD:
@@ -361,6 +401,10 @@ class Workbench(QObject):
             settings = True
         if self.pour_options['net'] not in (AUTO_SELECTION, None, *self.pcb_nets()):
             self.pour_options['net'] = AUTO_SELECTION
+        if self.pad_net not in (AUTO_SELECTION, None, *self.pcb_nets()):
+            self.pad_net = AUTO_SELECTION
+        if self.testpoint_net not in (AUTO_SELECTION, None, *self.pcb_nets()):
+            self.testpoint_net = AUTO_SELECTION
         copper = board.copper_layers(self.doc['pcb'])
         if copper != self.copper:
             self.copper = copper
@@ -387,29 +431,87 @@ class Workbench(QObject):
             ops = [{'sheet': self.sheet_id, **operation} if operation['op'] in project.SHEET_OPERATIONS else operation
                    for operation in ops]
             updated = project.apply(self.doc, ops)
-            if any(item['op'] in ('track.add', 'track.update', 'via.add', 'via.update', 'pcb.place', 'pcb.flip',
-                                  'selection.move', 'selection.paste', 'selection.duplicate') for item in ops):
+            if any(item['op'] in ('track.add', 'track.update', 'via.add', 'via.update', 'pad.add', 'pad.update', 'pcb.place', 'pcb.flip',
+                                  'testpoint.add', 'testpoint.update', 'selection.move', 'selection.paste', 'selection.duplicate') for item in ops):
                 self.check_keepout_edits(updated['pcb'], self.catalog if updated['library'] == self._library_data else library.Catalog(updated['library']))
         except project.ProjectError as error:
             self._announce(str(error), True)
             return False
+        if (self.view == 'schematic' and updated['schematic'] != self.doc['schematic'] and
+                self._request_wire_merge(updated)):
+            return False
+        self._record_update(updated)
+        self._announce(message)
+        return True
+
+    @property
+    def wire_merge_pending(self):
+        return self._wire_pending is not None
+
+    def _request_wire_merge(self, updated):
+        diagram = updated['schematic']
+        if diagram.get('wire_mode', 'strict') != 'strict':
+            return False
+        details = {}
+        catalog = self.catalog if updated['library'] == self._library_data else library.Catalog(updated['library'])
+        schematic.analyze(diagram, catalog=catalog, wire_data=details)
+
+        def signature(item):
+            return frozenset((mark['sheet'], mark['kind'], mark['id'], mark['name']) for mark in item['marks'])
+
+        existing = {signature(item) for item in self.wire_data['conflicts']}
+        if conflict := next((item for item in details['conflicts'] if signature(item) not in existing), None):
+            self._wire_pending = self.doc, updated, conflict
+            self.wireMergeRequested.emit(conflict)
+            return True
+        return False
+
+    @Slot(str, str)
+    def answerWireMerge(self, choice, name):
+        pending, self._wire_pending = self._wire_pending, None
+        if not pending:
+            return
+        original, updated, conflict = pending
+        self.refresh_disk()
+        if choice == 'cancel':
+            self.selectionChanged.emit()
+            return
+        if original is not self.doc or self.external or self.view != 'schematic':
+            self._announce('工程已变化，请重新连接网络', True)
+            return
+        if choice == 'short':
+            self.setTool('short')
+            self._announce('请选择放置短接符的位置，再连接两个网络')
+        elif choice == 'merge':
+            mark = conflict['marks'][0]
+            try:
+                updated = project.apply(updated, [{'op': 'network.merge', 'name': name,
+                                                   **{key: mark[key] for key in ('sheet', 'kind', 'id')}}])
+            except project.ProjectError as error:
+                self._announce(str(error), True)
+                self.selectionChanged.emit()
+                return
+            if not self._request_wire_merge(updated):
+                self._record_update(updated)
+                self._announce(f'已合并网络为 {name}')
+
+    def _record_update(self, updated):
         if updated != self.doc:
             self.undo_stack.append(self.doc)
             self.undo_stack = self.undo_stack[-100:]
             self.redo_stack.clear()
             self.doc = updated
             self._updated()
-        self._announce(message)
-        return True
 
     def check_keepout_edits(self, layout, catalog):
         if not layout['keepouts']:
             return
         previous = self.doc['pcb']
         keepouts = board.Keepouts(layout, catalog)
-        for kind, collection in (('track', 'tracks'), ('via', 'vias')):
+        for kind, collection in (('track', 'tracks'), ('via', 'vias'), ('pad', 'pads')):
             old = {item['id']: item for item in previous[collection]}
-            changed = {item['id'] for item in layout[collection] if item != old.get(item['id'])}
+            changed = {item['id'] for item in layout[collection] if item['id'] not in old or
+                       any(item.get(key) != old[item['id']].get(key) for key in item.keys() | old[item['id']].keys() if key != 'locked')}
             if changed:
                 for shape in board.copper_shapes(layout, catalog):
                     if shape.key[0] == kind and shape.key[1] in changed:
@@ -422,10 +524,10 @@ class Workbench(QObject):
                 raise project.ProjectError(f'{place["ref"]} 进入禁止放置元件的区域 {hits[0]}')
 
     def pcb_nets(self):
-        return [item['name'] for item in self.doc['pcb']['nets']]
+        return [item['name'] for item in board.networks(self.doc['pcb'])]
 
     def view_nets(self):
-        return self.nets if self.view == 'schematic' else self.doc['pcb']['nets']
+        return self.nets if self.view == 'schematic' else board.networks(self.doc['pcb'])
 
     def width_for(self, net):
         return self.route_width if self.route_width is not None else self.route_rules.route_width(net)
@@ -491,7 +593,7 @@ class Workbench(QObject):
         return self.shown_layers['Edge.Cuts']
 
     def profile_locked(self, target):
-        return target[0] == 'pour' and self.item(*target).get('locked', False)
+        return target[0] in ('pour', 'pad') and self.item(*target).get('locked', False)
 
     def suggested_pour_net(self, shape):
         boundary = profile.Boundary(shape)
@@ -533,6 +635,157 @@ class Workbench(QObject):
 
     def new_via_span(self):
         return list(board.OUTER_LAYERS if self.via_through else (self.active_layer, self.next_layer))
+
+    def draft_pad(self, at):
+        if self.tool == 'testpoint':
+            return {'number': next(testpoints.numbers(self.doc['pcb']['pads'])), **self.testpoint_options, 'at': at, 'testpoint': True}
+        return {**self.pad_options, 'at': at}
+
+    def place_pad(self, at):
+        probe = self.tool == 'testpoint'
+        draft = self.draft_pad(at)
+        draft.pop('testpoint', None)
+        operation = {'op': f'{self.tool}.add', **draft}
+        net = self.testpoint_net if probe else self.pad_net
+        if net is not AUTO_SELECTION:
+            operation['net'] = net
+        if self.commit([operation], '已放置测试点' if probe else '已放置独立焊盘'):
+            if probe:
+                self.testpoint_options.pop('number', None)
+                self.selectionChanged.emit()
+            self.reveal_pad(self.doc['pcb']['pads'][-1])
+
+    def reveal_pad(self, item):
+        pad = library.make_pad(item)
+        self.shown_layers['Pads'] = True
+        for layer in board.pad_layers(pad, self.copper):
+            self.shown_layers[layer] = True
+        self.settingsChanged.emit()
+
+    def outline_notice(self, message, error):
+        self._announce(message, error)
+
+    def outline_seed(self, geometry):
+        entries = self.doc['pcb']['pads']
+        taken = {item['number'] for item in entries}
+        number = next(str(index) for index in range(1, len(entries) + 2) if str(index) not in taken)
+        return {**geometry, 'id': project.next_id(entries, 'Pad'), 'number': number, 'drill': 0,
+                'side': 'B.Cu' if self.active_layer == 'B.Cu' else 'F.Cu', 'nets': sorted(self.pcb_nets())}
+
+    def outline_place(self, identity, geometry, options):
+        operation = {'op': 'pad.add', 'id': identity, **geometry, 'connection': options.get('connection', 'inherit')}
+        if options.get('netMode', 'auto') != 'auto':
+            operation['net'] = options['net'] if options['netMode'] == 'named' else None
+        if not self.commit([operation], '已放置异形焊盘'):
+            raise project.ProjectError(self.statusText)
+        self.reveal_pad(self.item('pad', identity))
+        self.setTool('select')
+        self.select(('pad', identity))
+        return True
+
+    def outline_record(self):
+        if self.view == 'pcb' and self.selected and self.selected[0] == 'pad':
+            item = self.item(*self.selected)
+            if item and item['shape'] == pad_outline.SHAPE and not item.get('locked'):
+                return item
+        return None
+
+    def outline_update(self, previous, changed):
+        if not self.commit([{'op': 'pad.update', 'id': previous['id'], 'outline': changed['outline']}], '已更新异形焊盘轮廓'):
+            raise project.ProjectError(self.statusText)
+        return True
+
+    @Property(bool, notify=selectionChanged)
+    def canEditPadOutline(self):
+        return self.tool in ('select', EDIT_OUTLINE) and self.outline_record() is not None
+
+    @Slot()
+    def togglePadOutline(self):
+        if self.tool == EDIT_OUTLINE or self.canEditPadOutline:
+            if self.tool == 'select':
+                self.reveal_pad(self.outline_record())
+            self.setTool('select' if self.tool == EDIT_OUTLINE else EDIT_OUTLINE)
+
+    @Property(bool, notify=selectionChanged)
+    def canPickPadNet(self):
+        return self.tool == 'select' and bool(self.selected and self.selected[0] == 'pad')
+
+    @Slot()
+    def beginPadNetPick(self):
+        if self.canPickPadNet:
+            self.setTool('padpick')
+
+    def assign_pad_net(self, net):
+        if self.tool != 'padpick' or not self.selected or self.selected[0] != 'pad':
+            self.setTool('select')
+        elif net not in self.pcb_nets():
+            self._announce('请点击带网络的铜对象', True)
+        else:
+            probe = self.item(*self.selected).get('testpoint')
+            entity = 'testpoint' if probe else 'pad'
+            if self.commit([{'op': f'{entity}.update', 'id': self.selected[1], 'net': net}], f'{"测试点" if probe else "焊盘"}已连接到 {net}'):
+                self.setTool('select')
+
+    @Slot(str, str, str, bool, result=bool)
+    def editPcbNet(self, action, name, new_name, assign):
+        if self.view != 'pcb' or action not in ('add', 'rename', 'remove'):
+            return False
+        operation = {'op': 'pcb.net.' + action, 'name': name}
+        if action == 'rename':
+            operation['new_name'] = new_name
+        ops = [operation]
+        if action == 'add' and assign and self.canPickPadNet:
+            ops.append({'op': 'pad.update', 'id': self.selected[1], 'net': name})
+        if not self.commit(ops, {'add': '已新建 PCB 网络', 'rename': '已重命名 PCB 网络', 'remove': '已移除 PCB 网络'}[action]):
+            return False
+        if action == 'add' and assign and self.tool in PAD_TOOLS:
+            if self.tool == 'testpoint':
+                self.testpoint_net = name.strip()
+            else:
+                self.pad_net = name.strip()
+            self.selectionChanged.emit()
+        return True
+
+    @Property('QVariantList', notify=documentChanged)
+    def testpointNets(self):
+        return sorted(self.pcb_nets(), key=str.casefold)
+
+    @Property(int, notify=documentChanged)
+    def testpointCount(self):
+        return len(testpoints.entries(self.doc['pcb']))
+
+    @Property('QVariantMap', constant=True)
+    def testpointLimits(self):
+        return {'perNet': testpoints.MAX_PER_NET, 'batch': testpoints.MAX_BATCH}
+
+    @Slot(str, result=str)
+    def generateTestpoints(self, payload):
+        if self.view != 'pcb':
+            return '请先打开 PCB 编辑器'
+        reports = []
+        try:
+            options = project.mapping(json.loads(payload), '自动测试点', testpoints.REQUIRED, testpoints.OPTIONAL)
+            updated = project.apply(self.doc, [{'op': 'testpoint.generate', **options}], reports=reports)
+        except ValueError as error:
+            return str(error)
+        report = reports[0]
+        self._record_update(updated)
+        entries = []
+        for key, label in (('added', '新增'), ('removed', '移除'), ('locked', '保留锁定的')):
+            for item in report[key]:
+                at_x, at_y = item['at']
+                layer = library.PAD_LAYERS[testpoints.layer_of(item)]
+                focus = {'view': 'pcb', 'kind': '' if key == 'removed' else 'pad', 'ref': item['id'], 'type': 'testpoint', 'at': item['at']}
+                entries.append({'message': f'{label} {item["number"]} · {item["net"]} · {layer} · ({at_x:g}, {at_y:g}) mm',
+                                'error': False, 'focus': focus})
+        missing = report['missing']
+        entries[:0] = [{'message': f'{row["net"]}：找到 {row["placed"]}/{row["requested"]} 个位置，缺 {row["missing"]} 个', 'error': True}
+                       for row in missing]
+        extra = f'，{len(missing)} 个网络数量不足' if missing else ''
+        if report['locked']:
+            extra += f'，保留 {len(report["locked"])} 个已锁定点'
+        self._announce(f'测试点：新增 {len(report["added"])} 个，移除 {len(report["removed"])} 个{extra}', bool(missing), entries)
+        return ''
 
     @property
     def selected(self):
@@ -721,7 +974,7 @@ class Workbench(QObject):
         self.focusObject(*row['selection'], row['sheet'])
         if kind == 'pin':
             self._center_points([self.schematic_pins()[tuple(identity.split('.', 1))]])
-        elif kind == 'pad':
+        elif kind == 'pad' and '.' in identity:
             ref, pin = identity.split('.', 1)
             placement = self.item('placement', ref)
             at, _ = next((at, pad) for at, pad in board.placed_pads(placement, self.catalog.footprints[placement['footprint']]) if pad.number == pin)
@@ -835,8 +1088,8 @@ class Workbench(QObject):
     def previewBom(self, fields):
         try:
             rows = bom.grouped_rows(self.doc, bom.grouping(fields) if fields else None)
-            return {'rows': rows, 'parts': len(self.parts_by_ref),
-                    'pending': sum(references.PENDING in part for part in self.parts_by_ref.values())}
+            parts = bom.included_parts(self.doc, self.catalog)
+            return {'rows': rows, 'parts': len(parts), 'pending': sum(references.PENDING in part for part in parts)}
         except project.ProjectError as error:
             return {'error': str(error), 'rows': [], 'parts': 0, 'pending': 0}
 
@@ -992,6 +1245,8 @@ class Workbench(QObject):
         return [sheet for sheet in self.sheets if sheet['id'] not in chain]
 
     def block_source(self):
+        if self.module_draft is not None:
+            return self.module_draft[1]
         choices = self.block_candidates()
         return next((sheet for sheet in choices if sheet['id'] == self.block_source_id), choices[0] if choices else None)
 
@@ -999,6 +1254,17 @@ class Workbench(QObject):
         source = self.block_source()
         if source is None:
             self._announce('请先新建子图页并放置网络端口', True)
+            return False
+        if self.module_draft is not None:
+            template, _ = self.module_draft
+            operation = {'op': 'module.new', 'name': source['name']} if template is None else {'op': 'module.place', 'module': template}
+            blocks = self.get_sheet()['blocks']
+            if self.commit([{**operation, 'sheet': self.sheet_id, 'at': at}], f'已放置模块「{source["name"]}」'):
+                added = self.get_sheet()['blocks'][len(blocks)]
+                if template is None:
+                    self.setTool('select')
+                self.select_many([('block', added['id'])])
+                return True
             return False
         copy = self.block_copy or source['id'] in self.sheet_owners
         return self.commit([{'op': 'block.add', 'child': source['id'], 'at': at, 'copy': copy}], '已放置层次图符号')
@@ -1009,8 +1275,146 @@ class Workbench(QObject):
             self._announce('请选择当前图页及其父页之外的模块', True)
             return
         self.block_source_id = identity
+        self.module_draft = None
         self.setTool('block')
         self.selectionChanged.emit()
+
+    def _load_module_rows(self):
+        if self._module_settings is None:
+            return []
+        try:
+            rows = json.loads(self._module_settings.value('reuse-modules/v1', '[]', type=str))
+        except (ValueError, RecursionError):
+            return []
+        return [row for row in rows[:40] if isinstance(row, dict) and isinstance(row.get('name'), str)
+                and isinstance(row.get('path'), str) and isinstance(row.get('ports'), list)] if isinstance(rows, list) else []
+
+    def _write_module_rows(self, rows):
+        self._module_rows = rows[:40]
+        if self._module_settings is not None:
+            self._module_settings.setValue('reuse-modules/v1', json.dumps(self._module_rows, ensure_ascii=False))
+        self.modulesChanged.emit()
+
+    def _remember_module(self, target, module):
+        rows = [row for row in self._module_rows if Path(row['path']) != target]
+        self._write_module_rows([{'path': str(target), **reuse.info(module)}, *rows])
+
+    @Property('QVariantList', notify=modulesChanged)
+    def reuseModules(self):
+        return self._module_rows
+
+    @Property('QVariantList', notify=documentChanged)
+    def moduleLayouts(self):
+        return reuse.layouts(self.doc)
+
+    @Slot(str, result=str)
+    def prepareNewModule(self, name):
+        if self.view != 'schematic':
+            return '请先打开一个原理图页'
+        try:
+            name = project.title(name, '模块名称', 64)
+            if any(page['name'].casefold() == name.casefold() for page in self.sheets):
+                raise project.ProjectError('图页名称不能重复')
+        except project.ProjectError as error:
+            return str(error)
+        self.module_draft = None, schematic.new_sheet('DraftModule', name)
+        self.setTool('block')
+        self.selectionChanged.emit()
+        self._announce('点击放置模块符号，双击进入子图页添加端口')
+        return ''
+
+    @Slot(str, str, bool, result=str)
+    def prepareModuleExport(self, root, name, with_pcb):
+        try:
+            self._module_export = reuse.capture(self.doc, root, name, with_pcb=with_pcb)
+        except project.ProjectError as error:
+            self._module_export = None
+            return str(error)
+        return ''
+
+    @Slot(QUrl, result=bool)
+    def saveModule(self, url):
+        template, self._module_export = self._module_export, None
+        if template is None or not url.isLocalFile():
+            return False
+        try:
+            target = Path(url.toLocalFile()).resolve()
+            if target == self.path:
+                raise project.ProjectError('不能覆盖当前工程文件')
+            reuse.save(target, template, force=True)
+        except (OSError, project.ProjectError) as error:
+            self._announce(str(error), True)
+            return False
+        self._remember_module(target, template)
+        self._announce(f'已保存复用模块：{target.name}')
+        return True
+
+    @Slot()
+    def cancelModuleExport(self):
+        self._module_export = None
+
+    @Slot(QUrl, result=bool)
+    def registerModule(self, url):
+        if not url.isLocalFile():
+            return False
+        try:
+            target = Path(url.toLocalFile()).resolve()
+            template = reuse.load(target)
+        except (OSError, project.ProjectError) as error:
+            self._announce(f'无法加入模块库：{error}', True)
+            return False
+        self._remember_module(target, template)
+        self._announce(f'模块库已加入「{template["project"]["name"]}」')
+        return True
+
+    @Slot(str)
+    def removeModule(self, path):
+        self._write_module_rows([row for row in self._module_rows if row['path'] != path])
+
+    @Slot(str, result=bool)
+    def useModule(self, path):
+        if self.view != 'schematic' or not any(row['path'] == path for row in self._module_rows):
+            return False
+        try:
+            template = reuse.load(path)
+        except (OSError, project.ProjectError) as error:
+            self._announce(f'无法读取模块文件：{error}', True)
+            return False
+        source = reuse.tree(template['project']['schematic'], template['root'])[template['root']]
+        self.module_draft = template, source
+        self.setTool('block')
+        self.selectionChanged.emit()
+        self._announce(f'点击放置「{source["name"]}」 · Esc 退出')
+        return True
+
+    @Slot(str, result=str)
+    def beginModuleLayout(self, root):
+        if self.view != 'pcb':
+            return '请先打开 PCB'
+        try:
+            _, objects = reuse.plan_layout(self.doc, root, (0, 0), self.catalog, verify=False)
+        except project.ProjectError as error:
+            return str(error)
+        self.module_layout_draft = self.doc, root, objects
+        self.module_layout_feedback = None
+        self.setTool('module-layout')
+        self.selectionChanged.emit()
+        self._announce('移动鼠标预览 PCB 模板，点击后检查并放置')
+        return ''
+
+    def finish_module_layout(self, at):
+        original, root, objects = self.module_layout_draft
+        if original is not self.doc:
+            self._announce('工程已变化，请重新选择复用模板', True)
+            return False
+        if not self.commit([{'op': 'module.layout', 'root': root, 'at': at}],
+                           f'已放置模块的 {len(objects["placement"])} 个封装与 {len(objects["track"])} 条走线'):
+            self.module_layout_feedback = tuple(at), self.statusText
+            self.selectionChanged.emit()
+            return False
+        self.setTool('select')
+        self.select_many(('placement', item['ref']) for item in objects['placement'])
+        return True
 
     @Property('QVariantMap', notify=selectionChanged)
     def portPlacement(self):
@@ -1144,6 +1548,7 @@ class Workbench(QObject):
         names = {net: item['name'] for item in layout['net_classes'] if item['id'] != identity for net in item['nets']}
         return {'name': group.get('name', '网络类 ' + project.next_id(layout['net_classes'], 'Class')),
                 'clearance': f'{group.get("clearance", rules["clearance"]):g}', 'track_width': f'{group.get("track_width", rules["track_width"]):g}',
+                **{key: f'{rules[key]:g}' if key in rules else '' for key in board.OPTIONAL_RULES},
                 'edge_clearance': f'{rules["edge_clearance"]:g}', 'via_ring': f'{rules["via_ring"]:g}',
                 'via_diameter': f'{group.get("via_diameter", board.DEFAULT_VIA["diameter"]):g}',
                 'via_drill': f'{group.get("via_drill", board.DEFAULT_VIA["drill"]):g}', 'nets': group.get('nets', []),
@@ -1155,6 +1560,9 @@ class Workbench(QObject):
             numeric = board.DEFAULT_RULES if identity == '@default' else ('clearance', 'track_width', 'via_diameter', 'via_drill')
             values = {key: float(data[key]) for key in numeric}
             if identity == '@default':
+                for key in board.OPTIONAL_RULES:
+                    if key in data:
+                        values[key] = float(data[key]) if data[key].strip() else None
                 operation = {'op': 'pcb.rules', 'rules': values}
             else:
                 kind = 'netclass.update' if identity else 'netclass.add'
@@ -1168,6 +1576,114 @@ class Workbench(QObject):
     @Slot(str, result=bool)
     def removeNetClass(self, identity):
         return self.commit([{'op': 'netclass.remove', 'id': identity}], '已删除网络类')
+
+    @Property('QVariantList', constant=True)
+    def powerStyles(self):
+        return [{'key': key, 'label': label, 'glyph': 'power-' + key} for key, (label, _) in network_marks.POWER_STYLES.items()]
+
+    @Slot(str)
+    def setPowerStyle(self, style):
+        if style in network_marks.POWER_STYLES:
+            self.marker_options['power'].update(style=style, name=network_marks.POWER_STYLES[style][1])
+            self.setTool('power')
+            self.selectionChanged.emit()
+
+    @Property(str, notify=documentChanged)
+    def wireNetworkMode(self):
+        return self.doc['schematic'].get('wire_mode', 'strict')
+
+    @Slot(bool, str, result=bool)
+    def saveSchematicSettings(self, global_labels, wire_mode):
+        return self.commit([{'op': 'schematic.settings', 'global_labels': global_labels, 'wire_mode': wire_mode}], '已更新原理图网络设置')
+
+    @Slot(str, result='QVariantMap')
+    def wireNameDraft(self, identity):
+        names = self.wire_data['wire_names'][self.sheet_id].get(identity, [])
+        name = self.wire_name if not identity else names[0] if len(names) == 1 else ''
+        choices = {item['name'] for item in self.nets if not item['name'].startswith('N$')} | set(names)
+        choices.update(mark['name'] for collection in schematic.MARK_COLLECTIONS.values() for mark in self.get_sheet()[collection])
+        return {'name': name, 'names': names, 'choices': sorted(choices, key=lambda item: (schematic.natural_name(item), item))}
+
+    @Property('QVariantMap', notify=selectionChanged)
+    def wireContext(self):
+        if self.view != 'schematic' or not self.selected or self.selected[0] != 'wire' or len(self.selection) != 1:
+            return {}
+        identity = self.selected[1]
+        return {'id': identity, 'net': self.net_membership[self.sheet_id]['wire'].get(identity) or ''}
+
+    @Slot(str)
+    def actOnWireNetwork(self, action):
+        name = self.wireContext.get('net')
+        if not name:
+            return
+        if action == 'select':
+            self.select_many(('wire', identity) for identity, net in self.net_membership[self.sheet_id]['wire'].items()
+                             if net == name and self.can_pick('wire'))
+        elif action == 'highlight':
+            self.highlighted_net = name
+            self.settingsChanged.emit()
+
+    @Slot(str, str, result=str)
+    def saveWireName(self, identity, text):
+        try:
+            name = project.label_name(text) if identity or text.strip() else ''
+        except project.ProjectError as error:
+            return str(error)
+        if identity:
+            saved = self.commit([{'op': 'wire.name', 'id': identity, 'name': name}], '已更新导线名称')
+            return '' if saved or self.wire_merge_pending else self.notice
+        self.wire_name = name
+        self.selectionChanged.emit()
+        return ''
+
+    @Slot(str, str, result='QVariantMap')
+    def markerNameDraft(self, kind, identity):
+        item = self.item(kind, identity) if kind in schematic.ANCHOR_COLLECTIONS else None
+        return {'name': item['name'] if item else '', 'choices': self.wireNameDraft('')['choices'] if kind != 'diffmarker' else []}
+
+    @Slot(str, str, str, result=str)
+    def saveMarkerName(self, kind, identity, text):
+        if kind not in ('label', *self.marker_options):
+            return '无法编辑该标识的名称'
+        saved = self.commit([{'op': kind + '.update', 'id': identity, 'name': text}], '已更新标识名称')
+        return '' if saved or self.wire_merge_pending else self.notice
+
+    @Slot(str, result='QVariantMap')
+    def diffPairDraft(self, view):
+        names = set(self.pcb_nets()) if view == 'pcb' else {item['name'] for item in self.nets}
+        generated = self.wire_data['pairs'] if view == 'schematic' else ()
+        return {'networks': sorted(names), 'rows': network_marks.pair_rows(self.doc[view], names, generated, pcb=view == 'pcb'),
+                'stamp': exchange.stamp(self.doc, 'diffpairs:' + view)}
+
+    @Slot(str, result='QVariantList')
+    def suggestDiffPairs(self, view):
+        draft = self.diffPairDraft(view)
+        used = {frozenset(network_marks.pair_nets(row)) for row in draft['rows']}
+        return [{**pair, 'id': pair['id'].replace('Auto', 'Guess', 1)} for pair in network_marks.infer_pairs(draft['networks'])
+                if frozenset(network_marks.pair_nets(pair)) not in used]
+
+    @Slot(str, str, 'QVariantList', result=str)
+    def saveDiffPairs(self, view, stamp, rows):
+        self.refresh_disk()
+        if self.external or stamp != exchange.stamp(self.doc, 'diffpairs:' + view):
+            return '工程已变化，请重新打开差分对管理器'
+        return '' if self.commit([{'op': 'diffpair.set', 'view': view, 'pairs': rows}], '已更新差分对') else self.notice
+
+    @Slot(result='QVariantMap')
+    def schematicWidthDraft(self):
+        existing = self.doc['schematic'].get('pcb_widths')
+        rules = self.doc['pcb']['rules']
+        fallback = {'track_width': rules['track_width'], 'route_width': self.route_rules.route_width(None),
+                    'max_track_width': self.route_rules.maximum_width()}
+        return {'enabled': existing is not None, **{key: f'{value:g}' for key, value in (existing or fallback).items()}}
+
+    @Slot(bool, 'QVariantMap', result=str)
+    def saveSchematicWidths(self, enabled, values):
+        try:
+            widths = {key: float(values[key]) for key in network_marks.WIDTH_FIELDS} if enabled else None
+        except (KeyError, TypeError, ValueError):
+            return '请输入有效的线宽 (mm)'
+        return '' if self.commit([{'op': 'schematic.pcb_widths', 'widths': widths}], '已保存原理图的 PCB 线宽规则') else self.notice
 
     @Property('QVariantList', notify=documentChanged)
     def symbols(self):
@@ -1215,16 +1731,89 @@ class Workbench(QObject):
     @Property('QVariantList', notify=documentChanged)
     def projectItems(self):
         return [{'id': part['ref'], 'name': self.catalog.symbols[part['symbol']].name, 'value': part['value'], 'sheet': self.part_sheets[part['ref']]}
-                for part in self.parts_by_ref.values()]
+                for part in self.parts_by_ref.values() if part['ref'] in self.wire_data['part_sheets']]
+
+    @Property(bool, notify=navigationChanged)
+    def currentSheetMasked(self):
+        return self.view == 'schematic' and self.sheet_id in self.wire_data['masked_sheets']
+
+    @Property('QVariantMap', notify=selectionChanged)
+    def shieldDraft(self):
+        style = self.doc['schematic'].get('shield_style', schematic_masks.SHIELD_STYLE)
+        return {**self.shield_options, **style, 'selected': sum(kind == 'part' for kind, _ in self.selection),
+                'patterns': [{'key': key, 'name': name} for key, name in schematic_masks.PATTERNS.items()]}
+
+    @Slot('QVariantMap', bool, result=str)
+    def configurePartShield(self, data, apply_selected):
+        if self.view != 'schematic':
+            return '请在原理图中设置元件屏蔽'
+        try:
+            project.mapping(data, '屏蔽设置', (*schematic_masks.PART_FIELDS, 'pattern', 'color'))
+            options = schematic_masks.preferences(data)
+            style = schematic_masks.shield_style({key: data[key] for key in schematic_masks.SHIELD_STYLE})
+        except project.ProjectError as error:
+            return str(error)
+        changes = []
+        if style != self.doc['schematic'].get('shield_style', schematic_masks.SHIELD_STYLE):
+            changes.append({'op': 'schematic.settings', 'shield_style': style})
+        if apply_selected:
+            refs = [ref for kind, ref in self.selection if kind == 'part']
+            if not refs:
+                return '请先选中要设置的元件'
+            changes.append({'op': 'part.shield', 'refs': refs, **options})
+        if changes and not self.commit(changes, '已更新元件屏蔽设置'):
+            return self.notice
+        self.shield_options = options
+        self.setTool('select' if apply_selected else 'part-shield')
+        self.selectionChanged.emit()
+        return ''
+
+    def shield_parts(self, refs, inverted):
+        if not refs:
+            self._announce('没有选到元件，请点选或框选元件', True)
+            return False
+        rules = {key: value != inverted for key, value in self.shield_options.items()}
+        if self.commit([{'op': 'part.shield', 'refs': refs, **rules}], f'已设置 {len(refs)} 个元件的屏蔽规则'):
+            self.select_many(('part', ref) for ref in refs)
+            return True
+        return False
+
+    @Property('QVariantMap', notify=selectionChanged)
+    def maskInfo(self):
+        if self.view == 'schematic' and self.selected and self.selected[0] == 'mask':
+            if item := self.item(*self.selected):
+                return {'id': item['id'], 'enabled': item['enabled']}
+        return {}
+
+    @Slot(result=bool)
+    def toggleMask(self):
+        if not (region := self.maskInfo):
+            return False
+        return self.commit([{'op': 'mask.update', 'id': region['id'], 'enabled': not region['enabled']}],
+                           '已收起屏蔽区域' if region['enabled'] else '已展开屏蔽区域')
 
     @Property('QVariantList', notify=navigationChanged)
     def navigatorNets(self):
         rows = []
+        local = self.doc['pcb']['local_nets'] if self.view == 'pcb' else ()
+        counts = defaultdict(int)
+        aliases = defaultdict(list)
+        if self.view == 'pcb':
+            for pad in self.doc['pcb']['pads']:
+                counts[pad['net']] += 1
+        else:
+            for alias, canonical in {**self.short_aliases, **self.wire_data['aliases']}.items():
+                aliases[canonical].append(alias.removeprefix('N$'))
         for net in self.view_nets():
             name = net['name']
             display = name[2:] if name.startswith('N$') and '/' in name else name
             pages = len(self.net_pages.get(name, ())) if self.view == 'schematic' else 0
-            rows.append({'id': name, 'name': display, 'detail': f"{len(net['pins'])} 引脚" + (f' · {pages} 页' if pages > 1 else ''), 'glyph': 'wire'})
+            count = len(net['pins']) + counts[name]
+            detail = f"{count} {'焊盘' if self.view == 'pcb' else '引脚'}"
+            if aliases[name]:
+                detail += ' · 短接 ' + '、'.join(sorted(aliases[name], key=schematic.natural_name))
+            rows.append({'id': name, 'name': display, 'detail': detail + (f' · {pages} 页' if pages > 1 else ''),
+                         'glyph': 'wire', 'local': name in local})
         return rows
 
     @Property('QVariantList', notify=navigationChanged)
@@ -1245,13 +1834,21 @@ class Workbench(QObject):
                         detail = self.pages[item['child']]['name']
                     elif kind == 'busentry':
                         detail = bus.members(self.item('bus', item['bus'], section['id'])['name'])[item['member']]
+                    elif kind == 'table':
+                        detail = f'{len(item["row_heights"])} 行 × {len(item["column_widths"])} 列'
+                    elif kind == 'mask':
+                        detail = '已展开 · 正在屏蔽' if item['enabled'] else '已收起 · 未屏蔽'
                     else:
                         detail = item.get('name') or item.get('text') or item.get('net') or item.get('footprint') or name
                     sheet_id = section.get('id', '')
                     if sheet_id and len(self.sheets) > 1:
                         detail = f'{sheet_id} · {detail}'
-                    name = references.display(item) if kind in ('part', 'placement') else identity
-                    rows.append({'kind': kind, 'id': identity, 'name': name, 'detail': detail, 'glyph': glyph, 'sheet': sheet_id})
+                    display_name = references.display(item) if kind in ('part', 'placement') else identity
+                    if kind == 'pad' and item.get('testpoint'):
+                        display_name = item['number']
+                        detail = f'测试点 · {item["net"] or "未连接"}'
+                    rows.append({'kind': kind, 'id': identity, 'name': display_name, 'detail': detail, 'glyph': glyph, 'sheet': sheet_id,
+                                 'masked': kind == 'part' and identity not in self.wire_data['part_sheets']})
         return rows
 
     @Property(str, notify=settingsChanged)
@@ -1485,8 +2082,17 @@ class Workbench(QObject):
         kind, identity = self.selected
         if kind == 'graphic':
             return schematic_graphics.TYPES[self.item(kind, identity)['type']] + f' · {identity}'
+        if kind == 'pad':
+            item = self.item(kind, identity)
+            if item.get('testpoint'):
+                return f'测试点 · {item["number"]}'
+            if item['shape'] == pad_outline.SHAPE:
+                return f'异形焊盘 · {identity}'
         if kind in ('part', 'placement'):
-            identity = references.display(self.item(kind, identity))
+            item = self.item(kind, identity)
+            identity = references.display(item)
+            if item.get('symbol') == schematic.PROBE_SYMBOL:
+                return f'测试点 · {identity}'
         return OBJECTS[kind][0] + f' · {identity}'
 
     @Property('QStringList', notify=selectionChanged)
@@ -1495,7 +2101,10 @@ class Workbench(QObject):
 
     @Property(bool, notify=selectionChanged)
     def canRemove(self):
-        return any(kind != 'outline' for kind, _ in self.selection)
+        return any(self.removable_object(key) for key in self.selection)
+
+    def removable_object(self, key):
+        return key[0] != 'outline' and not (key[0] == 'pad' and self.profile_locked(key))
 
     @Property(bool, notify=selectionChanged)
     def canCopy(self):
@@ -1516,7 +2125,7 @@ class Workbench(QObject):
         if not self.canCopy:
             return False
         if self.view == 'pcb':
-            return all(kind in fragments.BOARD_RECORDS for kind, _ in self.selection)
+            return all(key[0] in fragments.BOARD_RECORDS and self.removable_object(key) for key in self.selection)
         selected = set(self.selection)
         for kind, identity in self.selection:
             item = self.item(kind, identity)
@@ -1573,7 +2182,7 @@ class Workbench(QObject):
 
     @Property(bool, notify=selectionChanged)
     def canFlip(self):
-        return bool(self.selected and self.selected[0] in ('placement', *SILK_TOOLS))
+        return bool(self.selected and self.selected[0] in ('placement', 'pad', *SILK_TOOLS) and not self.profile_locked(self.selected))
 
     @Property('QVariantList', notify=selectionChanged)
     def connectorLinks(self):
@@ -1584,6 +2193,90 @@ class Workbench(QObject):
                 for sheet in self.sheets for mark in sheet['connectors']
                 if (sheet['id'] == self.sheet_id or not ({sheet['id'], self.sheet_id} & self.sheet_owners.keys()))
                 and mark['name'] == source['name'] and (sheet['id'] != self.sheet_id or mark['id'] != source['id'])]
+
+    def signal_graphic(self):
+        if self.view == 'schematic' and self.selected and self.selected[0] == 'graphic':
+            item = self.item(*self.selected)
+            if item is not None and item['type'] in schematic_graphics.CLOSED:
+                return item
+        return None
+
+    @Property('QVariantList', notify=documentChanged)
+    def associationRows(self):
+        name = self.doc['name']
+        rows = [{'id': 'schematic', 'name': '原理图', 'path': f'{name} / 原理图', 'depth': 0, 'glyph': 'wire'}]
+        children = defaultdict(list)
+        for page in self.sheets:
+            children[self.sheet_owners.get(page['id'], ('', ''))[0]].append(page)
+        pending = [(page, rows[0]['path'], 1) for page in reversed(children[''])]
+        while pending:
+            page, parent, depth = pending.pop()
+            identity, label = page['id'], page['name']
+            path = f'{parent} / {label}'
+            rows.append({'id': SHEET + identity, 'name': label, 'path': path, 'depth': depth, 'glyph': 'file'})
+            pending.extend((child, path, depth + 1) for child in reversed(children[identity]))
+        rows.append({'id': BOARD, 'name': 'PCB', 'path': f'{name} / PCB', 'depth': 0, 'glyph': 'route'})
+        return rows
+
+    @Property('QVariantMap', notify=selectionChanged)
+    def graphicSignal(self):
+        item = self.signal_graphic()
+        if item is None:
+            return {}
+        link = item.get('link', '')
+        path = next((row['path'] for row in self.associationRows if row['id'] == link), '') if link else ''
+        return {'id': item['id'], 'sheet': self.sheet_id, 'link': link, 'path': path, 'limit': schematic_graphics.CAPTION_LIMIT,
+                'caption': item.get('caption', {**schematic_graphics.CAPTION_STYLE, 'text': ''})}
+
+    def update_signal_graphic(self, **changes):
+        item = self.signal_graphic()
+        return bool(item and self.commit([{'op': 'graphic.update', 'id': item['id'], **changes}], '已更新信号框图'))
+
+    @Slot(str, result=bool)
+    def linkGraphic(self, target):
+        return self.update_signal_graphic(link=target or None)
+
+    @Slot(result=bool)
+    def jumpGraphicLink(self):
+        if not (item := self.signal_graphic()) or not (target := jump.association_target(self.doc['schematic'], item)):
+            return False
+        self.openDocument(target['document'])
+        return True
+
+    @Slot(str, result=bool)
+    def editSignalText(self, text):
+        item = self.signal_graphic()
+        return bool(item and self.update_signal_graphic(caption={**item.get('caption', {}), 'text': text}))
+
+    @Slot(str, str, result=bool)
+    def editSignalStyle(self, key, value):
+        item = self.signal_graphic()
+        if item is None or key not in schematic_graphics.CAPTION_STYLE:
+            return False
+        try:
+            if key in ('size', 'line_spacing'):
+                value = float(value)
+            elif key in ('bold', 'italic', 'underline'):
+                value = value == 'true'
+            return self.update_signal_graphic(caption={'text': '', **item.get('caption', {}), key: value})
+        except ValueError:
+            self._announce('请输入有效的文字字号或行距', True)
+            return False
+
+    @Slot()
+    def resetSignalStyle(self):
+        if (item := self.signal_graphic()) is not None:
+            self.update_signal_graphic(caption={'text': item.get('caption', {}).get('text', '')})
+
+    @Slot(bool, result=bool)
+    def copySignalImage(self, transparent):
+        from .paper import graphic_image
+
+        if (item := self.signal_graphic()) is None:
+            return False
+        QGuiApplication.clipboard().setImage(graphic_image(item, transparent))
+        self._announce('已复制信号框图图片')
+        return True
 
     @Property(str, notify=selectionChanged)
     def probeLabel(self):
@@ -1622,7 +2315,7 @@ class Workbench(QObject):
         refs = [ref for kind, ref in self.selection if kind == 'part']
         source = {'sheet': self.sheet_id, 'refs': refs}
         try:
-            rows = layout_transfer.plan(self.doc, refs, self.sheet_id)
+            rows = layout_transfer.plan(self.doc, refs, self.sheet_id, catalog=self.catalog)
         except project.ProjectError as error:
             self._announce(str(error), True)
             return False
@@ -1706,6 +2399,49 @@ class Workbench(QObject):
                 fields.append(field('graphicFill', '填充颜色', item['fill'] or '', placeholder='留空：不填充'))
             return fields
 
+        def pad_fields(item, placing):
+            probe = item.get('testpoint', False)
+            locked = item.get('locked', False)
+            shaped = item['shape'] == pad_outline.SHAPE
+            value = (self.testpoint_net if probe else self.pad_net) if placing else item['net']
+            nets = self.pcb_nets()
+            if value is not AUTO_SELECTION and value is not None and value not in nets:
+                nets.insert(0, value)
+            names = ['落在铜箔上时取网'] if placing else []
+            choices = [*names, NO_NET, *(NET_PREFIX + net for net in nets)]
+            current = names[0] if value is AUTO_SELECTION else NO_NET if value is None else NET_PREFIX + value
+            net_field = field('pad-net', '网络', current, choices)
+            number_field = field('pad-number', '编号', item['number'])
+            layer_field = field('pad-side', '铜层', library.PAD_LAYERS[testpoints.layer_of(item)], library.PAD_LAYERS.values(), readonly=locked)
+            fields = [layer_field, number_field, net_field] if probe else [net_field, number_field, layer_field]
+            if probe and not placing:
+                length = sum(dist(start, end) for track in self.doc['pcb']['tracks'] if track['net'] == value
+                             for start, end in zip(track['points'], track['points'][1:]))
+                fields.append(field('pad-route-length', '布线长 (mm)', round(length, 4), readonly=True))
+            if placing or not library.has_pad_layer_table(item):
+                size_label = '直径 (mm)' if probe and item['shape'] == 'circle' else '宽度 (mm)'
+                fields.extend((field('pad-shape', '形状', library.PAD_SHAPES[item['shape']],
+                                     () if shaped else library.BASIC_PAD_SHAPES.values(), readonly=locked or shaped),
+                               field('pad-size-x', size_label, item['size'][0], readonly=locked or shaped)))
+                if item['shape'] != 'circle':
+                    fields.append(field('pad-size-y', '高度 (mm)', item['size'][1], readonly=locked or shaped))
+                if shaped:
+                    fields.append(field('pad-vertices', '顶点数', len(item['outline']), readonly=True))
+                if item['shape'] == 'rect':
+                    fields.append(field('pad-corner', '圆角 (%)', item.get('corner', 0), readonly=locked))
+            if item['drill']:
+                fields.append(field('pad-drill', '孔径 (mm)' if probe else '孔宽 (mm)', item['drill'], readonly=locked))
+                if not probe:
+                    fields.append(field('pad-slot', '槽长 (mm)', item.get('slot', 0), placeholder='0：圆孔', readonly=locked))
+            fields.append(field('pad-rotation', '角度 (°)', item.get('rotation', 0), readonly=locked))
+            if not placing:
+                fields.extend((field('pad-x', 'X (mm)', item['at'][0], readonly=locked), field('pad-y', 'Y (mm)', item['at'][1], readonly=locked),
+                               field('pad-locked', '锁定', '是' if locked else '否', ('否', '是'))))
+            fields.extend((field('pad-mask', '阻焊扩展 (mm)', item.get('mask', ''), placeholder='默认 +0.05'),
+                           field('pad-paste', '助焊扩展 (mm)', item.get('paste', ''), placeholder='默认无锡膏' if probe or item['drill'] else '默认 0'),
+                           field('pad-connection', '铺铜连接', project.PAD_CONNECTIONS[item['connection']], project.PAD_CONNECTIONS.values())))
+            return fields
+
         if self.tool == 'label':
             return [field('labelText', '网络名', self.label_text)]
         if self.tool == 'bus':
@@ -1716,6 +2452,9 @@ class Workbench(QObject):
                     field('portStep', '名称增量', self.port_step)]
         if self.tool == 'block':
             source = self.block_source()
+            if self.module_draft is not None:
+                return [field('moduleDraftName', '模块名称', source['name'], readonly=True),
+                        field('moduleDraftPorts', '端口数量', len(source['ports']), readonly=True)]
             if not source:
                 return [field('blockMissing', '子图页', '请先新建图页', readonly=True)]
             fields = [field('blockSource', '子图页', source['name'], [sheet['name'] for sheet in self.block_candidates()]),
@@ -1732,7 +2471,7 @@ class Workbench(QObject):
                     field('rotation', '角度', self.text_rotation, ('0', '90', '180', '270'))]
         if self.tool in GRAPHIC_TOOLS and (self.selected is None or self.selected[0] != 'graphic'):
             return graphic_fields(self.tool.removeprefix('graphic-'), self.graphic_options)
-        if self.tool == 'paste':
+        if self.tool in ('paste', 'table') or (self.selected and self.selected[0] == 'table'):
             return []
         if self.tool in ('silkline', 'silkshape'):
             settings = [silk_layer(self.silk_layer), field('width', '线宽 (mm)', self.silk_width)]
@@ -1742,6 +2481,14 @@ class Workbench(QObject):
         if self.tool == 'silktext':
             return [silk_layer(self.silk_layer), field('text', '内容', self.silk_value), field('size', '字高 (mm)', self.silk_size),
                     field('rotation', '角度', self.silk_rotation, ('0', '90', '180', '270'))]
+        if self.tool == DRAW_OUTLINE:
+            layer = 'B.Cu' if self.active_layer == 'B.Cu' else 'F.Cu'
+            return [field('pad-shape', '形状', library.PAD_SHAPES[pad_outline.SHAPE], readonly=True),
+                    field('pad-side', '默认铜层', library.PAD_SIDES[layer], readonly=True)]
+        if self.tool in PAD_TOOLS:
+            return pad_fields(self.draft_pad([0, 0]), True)
+        if self.selected and self.selected[0] == 'pad':
+            return pad_fields(self.item(*self.selected), False)
         if self.tool in ('route', 'via'):
             settings = [field('routeWidth', '走线宽度 (mm)', self.route_width or '', placeholder='留空：按网络类')] if self.tool == 'route' else []
             return settings + [field('routeLayer', '当前铜层', self.active_layer, self.copper),
@@ -1754,9 +2501,29 @@ class Workbench(QObject):
             elif self.tool == 'keepout':
                 settings.extend(keepout_fields(self.keepout_layers, self.keepout_blocks))
             return settings
+        if self.tool in self.marker_options:
+            draft = self.marker_options[self.tool]
+            fields = [field('markerName', '名称', draft['name']), field('markerRotation', '角度', draft['rotation'], ('0', '90', '180', '270'))]
+            if self.tool == 'power':
+                fields.insert(0, field('powerStyle', '样式', network_marks.POWER_STYLES[draft['style']][0],
+                                       [style[0] for style in network_marks.POWER_STYLES.values()]))
+            return fields
+        if self.tool == 'wire':
+            return [field('wireDraftName', '导线名称', self.wire_name, placeholder='留空自动分配（Tab 设置）')]
+        if self.tool == 'short':
+            return [field('shortRotation', '角度', self.short_rotation, ('0', '90', '180', '270'))]
         if self.tool == 'part':
             symbol = self.catalog.symbols[self.symbol_key]
             return [field('librarySymbol', '符号', symbol.name, readonly=True), field('rotation', '角度', self.place_rotation, ('0', '90', '180', '270'))]
+        if self.tool == 'schematic-testpoint':
+            symbol = self.catalog.symbols[schematic.PROBE_SYMBOL]
+            return [field('librarySymbol', '符号', symbol.name, readonly=True), field('probeFootprint', '封装', symbol.footprint, readonly=True),
+                    field('rotation', '角度', self.probe_rotation, ('0', '90', '180', '270'))]
+        if self.tool == 'part-shield':
+            return [field('shieldBOM', '加入 BOM', '是' if self.shield_options['in_bom'] else '否', readonly=True),
+                    field('shieldPCB', '转到 PCB', '是' if self.shield_options['to_pcb'] else '否', readonly=True)]
+        if self.tool == 'mask':
+            return []
         if len(self.selection) > 1:
             counts = defaultdict(int)
             for kind, _ in self.selection:
@@ -1769,8 +2536,8 @@ class Workbench(QObject):
                     choices = self._batch_choices(kind, key, items)
                     if key == 'footprint' and not choices:
                         continue
-                    current = items[0][key]
-                    mixed = any(item[key] != current for item in items[1:])
+                    current = search.stored_property(items[0], key)
+                    mixed = any(search.stored_property(item, key) != current for item in items[1:])
                     value = '' if mixed else choices.get(search.display(current), search.display(current))
                     label = search.FIELDS[key] + (' (mm)' if self.view == 'pcb' and key in ('width', 'size', 'diameter', 'drill') else '')
                     batch.append(field('batch-' + key, label, value, choices.values(), placeholder='多种值' if mixed else ''))
@@ -1806,7 +2573,12 @@ class Workbench(QObject):
         fields = []
         if kind == 'part':
             fields.extend((field('ref', '位号', references.display(item)), field('value', '数值 / 型号', item['value']),
-                           field('footprint', '封装', item['footprint'], self.catalog.choices[item['symbol']])))
+                           field('footprint', '封装', item['footprint'], self.catalog.choices[item['symbol']]),
+                           field('in_bom', '加入 BOM', '是' if item.get('in_bom', True) else '否', ('是', '否')),
+                           field('to_pcb', '转到 PCB', '是' if item.get('to_pcb', True) else '否', ('是', '否'))))
+            if item['symbol'] == schematic.PROBE_SYMBOL:
+                net = self.net_membership[self.sheet_id]['pin'].get(identity + '.1')
+                fields.append(field('net', '网络', net or '—', readonly=True))
         elif kind == 'placement':
             part = self.parts_by_uid.get(item[references.UID])
             symbol = item.get('symbol') or (part['symbol'] if part else '')
@@ -1820,6 +2592,13 @@ class Workbench(QObject):
                 fields.append(field('sourceReference', '原理图位号', references.display(part), readonly=True))
         elif kind == 'label':
             fields.append(field('name', '网络名', item['name']))
+        elif kind in ('power', 'diffmarker'):
+            fields.append(field('name', '名称', item['name']))
+            if kind == 'power':
+                fields.append(field('powerStyle', '样式', network_marks.POWER_STYLES[item['style']][0],
+                                    [style[0] for style in network_marks.POWER_STYLES.values()]))
+            net = self.net_membership[self.sheet_id][kind].get(identity)
+            fields.append(field('net', '全局网络名', net or '—', readonly=True))
         elif kind == 'connector':
             return connector_fields(item['name'], item['direction'], item['rotation'])
         elif kind == 'port':
@@ -1836,6 +2615,13 @@ class Workbench(QObject):
             fields.extend((field('child', '子图页', child['name'], readonly=True), field('ports', '引脚数', len(child['ports']), readonly=True)))
         elif kind == 'noconnect':
             return [field('pin', '引脚', identity, readonly=True)]
+        elif kind == 'mask':
+            (left, top), (right, bottom) = item['points']
+            return [field('maskEnabled', '屏蔽', '是' if item['enabled'] else '否', ('是', '否')),
+                    field('maskId', 'ID', identity, readonly=True), field('maskWidth', '宽度', round(right - left, 6)),
+                    field('maskHeight', '高度', round(bottom - top, 6)), field('maskStroke', '线宽', item['width']),
+                    field('maskStyle', '线型', schematic_graphics.STYLES[item['style']], schematic_graphics.STYLES.values()),
+                    field('maskColor', '描边颜色', item['color']), field('maskFill', '填充颜色', item['fill'] or '', placeholder='留空无填充')]
         elif kind == 'graphic':
             fields = graphic_fields(item['type'], item)
             first = item['points'][0]
@@ -1845,6 +2631,9 @@ class Workbench(QObject):
                 fields.extend((field('graphicSizeX', '宽度', round(right - left, 6)), field('graphicSizeY', '高度', round(bottom - top, 6))))
             elif item['type'] == 'circle':
                 fields.append(field('graphicRadius', '半径', round(dist(*item['points']), 6)))
+            if item['type'] == 'rect':
+                fields.extend((field('graphicCorner', '圆角半径', item.get('corner_radius', 0)),
+                               field('graphicRotation', '方向', item.get('rotation', 0), ('0', '90'))))
             return fields
         elif kind == 'text':
             fields.extend((field('text', '内容', item['text']), field('size', '字高', item['size'])))
@@ -1866,7 +2655,16 @@ class Workbench(QObject):
                                field('viaEnd', '终止铜层', end, self.copper[self.copper.index(start) + 1:])))
                 fields.extend((field('diameter', '外径 (mm)', item['diameter']), field('drill', '孔径 (mm)', item['drill'])))
         elif kind == 'wire':
+            membership = self.net_membership[self.sheet_id]
+            names = self.wire_data['wire_names'][self.sheet_id].get(identity)
+            fields.append(field('wireNetNames', '网络名称', '已屏蔽', readonly=True) if names is None else
+                          field('wireNetNames', '网络名称', '、'.join(names), readonly=True) if len(names) > 1 else
+                          field('wireName', '名称', names[0] if names else '', placeholder='自动分配'))
+            fields.append(field('net', '全局网络名', membership['wire'].get(identity) or '—', readonly=True))
             fields.append(field('vertices', '路径顶点', len(item['points']), readonly=True))
+        elif kind == 'short':
+            name = self.net_membership[self.sheet_id]['short'].get(identity)
+            fields.append(field('net', '合并后的网络', name or '—', readonly=True))
         if 'at' in item:
             unit = ' (mm)' if self.view == 'pcb' else ''
             fields.extend((field('x', 'X' + unit, item['at'][0]), field('y', 'Y' + unit, item['at'][1])))
@@ -1875,6 +2673,8 @@ class Workbench(QObject):
         return fields
 
     def _batch_choices(self, kind, key, items):
+        if key in search.BOOLEANS:
+            return {'true': '是', 'false': '否'}
         if key == 'rotation':
             return {str(value): str(value) for value in (0, 90, 180, 270)}
         if key == 'side':
@@ -1892,9 +2692,98 @@ class Workbench(QObject):
             return {key: key for key in sorted(choices)}
         return {}
 
+    def layer_pad(self):
+        if self.view == 'pcb' and self.tool not in (*PAD_TOOLS, DRAW_OUTLINE) and self.selected and self.selected[0] == 'pad':
+            return self.item(*self.selected)
+        return None
+
+    @Property('QVariantMap', notify=selectionChanged)
+    def padLayerTable(self):
+        pad = self.layer_pad()
+        model = library.pad_layer_table(pad, self.copper, self.active_layer)
+        return {**model, 'target': pad['id']} if model else {}
+
+    @Slot(str, str)
+    def previewPadLayer(self, target, layer):
+        if (pad := self.layer_pad()) and pad['id'] == target and 'layer_shapes' in pad and layer in self.copper:
+            self.setLayer(layer)
+
+    @Slot(str, str, str, str, result=bool)
+    def editPadLayer(self, target, layer, key, text):
+        pad = self.layer_pad()
+        if not pad or pad['id'] != target:
+            return False
+        try:
+            changes = library.edit_pad_layer(pad, self.copper, layer, key, text)
+        except (project.ProjectError, ValueError) as error:
+            self._announce(str(error) if isinstance(error, project.ProjectError) else '请输入有效的尺寸或圆角', True)
+            return False
+        if changes and not self.commit([{'op': 'pad.update', 'id': target, **changes}], '已更新焊盘尺寸'):
+            return False
+        self.previewPadLayer(target, layer)
+        return True
+
+    def edit_pad(self, key, text):
+        placing = self.tool in PAD_TOOLS
+        if not placing and not (self.selected and self.selected[0] == 'pad'):
+            return False
+        old = {'id': 'Draft', 'net': None, **self.draft_pad([0, 0])} if placing else self.item(*self.selected)
+        probe = old.get('testpoint', False)
+        if key == 'net':
+            if placing:
+                value = text[len(NET_PREFIX):] if text.startswith(NET_PREFIX) else None if text == NO_NET else AUTO_SELECTION
+                if value not in (AUTO_SELECTION, None, *self.pcb_nets()):
+                    raise project.ProjectError(f'PCB 找不到网络 {value}')
+                if probe:
+                    self.testpoint_net = value
+                else:
+                    self.pad_net = value
+                self.selectionChanged.emit()
+                return True
+            value = text.removeprefix(NET_PREFIX) if text.startswith(NET_PREFIX) else None
+            if value == old['net']:
+                return True
+            changes = {'net': value}
+        elif key in ('x', 'y'):
+            at = list(old['at'])
+            at[key == 'y'] = float(text)
+            changes = {'at': at}
+        elif key == 'connection':
+            changes = {'connection': next((code for code, label in project.PAD_CONNECTIONS.items() if label == text), text)}
+        elif key == 'locked' and not placing and text in ('否', '是'):
+            changes = {'locked': text == '是'}
+        else:
+            if key in ('side', 'shape'):
+                choices = library.PAD_LAYERS if key == 'side' else library.BASIC_PAD_SHAPES
+                text = next((code for code, label in choices.items() if label == text), text)
+            item = library.edit_pad_geometry(old, key, text)
+            changes = {field: item.get(field, library.PAD_EXTRA_DEFAULTS.get(field))
+                       for field in (*library.PAD_GEOMETRY, *library.PAD_EXTRAS) if item.get(field) != old.get(field)}
+            if probe:
+                changes.pop('slot', None)
+        if placing:
+            item = project.normalize_pad({**old, **changes})
+            options = {field: value for field, value in item.items() if field not in ('id', 'at', 'net', 'testpoint')}
+            if probe:
+                if key != 'number' and 'number' not in self.testpoint_options:
+                    options.pop('number', None)
+                self.testpoint_options = options
+            else:
+                self.pad_options = options
+            self.settingsChanged.emit()
+            self.selectionChanged.emit()
+            return True
+        entity = 'testpoint' if probe else 'pad'
+        if not self.commit([{'op': f'{entity}.update', 'id': old['id'], **changes}], '已更新测试点' if probe else '已更新焊盘'):
+            return False
+        self.reveal_pad(self.item('pad', old['id']))
+        return True
+
     @Slot(str, str, result=bool)
     def editField(self, key, text):
         try:
+            if key.startswith('pad-'):
+                return self.edit_pad(key.removeprefix('pad-'), text)
             if key.startswith('batch-'):
                 if len(self.selection) < 2 or len({kind for kind, _ in self.selection}) != 1:
                     return False
@@ -1907,6 +2796,13 @@ class Workbench(QObject):
                 return self.commit([operation], f'已修改 {len(self.selection)} 个对象的{search.FIELDS.get(key, "属性")}')
             if key.startswith('graphic'):
                 return self.edit_graphic(key, text)
+            if key.startswith('mask'):
+                return self.edit_mask(key, text)
+            if self.tool == 'schematic-testpoint' and key == 'rotation':
+                self.probe_rotation = project.angle(int(text))
+                self.settingsChanged.emit()
+                self.selectionChanged.emit()
+                return True
             if key == 'projectName':
                 return self.commit([{'op': 'project.rename', 'name': text}], '已重命名工程')
             if key == 'sheetName':
@@ -1942,6 +2838,32 @@ class Workbench(QObject):
                     self.connector_direction = self._direction(text)
                 else:
                     self.connector_rotation = project.angle(int(text))
+                self.selectionChanged.emit()
+                return True
+            if self.tool == 'short' and key == 'shortRotation':
+                self.short_rotation = project.angle(int(text))
+                self.settingsChanged.emit()
+                self.selectionChanged.emit()
+                return True
+            if key == 'wireDraftName' or key == 'wireName' and self.selected and self.selected[0] == 'wire':
+                error = self.saveWireName('' if key == 'wireDraftName' else self.selected[1], text)
+                if error:
+                    self._announce(error, True)
+                return not error
+            if key == 'powerStyle':
+                style = project.lookup(text, {label: key for key, (label, _) in network_marks.POWER_STYLES.items()}, '电源标识样式')
+                if self.tool == 'power':
+                    self.setPowerStyle(style)
+                    return True
+                if self.selected and self.selected[0] == 'power':
+                    return self.commit([{'op': 'power.update', 'id': self.selected[1], 'style': style}], '已更新网络标识样式')
+            if self.tool in self.marker_options and key in ('markerName', 'markerRotation'):
+                draft = self.marker_options[self.tool]
+                if key == 'markerName':
+                    draft['name'] = project.label_name(text) if self.tool == 'power' else network_marks.caption(text)
+                else:
+                    draft['rotation'] = project.angle(int(text))
+                self.settingsChanged.emit()
                 self.selectionChanged.emit()
                 return True
             if self.tool == 'text' and key in ('text', 'size', 'rotation'):
@@ -2056,13 +2978,17 @@ class Workbench(QObject):
                 return True
             if kind == 'placement' and key in references.COMPONENT_FIELDS:
                 return self.commit([{'op': 'pcb.component.update', 'ref': identity, key: text}], f'已修改 {identity} 的 PCB 器件属性')
+            if kind == 'part' and key in schematic_masks.PART_FIELDS:
+                value = project.lookup(text, {'是': True, '否': False}, '屏蔽规则')
+                return self.commit([{'op': 'part.update', 'ref': identity, key: value}], '已更新元件屏蔽规则')
             if kind in ('track', 'via') and key == 'net' and self.item(kind, identity)['net'] == text:
                 return True
             if kind in SHAPE_TOOLS or (kind == 'silkshape' and key.startswith('shape')):
                 return self.edit_profile(key, float(text))
             action = {'part': 'part.update', 'placement': 'pcb.place', 'label': 'label.update', 'connector': 'connector.update',
                       'port': 'port.update', 'bus': 'bus.update', 'busentry': 'busentry.update', 'block': 'block.update',
-                      'text': 'text.update', 'track': 'track.update', 'via': 'via.update',
+                      'text': 'text.update', 'track': 'track.update', 'via': 'via.update', 'short': 'short.update',
+                      'power': 'power.update', 'diffmarker': 'diffmarker.update',
                       **{tool: tool + '.update' for tool in SILK_TOOLS}}.get(kind)
             if action is None:
                 return False
@@ -2095,6 +3021,28 @@ class Workbench(QObject):
     def _direction(label):
         return project.lookup(label, {name: key for key, name in schematic.CONNECTOR_DIRECTIONS.items()}, '跨页标识样式')
 
+    def edit_mask(self, key, text):
+        if not (region := self.maskInfo):
+            return False
+        identity = region['id']
+        if key in ('maskWidth', 'maskHeight'):
+            first, last = map(list, self.item('mask', identity)['points'])
+            axis = int(key == 'maskHeight')
+            last[axis] = first[axis] + project.number(float(text), '屏蔽区域尺寸', 1, 200000)
+            field, value = 'points', [first, last]
+        elif key == 'maskEnabled':
+            field, value = 'enabled', project.lookup(text, {'是': True, '否': False}, '屏蔽状态')
+        elif key == 'maskStroke':
+            field, value = 'width', float(text)
+        elif key == 'maskStyle':
+            field, value = 'style', project.lookup(text, {label: name for name, label in schematic_graphics.STYLES.items()}, '线型')
+        elif key in ('maskColor', 'maskFill'):
+            field = 'color' if key == 'maskColor' else 'fill'
+            value = text.strip() or (None if field == 'fill' else '')
+        else:
+            return False
+        return self.commit([{'op': 'mask.update', 'id': identity, field: value}], '已更新屏蔽区域')
+
     def edit_graphic(self, key, text):
         item = self.item(*self.selected) if self.selected and self.selected[0] == 'graphic' else None
         if key == 'graphicWidth':
@@ -2106,6 +3054,8 @@ class Workbench(QObject):
             value = project.lookup(text, {name: kind for kind, name in schematic_graphics.STYLES.items()}, '线型')
         elif key == 'graphicFill':
             field, value = 'fill', schematic_graphics.color(text.strip()) if text.strip() else None
+        elif item and item['type'] == 'rect' and key in ('graphicCorner', 'graphicRotation'):
+            field, value = ('corner_radius', float(text)) if key == 'graphicCorner' else ('rotation', int(text))
         elif item and key in ('graphicX', 'graphicY'):
             axis = int(key == 'graphicY')
             delta = [0, 0]
@@ -2182,6 +3132,8 @@ class Workbench(QObject):
     def _enter_view(self):
         self.tool, self.selection, self.selection_mode = 'select', (), 'rect'
         self.paste_data = self.image_draft = self.transfer_data = None
+        self.module_draft = self.module_layout_draft = None
+        self.module_layout_feedback = None
         if all(net['name'] != self.highlighted_net for net in self.view_nets()):
             self.highlighted_net = ''
         self.settingsChanged.emit()
@@ -2191,15 +3143,19 @@ class Workbench(QObject):
 
     @Slot(str)
     def setTool(self, tool):
-        if tool not in VIEW_TOOLS[self.view] or tool == self.tool:
+        if tool not in VIEW_TOOLS[self.view] or tool == self.tool or (tool == EDIT_OUTLINE and self.outline_record() is None):
             return
-        if tool not in ('select', 'pan', 'array', 'region', 'transfer'):
+        if tool not in ('select', 'pan', 'array', 'region', 'transfer', 'padpick', EDIT_OUTLINE):
             self.selection = ()
         if tool != 'paste':
             self.paste_data = None
         cancelled_transfer = tool != 'transfer' and self.transfer_data is not None
         if tool != 'transfer':
             self.transfer_data = None
+        if tool != 'block':
+            self.module_draft = None
+        if tool != 'module-layout':
+            self.module_layout_draft = self.module_layout_feedback = None
         if tool != 'graphic-image':
             self.image_draft = None
         self.selection_mode = 'rect'
@@ -2274,13 +3230,14 @@ class Workbench(QObject):
         self.setGridChoice((self.gridChoice + 1) % len(self.grid_options[self.view]))
 
     @Slot(str, result='QVariantMap')
-    def previewSync(self, target):
+    @Slot(str, bool, result='QVariantMap')
+    def previewSync(self, target, include_rules=False):
         self.refresh_disk()
         self._sync_preview = None
         try:
             if self.external:
                 raise project.ProjectError('磁盘工程已更新，请重新载入或另存为后再同步')
-            report = exchange.Transfer(self.doc, target, self.catalog).report()
+            report = exchange.Transfer(self.doc, target, self.catalog, include_rules=include_rules).report()
         except project.ProjectError as error:
             return {'rows': [], 'count': 0, 'warnings': 0, 'blocked': True, 'error': str(error)}
         self._sync_preview = self.doc, report
@@ -2305,6 +3262,7 @@ class Workbench(QObject):
         operation = {'op': 'sync.apply', 'target': target, 'preview': report['preview'], 'changes': changes}
         if target == 'pcb':
             operation['update_track_nets'] = update_tracks
+            operation['include_rules'] = report['include_rules']
         old = self.doc
         old_items = self.places_by_uid if target == 'pcb' else self.parts_by_uid
         selected = self.selection
@@ -2376,16 +3334,27 @@ class Workbench(QObject):
 
     @Slot()
     def rotate(self):
-        if self.tool == 'part':
+        if self.tool == 'schematic-testpoint':
+            self.editField('rotation', str((self.probe_rotation + 90) % 360))
+        elif self.tool == 'part':
             self.place_rotation = (self.place_rotation + 90) % 360
             self.settingsChanged.emit()
             self.selectionChanged.emit()
         elif self.tool in ('connector', 'port', 'text'):
             current = {'connector': self.connector_rotation, 'port': self.port_options['rotation'], 'text': self.text_rotation}[self.tool]
             self.editField('rotation', str((current + 90) % 360))
+        elif self.tool == 'short':
+            self.editField('shortRotation', str((self.short_rotation + 90) % 360))
+        elif self.tool in self.marker_options:
+            self.editField('markerRotation', str((self.marker_options[self.tool]['rotation'] + 90) % 360))
         elif self.tool == 'silktext':
             self.editField('rotation', str((self.silk_rotation + 90) % 360))
-        elif self.selected and self.selected[0] in ('part', 'placement', 'connector', 'port', 'text', 'silktext'):
+        elif self.tool in PAD_TOOLS or (self.selected and self.selected[0] == 'pad'):
+            item = self.draft_pad([0, 0]) if self.tool in PAD_TOOLS else self.item(*self.selected)
+            self.editField('pad-rotation', str((item.get('rotation', 0) + 90) % 360))
+        elif (graphic := self.signal_graphic()) is not None and graphic['type'] == 'rect':
+            self.editField('graphicRotation', '0' if graphic.get('rotation') else '90')
+        elif self.selected and self.selected[0] in ('part', 'placement', 'connector', 'port', 'text', 'silktext', 'short', *self.marker_options):
             self.editField('rotation', str((self.item(*self.selected)['rotation'] + 90) % 360))
 
     @Slot(result=bool)
@@ -2400,6 +3369,8 @@ class Workbench(QObject):
             self.shown_layers[board.component_layer(item)] = True
             self.shown_layers[board.component_layer(item, 'SilkS')] = True
             self.settingsChanged.emit()
+        elif kind == 'pad':
+            self.reveal_pad(item)
         else:
             self.setLayer(item['layer'])
         return True
@@ -2407,7 +3378,7 @@ class Workbench(QObject):
     @Slot()
     def remove(self):
         if self.canRemove:
-            keys = [key for key in self.selection if key[0] != 'outline']
+            keys = [key for key in self.selection if self.removable_object(key)]
             return self.commit([self.selection_operation('remove', objects=keys)], f'已删除 {len(keys)} 个对象')
 
     @Slot()
@@ -2467,7 +3438,7 @@ class Workbench(QObject):
             elif kind == 'keepout' and item['layers'] != 'all':
                 for layer in item['layers']:
                     self.shown_layers[layer] = True
-        elif kind in ('wire', *schematic.MARK_COLLECTIONS, 'noconnect'):
+        elif kind in ('wire', *schematic.ANCHOR_COLLECTIONS, 'noconnect'):
             pins = self.schematic_pins(section)
             if kind == 'wire':
                 points = schematic.wire_points(pins, item)
@@ -2477,6 +3448,13 @@ class Workbench(QObject):
                 points = [schematic.anchor_at(pins, item['anchor'])]
         elif kind in ('bus', 'graphic'):
             points = item['points']
+        elif kind == 'mask':
+            points = schematic_masks.drawn_points(item)
+        elif kind == 'short':
+            points = wire_markers.terminals(item)
+        elif kind == 'table':
+            bounds = schematic_table.bounds(item)
+            points = [bounds[:2], bounds[2:]]
         elif kind == 'busentry':
             points = [item['at'], item['anchor']]
         elif kind == 'block':
@@ -2501,6 +3479,8 @@ class Workbench(QObject):
                 self.shown_layers['Pads'] = True
                 for layer in board.via_layers(item, self.copper):
                     self.shown_layers[layer] = True
+            elif kind == 'pad':
+                self.reveal_pad(item)
         self.select((kind, identity))
         self.settingsChanged.emit()
         self._center_points(points)
@@ -2530,20 +3510,21 @@ class Workbench(QObject):
             points = [pins[tuple(pin)] for pin in net['pins'] if tuple(pin) in pins]
             memberships = self.net_membership[self.sheet_id]
             for wire in section['wires']:
-                if memberships['wire'][wire['id']] == name:
+                if memberships['wire'].get(wire['id']) == name:
                     points.extend(schematic.wire_points(pins, wire))
-            for kind, collection in schematic.MARK_COLLECTIONS.items():
+            for kind, collection in schematic.ANCHOR_COLLECTIONS.items():
                 points.extend(schematic.anchor_at(pins, mark['anchor']) for mark in section[collection]
-                              if memberships[kind][mark['id']] == name)
-            points.extend(mark['anchor'] for mark in section['bus_entries'] if memberships['busentry'][mark['id']] == name)
+                              if memberships[kind].get(mark['id']) == name)
+            points.extend(mark['anchor'] for mark in section['bus_entries'] if memberships['busentry'].get(mark['id']) == name)
+            points.extend(item['at'] for item in section['shorts'] if memberships['short'].get(item['id']) == name)
         else:
-            pads = board.pad_positions(section, catalog=self.catalog)
-            points = [pads[tuple(pin)][0] for pin in net['pins'] if tuple(pin) in pads]
+            points = [at for at, _, target_net in board.pad_targets(section, self.catalog).values() if target_net == name]
+            count = len(points)
             points.extend(point for track in section['tracks'] if track['net'] == name for point in track['points'])
             points.extend(via['at'] for via in section['vias'] if via['net'] == name)
         if points:
             self._center_points(points)
-        self._announce(f"网络 {name} · {len(net['pins'])} 引脚")
+        self._announce(f"网络 {name} · {len(net['pins'])} 引脚" if self.view == 'schematic' else f'网络 {name} · {count} 焊盘')
 
     def _center_points(self, points):
         x_values, y_values = zip(*points)
@@ -2578,13 +3559,13 @@ class Workbench(QObject):
 
     @Slot(bool)
     def newProject(self, demo=False):
-        self._replace(led_demo() if demo else project.blank())
+        self._replace(led_demo() if demo else project.blank(wire_mode='strict'))
         self._announce('已载入 LED 示例' if demo else '已新建工程')
 
     @Slot(str, result=bool)
     def createProject(self, name):
         try:
-            document = project.blank(name)
+            document = project.blank(name, wire_mode='strict')
         except project.ProjectError as error:
             self._announce(str(error), True)
             return False
@@ -2711,6 +3692,36 @@ class Workbench(QObject):
         except (OSError, project.ProjectError) as error:
             self._announce(f'导出失败：{error}', True)
             return False
+
+    @Slot(result=QUrl)
+    def testpointReportFolder(self):
+        if self.path:
+            return QUrl.fromLocalFile(str(self.path.parent))
+        directory = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+        return QUrl.fromLocalFile(directory if directory and Path(directory).is_dir() else str(Path.home()))
+
+    @Slot(QUrl, result=str)
+    def localFolderName(self, folder):
+        return str(Path(folder.toLocalFile())) if folder.isLocalFile() else ''
+
+    @Slot(QUrl, str, str, bool, result='QVariantMap')
+    def exportTestpoints(self, folder, name, file_type, overwrite):
+        try:
+            if not folder.isLocalFile() or not Path(folder.toLocalFile()).is_dir():
+                raise project.ProjectError('请选择有效的本地文件夹')
+            if not name or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or Path(name).suffix != '.' + file_type:
+                raise project.ProjectError('报告文件名或后缀无效')
+            target = (Path(folder.toLocalFile()) / name).resolve()
+            if target == self.path:
+                raise project.ProjectError('导出目标不能是工程文件本身')
+            if target.exists() and not overwrite:
+                return {'exists': str(target)}
+            unit = self.displayUnit if self.displayUnit in placement.UNITS else 'mm'
+            rows = testpoints.write_report(self.doc['pcb'], target, file_type=file_type, unit=unit)
+            self._announce(f'已导出 {rows} 个测试点 · {target.name}')
+            return {'path': str(target)}
+        except (OSError, project.ProjectError) as error:
+            return {'error': str(error)}
 
     @Slot(str, QUrl, result=bool)
     @Slot(str, QUrl, 'QVariantList', result=bool)

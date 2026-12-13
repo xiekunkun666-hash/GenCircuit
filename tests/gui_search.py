@@ -26,15 +26,13 @@ def open_find(window):
 def choose_named(window, name, options, expected):
     choice = find_item(window, name)
     target = next(index for index, option in enumerate(options) if option['key'] == expected)
-    if choice.property('currentIndex') != target:
-        click_item(window, name)
-        highlighted = choice.property('highlightedIndex')
-        assert highlighted >= 0, (name, expected, highlighted)
-        distance = target - highlighted
-        for _ in range(abs(distance)):
-            key(window, Qt.Key.Key_Down if distance > 0 else Qt.Key.Key_Up)
-        assert choice.property('highlightedIndex') == target, (name, expected, choice.property('highlightedIndex'))
-        key(window, Qt.Key.Key_Return)
+    choice.forceActiveFocus()
+    assert choice.hasActiveFocus(), name
+    for _ in range(len(options)):
+        selected = choice.property('currentIndex')
+        if selected == target:
+            break
+        key(window, Qt.Key.Key_Down if target > selected else Qt.Key.Key_Up)
     assert find_item(window, name).property('currentValue') == expected
 
 

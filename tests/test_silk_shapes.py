@@ -119,10 +119,14 @@ class SilkShapeTests(unittest.TestCase):
         ])
         fragment = fragments.capture(old, 'pcb', [('silkline', 'SL1')])
         del fragment['objects']['silkshape']
+        del fragment['objects']['pad']
         accepted = project.apply(project.blank(), [{'op': 'selection.paste', 'fragment': fragment, 'offset': [0, 0]}])
         self.assertEqual(accepted['pcb']['silk_lines'], old['pcb']['silk_lines'])
         legacy = {**deepcopy(old), 'format': 10, 'revision': 3}
-        del legacy['pcb']['silk_shapes']
+        del legacy['schematic']['sheets'][0]['tables']
+        del legacy['schematic']['sheets'][0]['shorts']
+        for field in ('silk_shapes', *project.PCB_PAD_FIELDS):
+            del legacy['pcb'][field]
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'silk.gcp'
             payload = json.dumps(legacy).encode('utf-8')

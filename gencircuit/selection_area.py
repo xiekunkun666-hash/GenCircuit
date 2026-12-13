@@ -1,7 +1,7 @@
 from PySide6.QtCore import QPointF
 from PySide6.QtGui import QPainterPath, QTransform
 
-from . import board, fragments, library, paint, schematic, silk
+from . import board, fragments, library, paint, schematic, schematic_masks, schematic_table, silk
 from .geometry import transform
 
 
@@ -25,6 +25,15 @@ def line(points, width):
     return paint.stroke_area(paint.trace_path(points), width)
 
 
+def part_area(item, symbol, pins):
+    area = rect(symbol.body, item['at'], item['rotation'])
+    for pin in symbol.pins:
+        start = pins[item['ref'], pin.number]
+        end = transform(schematic_masks.pin_end(symbol, pin), item['at'], item['rotation'])
+        area.addPath(line((start, end), 1.5))
+    return area
+
+
 def sheet_areas(editor):
     sheet = editor.get_sheet()
     pins = editor.schematic_pins(sheet)
@@ -33,10 +42,7 @@ def sheet_areas(editor):
         if not editor.can_pick(kind):
             continue
         if kind == 'part':
-            symbol = editor.catalog.symbols[item['symbol']]
-            area = rect(symbol.body, item['at'], item['rotation'])
-            for pin in symbol.pins:
-                area.addPath(line((pins[identity, pin.number], transform(pin.end, item['at'], item['rotation'])), 1.5))
+            area = part_area(item, editor.catalog.symbols[item['symbol']], pins)
         elif kind == 'block':
             bounds, terminals = schematic.block_geometry(editor.pages[item['child']])
             area = rect(bounds, item['at'])
@@ -48,14 +54,22 @@ def sheet_areas(editor):
             area = line(item['points'], 3.6)
         elif kind == 'busentry':
             area = line((item['at'], item['anchor']), 1.9)
-        elif kind in schematic.MARK_COLLECTIONS:
+        elif kind in schematic.ANCHOR_COLLECTIONS:
             at = schematic.anchor_at(pins, item['anchor'])
             if kind == 'label':
                 area = rect((0, -23, max(20, paint.text_width(item['name'], 11.5, True) + 6), 2), at)
+            elif kind in ('power', 'diffmarker'):
+                area = paint.net_marker_area(kind, item, at)
             else:
                 area = rect(paint.connector_limits(item), at, item['rotation'])
         elif kind == 'text':
             area = rect(paint.annotation_limits(item), item['at'], item['rotation'])
+        elif kind == 'table':
+            area = rect(schematic_table.bounds(item))
+        elif kind == 'mask':
+            area = paint.mask_outline(item)
+        elif kind == 'short':
+            area = paint.short_area(item)
         elif kind == 'noconnect':
             area = dot(pins[item['ref'], item['pin']], 4.6)
         else:
@@ -80,11 +94,11 @@ def board_areas(editor, pixel):
                 area.addPath(rect(board.body_bounds(item, footprint)))
             if shown['Pads']:
                 for at, pad in board.placed_pads(item, footprint):
-                    if any(shown[layer] for layer in board.pad_layers(pad, editor.copper)):
+                    if (pad := board.visible_pad(pad, editor.copper, shown, editor.active_layer)) is not None:
                         area.addPath(paint.pad_path(at, pad))
         elif kind == 'pad':
-            pad = library.make_pad(item)
-            if not shown['Pads'] or not any(shown[layer] for layer in board.pad_layers(pad, editor.copper)):
+            pad = board.visible_pad(library.make_pad(item), editor.copper, shown, editor.active_layer)
+            if not shown['Pads'] or pad is None:
                 continue
             area = paint.pad_path(pad.at, pad)
         elif kind == 'via':

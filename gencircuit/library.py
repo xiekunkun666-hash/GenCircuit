@@ -1,7 +1,9 @@
 from dataclasses import dataclass, replace
 import re
 
-from . import schematic_graphics
+from shapely.geometry import Point
+
+from . import pad_outline, schematic_graphics
 from .geometry import transform
 from .validation import ProjectError, angle, array, identifier, lookup, mapping, number, point, title, unique
 
@@ -15,11 +17,16 @@ GRAPHIC_STYLE = ('color', 'style', 'fill')
 STROKE_RANGE = {'symbol': schematic_graphics.STROKE_RANGE, 'footprint': (0.01, 20)}
 SYMBOL_INK = '#ad342b'
 TERMINALS = {'symbol': 'pins', 'footprint': 'pads'}
-PAD_SHAPES = {'circle': '圆形', 'rect': '矩形', 'oval': '长圆形'}
+BASIC_PAD_SHAPES = {'circle': '圆形', 'rect': '矩形', 'oval': '长圆形'}
+PAD_SHAPES = {**BASIC_PAD_SHAPES, pad_outline.SHAPE: '异形焊盘'}
 PAD_SIDES = {'F.Cu': '顶层', 'B.Cu': '底层'}
 PAD_LAYERS = {**PAD_SIDES, 'all': '多层'}
-PAD_EXTRAS = ('rotation', 'corner', 'slot', 'mask', 'paste')
+PAD_STACK_LAYERS = ('F.Cu', *(f'In{index}.Cu' for index in range(1, 31)), 'B.Cu')
+PAD_EXTRA_DEFAULTS = {'rotation': 0, 'corner': 0, 'slot': 0, 'mask': None, 'paste': None}
+PAD_EXTRAS = (*PAD_EXTRA_DEFAULTS, 'outline', 'locked', 'layer_shapes')
 PAD_GEOMETRY = ('number', 'at', 'size', 'drill', 'shape', 'side')
+PAD_DIMENSIONS = ('shape', 'size', 'corner')
+PAD_LOCKED_FIELDS = ('at', 'size', 'shape', 'drill', 'side', 'corner', 'rotation', 'slot', 'outline', 'layer_shapes')
 PIN_TYPES = {'passive': '无源', 'input': '输入', 'output': '输出', 'bidirectional': '双向',
              'power_in': '电源输入', 'power_out': '电源输出', 'open_drain': '开漏', 'no_connect': '不可连接'}
 TERMINAL_ID = re.compile(r'[A-Za-z0-9_-]{1,24}\Z')
@@ -75,6 +82,10 @@ class Pad:
     slot: float = 0
     mask: float | None = None
     paste: float | None = None
+    testpoint: bool = False
+    outline: tuple = ()
+    layer_shapes: dict | None = None
+    layers_reversed: bool = False
 
     @property
     def size(self):
@@ -84,20 +95,43 @@ class Pad:
     def layers(self):
         return tuple(PAD_SIDES) if self.drill else (self.side,)
 
+    def at_layer(self, layer, stack):
+        if self.layer_shapes is None:
+            return self
+        if self.layers_reversed:
+            layer = stack[-1 - stack.index(layer)]
+        profile = self.layer_shapes.get(layer)
+        if profile is None:
+            return replace(self, layer_shapes=None, layers_reversed=False)
+        shape, width, height, corner = profile
+        return replace(self, shape=shape, diameter=width, height=height, corner=corner,
+                       layer_shapes=None, layers_reversed=False)
+
     def oriented(self, rotation, mirrored=False):
-        return replace(self, rotation=(rotation + (-self.rotation if mirrored else self.rotation)) % 360)
+        heading = (rotation + (-self.rotation if mirrored else self.rotation)) % 360
+        if self.outline:
+            return replace(self, rotation=heading,
+                           outline=tuple((-at_x, at_y) for at_x, at_y in self.outline) if mirrored else self.outline)
+        if self.layer_shapes is not None:
+            return replace(self, rotation=heading, layers_reversed=self.layers_reversed != mirrored)
+        if not self.slot and heading % 90 == 0:
+            width, height = (self.height, self.diameter) if heading % 180 and self.height is not None else (self.diameter, self.height)
+            return replace(self, diameter=width, height=height, rotation=0)
+        return replace(self, rotation=heading)
 
     @property
     def radius(self):
-        return min(self.size) * (self.corner / 100 if self.shape == 'rect' else 0.5)
+        return 0 if self.outline else min(self.size) * (self.corner / 100 if self.shape == 'rect' else 0.5)
 
     def core_points(self, at):
+        if self.outline:
+            precision = None if self.rotation % 90 else 6
+            return tuple(transform(vertex, at, self.rotation, precision=precision) for vertex in self.outline)
         radius = self.radius
         half_x, half_y = (max(0, span / 2 - radius) for span in self.size)
         diagonal = ((-half_x, -half_y), (half_x, half_y))
         local = ((-half_x, -half_y), (half_x, -half_y), (half_x, half_y), (-half_x, half_y)) if min(half_x, half_y) >= 0.000001 else diagonal
-        corners = tuple(dict.fromkeys(transform(item, at, self.rotation) for item in local))
-        return corners if len(corners) != 3 else (corners[0], corners[2])
+        return tuple(transform(item, at, self.rotation) for item in local)
 
     def drill_points(self, at):
         half_length = max(0, (self.slot - self.drill) / 2)
@@ -164,7 +198,7 @@ SYMBOLS = {
         Pin('1', 'GND', (-80, 30)), Pin('2', 'TRIG', (-80, -30)), Pin('3', 'OUT', (80, -10)), Pin('4', 'RST', (-80, -10)),
         Pin('5', 'CTRL', (-80, 10)), Pin('6', 'THR', (80, 10)), Pin('7', 'DIS', (80, 30)), Pin('8', 'VCC', (80, -30)),
     ), (-60, -46, 60, 46)),
-    'testpoint': Symbol('测试点', '其他', 'TP', 'TP', 'TP_1.8', (Pin('1', '1', (0, 20)),), (-6, -6, 6, 6)),
+    'testpoint': Symbol('测试点', '其他', 'TP', 'TP', 'TP_1.8', (Pin('1', '1', (0, 20)),), (0, -12, 37, 18)),
 }
 
 FOOTPRINT_CHOICES = {
@@ -224,8 +258,12 @@ def make_symbol(item):
 
 
 def make_pad(item):
+    layers = item.get('layer_shapes')
     return Pad(item['number'], tuple(item['at']), item['size'][0], item['drill'], item['shape'], item['size'][1], item['side'],
-               **{key: item[key] for key in PAD_EXTRAS if key in item})
+               testpoint=item.get('testpoint', False), outline=tuple(map(tuple, item.get('outline', ()))),
+               layer_shapes=None if layers is None else {layer: (row['shape'], *row['size'], row.get('corner', 0))
+                                                        for layer, row in layers.items()},
+               **{key: item[key] for key in PAD_EXTRA_DEFAULTS if key in item})
 
 
 def make_footprint(item):
@@ -285,36 +323,87 @@ def validate_pin(item):
             'electrical': electrical}
 
 
+def pad_dimensions(fields):
+    shape = fields.get('shape', 'circle')
+    lookup(shape, BASIC_PAD_SHAPES, '焊盘形状')
+    size = [round(number(span, '焊盘尺寸', 0.1, 60), 6) for span in array(fields.get('size'), '焊盘尺寸', 2)]
+    if shape == 'circle' and size[0] != size[1]:
+        raise ProjectError('圆形焊盘的宽和高必须相同')
+    corner = round(number(fields.get('corner', 0), '圆角半径占短边 (%)', 0, 50), 6)
+    if corner and shape != 'rect':
+        raise ProjectError('只有矩形焊盘可设置圆角')
+    return {'shape': shape, 'size': size, **({'corner': corner} if corner else {})}
+
+
+def validate_pad_bore(size, drill, slot):
+    if drill and (drill < 0.05 or min(size) - drill < 0.02 - 1e-8):
+        raise ProjectError('焊盘孔径至少 0.05 mm，且须比焊盘的较短边小至少 0.02 mm')
+    if slot and (not drill or slot <= drill or size[0] - slot < 0.02 - 1e-8):
+        raise ProjectError('槽孔总长须大于孔宽，且比焊盘局部宽度小至少 0.02 mm')
+
+
+def pad_layer_name(layer):
+    return PAD_SIDES.get(layer) or f'内层 {layer[2:-3]}'
+
+
 def validate_pad(item):
-    mapping(item, '焊盘', ('number', 'at', 'size'), ('shape', 'drill', 'side', *PAD_EXTRAS))
-    size = [round(number(span, '焊盘尺寸', 0.1, 60), 6) for span in array(item['size'], '焊盘尺寸', 2)]
+    mapping(item, '焊盘', ('number', 'at'), ('size', 'shape', 'drill', 'side', *PAD_EXTRAS))
     shape, side = item.get('shape', 'circle'), item.get('side', 'F.Cu')
     lookup(shape, PAD_SHAPES, '焊盘形状')
     lookup(side, PAD_SIDES, '贴片焊盘铜层')
-    if shape == 'circle' and size[0] != size[1]:
-        raise ProjectError('圆形焊盘的宽和高必须相同')
     drill = round(number(item.get('drill', 0), '焊盘孔径', 0, 30), 6)
-    if drill and (drill < 0.05 or min(size) - drill < 0.02 - 1e-8):
-        raise ProjectError('焊盘孔径至少 0.05 mm，且须比焊盘的较短边小至少 0.02 mm')
-    result = {'number': validate_terminal_id(item['number']), 'at': point(item['at'], '焊盘坐标'), 'size': size,
-              'shape': shape, 'drill': drill, 'side': 'F.Cu' if drill else side}
-    rotation = round(number(item.get('rotation', 0), '焊盘角度', -360, 360), 6) % 360
-    corner = round(number(item.get('corner', 0), '圆角比例 (%)', 0, 50), 6)
     slot = round(number(item.get('slot', 0), '槽孔总长 (mm)', 0, 60), 6)
-    if corner and shape != 'rect':
-        raise ProjectError('只有矩形焊盘可设置圆角')
-    if slot and (not drill or slot <= drill or size[0] - slot < 0.02 - 1e-8):
-        raise ProjectError('槽孔总长须大于孔宽，且比焊盘局部宽度小至少 0.02 mm')
-    result.update({key: value for key, value in (('rotation', rotation), ('corner', corner), ('slot', slot)) if value})
+    layers = item.get('layer_shapes')
+    if layers is not None:
+        if not drill or shape == pad_outline.SHAPE:
+            raise ProjectError('只有圆形、矩形或长圆形的多层焊盘可设置分层尺寸')
+        normalized = {}
+        for layer, row in mapping(layers, '焊盘分层尺寸', (), PAD_STACK_LAYERS).items():
+            try:
+                dimensions = pad_dimensions(mapping(row, '分层尺寸', ('shape', 'size'), ('corner',)))
+                validate_pad_bore(dimensions['size'], drill, slot)
+            except ProjectError as error:
+                raise ProjectError(f'{pad_layer_name(layer)}：{error}') from error
+            normalized[layer] = dimensions
+        layers = normalized
+    result = {'number': validate_terminal_id(item['number']), 'at': point(item['at'], '焊盘坐标'),
+              'drill': drill, 'side': 'F.Cu' if drill else side}
+    if shape == pad_outline.SHAPE:
+        points, area, size = pad_outline.contour(item.get('outline'))
+        if not area.contains(Point(0, 0)):
+            raise ProjectError('焊盘中心必须位于异形轮廓内部')
+        if number(item.get('corner', 0), '焊盘圆角', 0, 50):
+            raise ProjectError('只有矩形焊盘可设置圆角')
+        validate_pad_bore(size, drill, slot)
+        if drill and pad_outline.drill_ring(area, drill, slot) < 0.01 - 1e-8:
+            raise ProjectError('异形焊盘的钻孔或槽孔须完全落在铜箔内，并留至少 0.01 mm 铜环')
+        result.update(shape=shape, size=size, outline=points)
+    else:
+        dimensions = layers.get('F.Cu') if layers is not None else None
+        if dimensions is None:
+            dimensions = pad_dimensions(item)
+            validate_pad_bore(dimensions['size'], drill, slot)
+        result.update(dimensions)
+        if layers is not None:
+            result['layer_shapes'] = layers
+    rotation = round(number(item.get('rotation', 0), '焊盘角度', -360, 360) % 360, 6) % 360
+    result.update({key: value for key, value in (('rotation', rotation), ('slot', slot)) if value})
     for key, label in (('mask', '阻焊扩展'), ('paste', '助焊扩展')):
         if item.get(key) is not None:
             result[key] = round(number(item[key], f'{label} (mm)', -30, 30), 6)
+    locked = item.get('locked', False)
+    if type(locked) is not bool:
+        raise ProjectError('焊盘锁定须为 true 或 false')
+    if locked:
+        result['locked'] = True
     return result
 
 
 def edit_pad_geometry(item, key, value):
     result = dict(item)
     if key in ('size-x', 'size-y'):
+        if item['shape'] == pad_outline.SHAPE:
+            raise ProjectError('异形焊盘的尺寸由轮廓决定，请编辑焊盘形状')
         result['size'] = list(item['size'])
         result['size'][key == 'size-y'] = float(value)
         if item['shape'] == 'circle':
@@ -323,23 +412,81 @@ def edit_pad_geometry(item, key, value):
         lookup(value, PAD_LAYERS, '焊盘层')
         if value == 'all':
             result['drill'] = item['drill'] or min(0.8, min(item['size']) * 0.6)
+            if not item['drill'] and item['shape'] == pad_outline.SHAPE:
+                _, area, _ = pad_outline.contour(item['outline'])
+                result['drill'] = max(0.05, min(result['drill'], pad_outline.drill_ring(area, 0) * 1.2))
         else:
             result.update(side=value, drill=0, slot=0)
+            result.pop('layer_shapes', None)
     elif key == 'shape':
+        lookup(value, BASIC_PAD_SHAPES, '焊盘形状')
         result['shape'] = value
         if value == 'circle':
             result['size'] = [item['size'][0]] * 2
         if value != 'rect':
             result.pop('corner', None)
-    elif key in PAD_EXTRAS or key == 'drill':
+    elif key in PAD_EXTRA_DEFAULTS or key == 'drill':
         result[key] = None if key in ('mask', 'paste') and not value.strip() else float(value)
         if key == 'drill' and not result[key]:
             result.pop('slot', None)
+            result.pop('layer_shapes', None)
     elif key == 'number':
         result[key] = value.strip()
+    elif key == 'locked':
+        result[key] = value == 'yes'
     else:
         raise ProjectError(f'未知的焊盘属性：{key}')
     return result
+
+
+def pad_layer_profiles(item, stack):
+    profiles = item.get('layer_shapes') or {}
+    top = {key: item[key] for key in PAD_DIMENSIONS if key in item}
+    return {**profiles, **{layer: dict(top) for layer in stack if layer not in profiles}}
+
+
+def has_pad_layer_table(item):
+    return bool(item and item['drill'] and item['shape'] in BASIC_PAD_SHAPES and not item.get('testpoint'))
+
+
+def pad_layer_table(item, stack, active):
+    if not has_pad_layer_table(item):
+        return {}
+    custom = 'layer_shapes' in item
+    profiles = pad_layer_profiles(item, stack) if custom else {'all': item}
+    order = (*stack, *(layer for layer in PAD_STACK_LAYERS if layer not in stack)) if custom else ('all',)
+    rows = [{'id': layer, 'name': '所有' if layer == 'all' else pad_layer_name(layer), 'removed': custom and layer not in stack,
+             'shape': row['shape'], 'width': f'{row["size"][0]:.9g}', 'height': f'{row["size"][1]:.9g}',
+             'corner': f'{2 * row.get("corner", 0):.9g}'} for layer in order if (row := profiles.get(layer)) is not None]
+    return {'custom': custom, 'locked': item.get('locked', False), 'active': active, 'rows': rows,
+            'shapes': [{'id': key, 'label': name} for key, name in BASIC_PAD_SHAPES.items()]}
+
+
+def edit_pad_layer(item, stack, layer, key, text):
+    if not has_pad_layer_table(item) or item.get('locked'):
+        raise ProjectError('请选择未锁定的多层焊盘')
+    custom = 'layer_shapes' in item
+    if key == 'mode':
+        lookup(text, {'common': False, 'custom': True}, '焊盘尺寸模式')
+        if custom == (text == 'custom'):
+            return {}
+        return {'layer_shapes': pad_layer_profiles(item, stack) if text == 'custom' else None}
+    if key not in ('shape', 'size-x', 'size-y', 'corner'):
+        raise ProjectError('未知的焊盘尺寸属性')
+    if (custom and layer not in stack) or (not custom and layer != 'all'):
+        raise ProjectError('该行不在当前焊盘尺寸表中')
+    profiles = pad_layer_profiles(item, stack) if custom else None
+    source = profiles[layer] if custom else item
+    if key == 'corner':
+        ratio = number(float(text), '圆角比例 (%)', 0, 100)
+        if ratio != int(ratio):
+            raise ProjectError('圆角比例须为 0 到 100 的整数')
+        text = str(ratio / 2)
+    edited = edit_pad_geometry(source, key, text)
+    changes = {field: edited.get(field, 0) for field in PAD_DIMENSIONS}
+    if custom:
+        return {'layer_shapes': {**profiles, layer: changes}}
+    return changes
 
 
 def validate_graphic(item, index, kind):

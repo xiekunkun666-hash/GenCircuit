@@ -8,7 +8,7 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 
 from . import board, library, pours, profile, silk
-from .fabrication import drill_spans, legend_primitives, pad_opening
+from .fabrication import drill_spans, legend_primitives, pad_opening, shaped_openings, surface_pads
 from .storage import atomic_write
 from .validation import ProjectError
 
@@ -91,8 +91,10 @@ def make_board(layout, catalog=library.BUILTIN, fills=None):
     def surface(index, silk_layer):
         substrate, copper = conductor(index)
         openings = []
-        for at, pad in pads:
-            if layers[index] in pad.layers and (opening := pad_opening(pad, 'mask')) is not None:
+        for at, pad in surface_pads(pads, layers[index], layers):
+            if pad.outline:
+                openings.extend(shaped_openings(at, pad, 'mask'))
+            elif (opening := pad_opening(pad, 'mask')) is not None:
                 openings.append(pours.copper_area(board.pad_shape(at, opening)))
         clearance = union_all(openings).intersection(substrate)
         pads_exposed = copper.intersection(clearance)

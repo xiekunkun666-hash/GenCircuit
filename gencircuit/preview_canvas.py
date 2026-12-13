@@ -26,7 +26,6 @@ class BoardFace(QQuickPaintedItem):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setRenderTarget(QQuickPaintedItem.RenderTarget.FramebufferObject)
         self.setAntialiasing(True)
         self.setFillColor(QColor(0, 0, 0, 0))
         self._editor, self._board = None, None

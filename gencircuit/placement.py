@@ -37,8 +37,10 @@ def rows(project, unit='mm', mirror_bottom_x=False, mirror_bottom_rotation=False
     if unit not in UNITS:
         raise ProjectError('坐标单位只能是 mm 或 mil')
     layout = project['pcb']
+    stack = board.copper_layers(layout)
     placements = layout['placements']
-    parts = {part['ref']: part for part in schematic.all_parts(project['schematic'])}
+    catalog = library.Catalog(project['library'])
+    parts = {part['ref']: part for part in schematic.active_parts(project['schematic'], catalog, purpose='to_pcb')}
     if not references.synchronized(parts.values(), placements):
         raise ProjectError('原理图与 PCB 的元件不一致，请先更新 PCB 或回传原理图，再导出坐标')
     references.require_assigned(parts.values())
@@ -46,7 +48,6 @@ def rows(project, unit='mm', mirror_bottom_x=False, mirror_bottom_rotation=False
     left, bottom = board.origin(layout)
     right = profile.bounds(layout['outline'])[2]
     divisor = UNITS[unit]
-    catalog = library.Catalog(project['library'])
     for place in sorted(placements, key=lambda item: item['ref']):
         ref, side = place['ref'], place['side']
         bottom_side = side == 'bottom'
@@ -57,7 +58,8 @@ def rows(project, unit='mm', mirror_bottom_x=False, mirror_bottom_rotation=False
         pads = list(board.placed_pads(place, footprint))
         if not pads:
             raise ProjectError(f'{ref} 没有焊盘，无法导出装配坐标')
-        limits = [pad.bounds(at) for at, pad in pads]
+        face = board.component_layer(place)
+        limits = [pad.at_layer(face, stack).bounds(at) for at, pad in pads]
         center = ((min(bounds[0] for bounds in limits) + max(bounds[2] for bounds in limits)) / 2,
                   (min(bounds[1] for bounds in limits) + max(bounds[3] for bounds in limits)) / 2)
 
@@ -71,7 +73,7 @@ def rows(project, unit='mm', mirror_bottom_x=False, mirror_bottom_rotation=False
                                  *coords(pads[0][0]), side.title(), rotation, 'Yes' if smd else 'No')))
 
 
-def spreadsheet(table):
+def spreadsheet(table, sheet_name='Pick and Place'):
     sheet = Element('worksheet', xmlns=SPREADSHEET)
     SubElement(sheet, 'dimension', ref=f'A1:{chr(64 + len(table[0]))}{len(table)}')
     sheet_data = SubElement(sheet, 'sheetData')
@@ -85,7 +87,7 @@ def spreadsheet(table):
             else:
                 SubElement(SubElement(row, 'c', r=address), 'v').text = str(value)
     book = Element('workbook', {'xmlns': SPREADSHEET, 'xmlns:r': DOCUMENT_RELS})
-    SubElement(SubElement(book, 'sheets'), 'sheet', {'name': 'Pick and Place', 'sheetId': '1', 'r:id': 'rId1'})
+    SubElement(SubElement(book, 'sheets'), 'sheet', {'name': sheet_name, 'sheetId': '1', 'r:id': 'rId1'})
     package = Element('Relationships', xmlns=PACKAGE_RELS)
     SubElement(package, 'Relationship', Id='rId1', Type=DOCUMENT_RELS + '/officeDocument', Target='xl/workbook.xml')
     relations = Element('Relationships', xmlns=PACKAGE_RELS)

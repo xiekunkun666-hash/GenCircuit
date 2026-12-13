@@ -34,6 +34,20 @@ ColumnLayout {
             width: viewport.availableWidth - 20
             x: 8; y: 6
             spacing: 4
+            ActionButton {
+                objectName: "editLibraryPadOutline"
+                Layout.fillWidth: true; Layout.preferredHeight: 29; Layout.bottomMargin: 4
+                visible: inspector.editor.canEditPadOutline || inspector.editor.activeTool === "padoutline"
+                active: inspector.editor.activeTool === "padoutline"
+                text: active ? "完成形状编辑" : "编辑焊盘形状"; glyph: "shapedpad"; outlined: true
+                onClicked: { inspector.editor.togglePadOutline(); inspector.focusRequested() }
+            }
+            PadLayerTable {
+                Layout.fillWidth: true
+                layerModel: inspector.editor.padLayerTable
+                edit: (target, layer, key, text) => inspector.editor.editPadLayer(target, layer, key, text)
+                preview: (target, layer) => inspector.editor.previewPadLayer(target, layer)
+            }
             Repeater {
                 model: inspector.editor.fields
                 delegate: RowLayout {
@@ -49,6 +63,7 @@ ColumnLayout {
                         visible: !row.modelData.options.length
                         readOnly: row.modelData.readonly
                         text: row.modelData.value
+                        placeholderText: row.modelData.placeholder
                         font.pixelSize: 12; selectByMouse: true
                         topPadding: 2; bottomPadding: 2
                         Accessible.name: row.modelData.name
@@ -80,6 +95,8 @@ ColumnLayout {
             Caption {
                 Layout.fillWidth: true; Layout.topMargin: 6
                 text: inspector.editor.activeTool === "paste" ? "蓝色轮廓跟随鼠标。点击放置，按 Esc 取消。" :
+                      inspector.editor.activeTool === "shapedpad" ? "闭合轮廓后，在弹窗里设置编号、铜层和阻焊。" :
+                      inspector.editor.activeTool === "padoutline" ? "选中顶点后按 Delete 只删除该顶点。" :
                       inspector.editor.objectKeys.length > 1 ? "拖动任一选中对象可整组移动，也可以整组复制或删除。" :
                       inspector.editor.kind === "footprint" ? "孔径填 0 为贴片；有孔的焊盘贯穿所有铜层。封装图形在顶层丝印。" :
                       "引脚坐标是接线端。方向从接线端指向元件，按 R 旋转。"

@@ -3,14 +3,13 @@ import csv
 import io
 import zipfile
 
-from . import board, bom, library, pours, profile, references, schematic
-from .fabrication import drill_spans, legend_primitives, pad_opening
+from . import board, bom, library, pours, profile
+from .fabrication import drill_spans, legend_primitives, pad_opening, shaped_openings, surface_pads
 from .project import ProjectError, check
 from .storage import atomic_write
 
 
 def write_bom(project, target, group_by=None):
-    references.require_assigned(schematic.all_parts(project['schematic']))
     rows = io.StringIO(newline='')
     writer = csv.writer(rows)
     fields = None if group_by is None else bom.grouping(group_by)
@@ -20,7 +19,7 @@ def write_bom(project, target, group_by=None):
     else:
         columns = ('references', 'quantity', *columns[1:])
         writer.writerow(('References', 'Quantity', 'Value', 'Symbol', 'Footprint'))
-    for row in bom.grouped_rows(project, fields):
+    for row in bom.grouped_rows(project, fields, require_assigned=True):
         writer.writerow(tuple(row[key] for key in columns))
     atomic_write(target, rows.getvalue().encode('utf-8-sig'))
 
@@ -43,7 +42,9 @@ def manufacturing_layers(layout, fills=None, catalog=library.BUILTIN):
         features, regions = [], []
         for at, pad in pads:
             width, height = pad.size
-            if pad.shape == 'circle':
+            if pad.outline:
+                regions.extend(pours.polygons(pours.copper_area(board.pad_shape(at, pad))))
+            elif pad.shape == 'circle':
                 features.append((circular(width), at, at))
             elif not pad.corner and pad.rotation % 90 == 0:
                 if pad.rotation % 180:
@@ -146,14 +147,18 @@ def manufacturing_layers(layout, fills=None, catalog=library.BUILTIN):
     result = {}
     for index, layer in enumerate(layers, 1):
         side = 'Top' if index == 1 else 'Bot' if index == len(layers) else 'Inr'
-        features, pad_regions = pad_features((at, pad) for at, pad in pads if layer in board.pad_layers(pad, layers))
+        features, pad_regions = pad_features((at, pad.at_layer(layer, layers)) for at, pad in pads
+                                             if layer in board.pad_layers(pad, layers))
         features.extend((circular(shape.radius * 2), shape.start, shape.end) for shape in shapes
                         if layer in shape.layers and shape.key[0] != 'pad')
         result[f'{layer}.gbr'] = gerber(f'Copper,L{index},{side}', features, [*regions[layer], *pad_regions])
     for layer, side in zip(board.OUTER_LAYERS, ('Top', 'Bot')):
+        face_pads = tuple(surface_pads(pads, layer, layers))
         for surface, extension, function in (('mask', 'Mask', 'Soldermask'), ('paste', 'Paste', 'Paste')):
-            features, openings = pad_features((at, opening) for at, pad in pads if layer in pad.layers
+            features, openings = pad_features((at, opening) for at, pad in face_pads
                                               if (opening := pad_opening(pad, surface)) is not None)
+            openings.extend(opening for at, pad in face_pads if pad.outline
+                            for opening in shaped_openings(at, pad, surface))
             if surface == 'mask' or features or openings:
                 result[f'{layer[0]}.{extension}.gbr'] = gerber(f'{function},{side}', features, openings)
     strokes, circles = legend_primitives(layout, catalog)

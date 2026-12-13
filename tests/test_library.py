@@ -44,7 +44,7 @@ class LibraryTests(unittest.TestCase):
             del sheet['next_port_slot']
             for field in set(schematic.SHEET_CONTENTS) - set(schematic.LEGACY_CONTENTS):
                 del sheet[field]
-        for field in project.PCB_SILK_FIELDS:
+        for field in (*project.PCB_SILK_FIELDS, *project.PCB_PAD_FIELDS):
             del legacy['pcb'][field]
         for place in legacy['pcb']['placements']:
             del place['side']
@@ -187,7 +187,8 @@ class LibraryTests(unittest.TestCase):
                 layout = project.apply(document, [{'op': 'pcb.place', 'ref': 'J1', 'rotation': rotation}])['pcb']
                 shapes = {shape.key: shape for shape in board.copper_shapes(layout, catalog)}
                 rect, oval = shapes['pad', 'J1.SIG'], shapes['pad', 'J1.GND']
-                self.assertEqual((rect.center, rect.rectangle, rect.radius, rect.layers), (rect_center, rect_size, 0, ('F.Cu',)))
+                self.assertEqual((rect.center, rect.radius, rect.layers), (rect_center, 0, ('F.Cu',)))
+                self.assertEqual(tuple(round(value, 6) for value in (rect.limits[2] - rect.limits[0], rect.limits[3] - rect.limits[1])), rect_size)
                 self.assertEqual(tuple(round(value, 6) for value in rect.limits), rect_limits)
                 self.assertEqual((oval.start, oval.end, oval.radius, oval.drill), (*oval_axis, 1.0, 1.0))
                 self.assertEqual(oval.layers, ('F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'))

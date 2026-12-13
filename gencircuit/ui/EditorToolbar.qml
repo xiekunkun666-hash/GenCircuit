@@ -28,6 +28,7 @@ Rectangle {
     signal toolRequested(string name)
     signal selectionRequested(string mode)
     signal imageRequested()
+    signal tableRequested()
     signal syncRequested()
     signal checkRequested()
     signal exportRequested(string kind)
@@ -52,12 +53,13 @@ Rectangle {
         case "unitChoice": return [58, 52, 44][density]
         case "routeAngle": return [81, 68, 52][density]
         case "pcbPreviewButton": return [52, 44, 35][density]
+        case "tool-power": return [42, 36, 31][density]
         case "checkButton": return [45, 39, 33][density]
         case "gerberButton": return [79, 65, 22][density]
         case "cplButton": return [62, 52, 22][density]
         case "pdfButton": return [62, 55, 45][density]
         case "bomButton": return [66, 58, 22][density]
-        default: return [30, 26, 19][density]
+        default: return [30, 26, 17][density]
         }
     }
     function arrange(items, extent) {
@@ -93,6 +95,7 @@ Rectangle {
     function titleFor(key) {
         switch (key) {
         case "pcbPreviewButton": return layout.compact ? "2D▾" : "2D ▾"
+        case "tool-power": return "▾"
         case "checkButton": return boardMode ? "DRC" : "ERC"
         case "pdfButton": return "PDF"
         case "gerberButton": return layout.compact ? "" : "Gerber"
@@ -108,7 +111,7 @@ Rectangle {
         case "arrayButton": return backend.canArray
         case "editCopy": return backend.canCopy
         case "editCut": return backend.canCut
-        case "editPaste": return backend.canPaste
+        case "editPaste": return design.tableTool.cellMode ? design.tableTool.canPaste : backend.canPaste
         case "zoomSelection": return backend.selectionCount > 0
         case "flipButton": return backend.canFlip
         case "alignButton": return backend.layoutCount > 0
@@ -152,8 +155,8 @@ Rectangle {
         case "editRedo": backend.redo(); break
         case "arrayButton": toolRequested("array"); break
         case "similarButton": similarRequested(); break
-        case "editCopy": backend.copySelection(); design.forceActiveFocus(); break
-        case "editCut": backend.cutSelection(); design.forceActiveFocus(); break
+        case "editCopy": if (design.tableTool.cellMode) design.tableTool.copy(false); else backend.copySelection(); design.forceActiveFocus(); break
+        case "editCut": if (design.tableTool.cellMode) design.tableTool.copy(true); else backend.cutSelection(); design.forceActiveFocus(); break
         case "editPaste": design.paste(); design.forceActiveFocus(); break
         case "selectAllButton": design.selectAll(); design.forceActiveFocus(); break
         case "filterButton": filterRequested(); break
@@ -168,6 +171,8 @@ Rectangle {
         case "rulerButton": rulersRequested(); break
         case "gridButton": backend.toggleGrid(); break
         case "tool-graphic-image": imageRequested(); break
+        case "tool-table": tableRequested(); break
+        case "tool-power": powerMenu.popup(anchor, 0, anchor.height + 4); break
         case "tool-via": design.forceActiveFocus(); design.insertVia(); break
         case "syncButton": syncRequested(); break
         case "checkButton": checkRequested(); break
@@ -292,6 +297,12 @@ Rectangle {
         id: previewMenu
         MenuItem { objectName: "toolbarPreview2D"; text: "2D 预览"; onTriggered: toolbar.previewRequested("2d") }
         MenuItem { objectName: "toolbarPreview3D"; text: "3D 预览"; onTriggered: toolbar.previewRequested("3d") }
+    }
+    PowerMenu {
+        id: powerMenu
+        styles: toolbar.backend.powerStyles
+        prefix: "toolbarPower-"
+        onPicked: style => { toolbar.backend.setPowerStyle(style); toolbar.toolRequested("power") }
     }
     LayoutToolsMenu {
         id: alignMenu

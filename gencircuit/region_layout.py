@@ -76,10 +76,11 @@ def plan(layout, data, catalog):
     zones = [geometry for _, geometry in keepouts.for_layers('placement', layers)
              if profile.bounds_overlap(active, geometry.bounds)]
     occupied = [bounds for ref, place in placements.items() if ref not in selected
-                and profile.bounds_overlap(active, grow(bounds := board.footprint_bounds(place, catalog), gap))]
+                and profile.bounds_overlap(active, grow(bounds := board.footprint_bounds(place, catalog, layers), gap))]
+    occupied.extend(bounds for bounds in board.independent_pad_bounds(layout) if profile.bounds_overlap(active, grow(bounds, gap)))
     samples = outer.kind != 'rect' or any(zone.kind != 'rect' for zone in (*holes, *zones))
     obstacles = [(hole.bounds, margin + EPS) for hole in holes] + [(zone.bounds, 2 * EPS) for zone in zones]
-    footprints = {ref: board.footprint_bounds({**placements[ref], 'at': (0, 0)}, catalog) for ref in refs}
+    footprints = {ref: board.footprint_bounds({**placements[ref], 'at': (0, 0)}, catalog, layers) for ref in refs}
 
     def size(ref):
         local_left, local_top, local_right, local_bottom = footprints[ref]

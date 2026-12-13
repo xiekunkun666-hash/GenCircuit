@@ -118,7 +118,11 @@ class ExchangeTests(unittest.TestCase):
         original = sample_project()
         legacy = deepcopy(original)
         legacy['format'] = 9
-        del legacy['pcb']['silk_shapes']
+        for page in legacy['schematic']['sheets']:
+            del page['tables']
+            del page['shorts']
+        for field in ('silk_shapes', *project.PCB_PAD_FIELDS):
+            del legacy['pcb'][field]
         del legacy['schematic'][references.COUNTER]
         for item in schematic.all_parts(legacy['schematic']):
             del item[references.UID]

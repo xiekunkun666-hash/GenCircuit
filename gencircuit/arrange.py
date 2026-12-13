@@ -1,4 +1,4 @@
-from . import board, library, paint, profile, schematic, schematic_graphics, silk
+from . import board, library, paint, profile, schematic, schematic_graphics, schematic_masks, schematic_table, silk
 from .geometry import snap, transform
 from .validation import ProjectError, array, number, title
 
@@ -18,20 +18,20 @@ DISTRIBUTE = {
     'vertical-edge-step': ('垂直指定边沿间距分布', 1, 'edge-step'),
 }
 KINDS = {
-    'schematic': ('part', 'block', 'graphic', 'text'),
+    'schematic': ('part', 'block', 'graphic', 'text', 'table', 'mask'),
     'pcb': ('placement', 'track', 'via', 'pad', 'silkline', 'silktext', 'silkshape', 'cutout', 'pour', 'keepout'),
 }
 
 
 def can_arrange(view, kind, item):
-    return kind in KINDS[view] and not (kind == 'pour' and item.get('locked', False))
+    return kind in KINDS[view] and not item.get('locked', False)
 
 
 def pad_limits(limits, padding):
     return limits[0] - padding, limits[1] - padding, limits[2] + padding, limits[3] + padding
 
 
-def bounds(view, kind, item, catalog, pages):
+def bounds(view, kind, item, catalog, pages, layers=library.PAD_STACK_LAYERS):
     if kind == 'part':
         symbol = catalog.symbols[item['symbol']]
         at, rotation = item['at'], item['rotation']
@@ -44,17 +44,20 @@ def bounds(view, kind, item, catalog, pages):
         points.extend(transform(outer, item['at']) for _, outer, _ in terminals)
         return schematic_graphics.limits(points)
     if kind == 'graphic':
-        outline = paint.schematic_graphic_path(item).boundingRect().getCoords()
-        return pad_limits(outline, item.get('width', 0) / 2)
+        return paint.graphic_area(item).boundingRect().getCoords()
+    if kind == 'table':
+        return schematic_table.bounds(item)
+    if kind == 'mask':
+        return schematic_graphics.limits(schematic_masks.drawn_points(item))
     if kind == 'text':
         silk.ensure_gui()
         return schematic_graphics.limits(paint.rotated_corners(paint.annotation_limits(item), item['at'], item['rotation']))
     if kind == 'placement':
-        return board.footprint_bounds(item, catalog)
+        return board.footprint_bounds(item, catalog, layers)
     if kind == 'via':
         return pad_limits((*item['at'], *item['at']), item['diameter'] / 2)
     if kind == 'pad':
-        return library.make_pad(item).bounds(item['at'])
+        return board.pad_bounds(item['at'], library.make_pad(item), layers)
     if kind in ('track', 'silkline'):
         return pad_limits(schematic_graphics.limits(item['points']), item['width'] / 2)
     if kind == 'silktext':
@@ -87,7 +90,7 @@ def grid_anchor(item):
     return shape['center'] if shape['type'] == 'circle' else shape['points'][0] if shape['type'] == 'polygon' else shape['bounds'][:2]
 
 
-def align(view, data, selected, reference, catalog, pages):
+def align(view, data, selected, reference, catalog, pages, layers=library.PAD_STACK_LAYERS):
     mode = data['mode']
     if not isinstance(mode, str) or mode not in ALIGN:
         raise ProjectError('未知的对齐方式')
@@ -105,17 +108,17 @@ def align(view, data, selected, reference, catalog, pages):
     if len(selected) < 2:
         raise ProjectError('至少选中两个对象才能对齐')
     _, _, axis, side = ALIGN[mode]
-    boxes = {key: bounds(view, key[0], item, catalog, pages) for key, item in selected.items()}
+    boxes = {key: bounds(view, key[0], item, catalog, pages, layers) for key, item in selected.items()}
     if reference:
         ref_key, ref_item = next(iter(reference.items()))
-        target = feature(boxes[ref_key] if ref_key in boxes else bounds(view, ref_key[0], ref_item, catalog, pages), axis, side)
+        target = feature(boxes[ref_key] if ref_key in boxes else bounds(view, ref_key[0], ref_item, catalog, pages, layers), axis, side)
     else:
         low, high = min(limits[axis] for limits in boxes.values()), max(limits[axis + 2] for limits in boxes.values())
         target = low if side == 'start' else high if side == 'end' else (low + high) / 2
     return {key: offset(axis, target - feature(limits, axis, side)) for key, limits in boxes.items()}
 
 
-def distribute(view, data, selected, catalog, pages):
+def distribute(view, data, selected, catalog, pages, layers=library.PAD_STACK_LAYERS):
     mode = data['mode']
     if not isinstance(mode, str) or mode not in DISTRIBUTE:
         raise ProjectError('未知的分布方式')
@@ -127,7 +130,7 @@ def distribute(view, data, selected, catalog, pages):
     if len(selected) < minimum:
         raise ProjectError(f'至少选中 {minimum} 个对象才能分布')
     side = 'center' if method == 'center-step' else 'start'
-    boxes = {key: bounds(view, key[0], item, catalog, pages) for key, item in selected.items()}
+    boxes = {key: bounds(view, key[0], item, catalog, pages, layers) for key, item in selected.items()}
     keys = sorted(boxes, key=lambda key: (feature(boxes[key], axis, side), boxes[key][axis + 2], key))
 
     def width(key):
